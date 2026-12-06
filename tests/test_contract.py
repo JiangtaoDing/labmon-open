@@ -203,11 +203,11 @@ class ContractTest(unittest.TestCase):
         self.assertAlmostEqual(pw["t0"], w["start"], delta=1)                                             # 等待表的预计开始取自推演
         self.assertEqual(set(st["share"]), {"wait_cap_min", "half_life_h", "weight", "use", "run"})
         self.assertEqual(st["share"]["run"][0][0], run["project"])
-        for ln in st["todo"]:                                                                             # 还会跑的（list_state）：别的主机按它认依赖、offers 按它取各清单还没跑的行
+        for ln in st["todo"]:                                                                             # 还会跑的（list_state）：别的主机按它认依赖
             self.assertEqual(set(ln), {"project", "root", "queue", "jobs", "deps", "held", "gang"})   # gang：成组的行 {任务: [组名, 人数]}（#180）
         self.assertEqual({(ln["project"], ln["queue"]) for ln in st["todo"]}, {(q["project"], q["jobs"]) for q in st["queues"]})
-        self.assertEqual(st["offers"], [])                                                                # 只有一台：没有别处的任务可接（offers）
-        self.assertEqual(snap["rebalance"], {})                                                           # 也就没有挪法建议
+        self.assertNotIn("offers", st)                                                                    # 挪法已删（#671 PR4b）：状态里没有 offers、快照里没有 rebalance
+        self.assertNotIn("rebalance", snap)
 
         # ---- 调度卡：各项目一行、键齐全 ----
         S = snap["sched"]
@@ -267,11 +267,6 @@ class ContractTest(unittest.TestCase):
         self.assertAlmostEqual(eta["jobs"][f"{run['project']}|{run['name']}"], jobs[run["name"]]["eta_ts"], delta=60)
         sj = json.loads((self.home / "sched.json").read_text())
         self.assertEqual(sj, {"owner": {k: sj["owner"]["pa"] for k in ("pa", "pb")}})   # 没有 [sched]；两个项目都归管理员、算一个人（#23）
-        # 挪法建议的告警（rebalance:）只给实验会话：项目快照里有，工作台的项目摘要经 C.page_alerts 不计数、不列（#40）
-        glob, text = C.snapshot(), "把 t 上 jobs/q.txt 的 a1 挪到 t2：整批预计提前 2.0 小时"
-        glob["rebalance"] = {"pa": {"key": "rebalance:pa", "target": "t2", "jobs": [], "from": None, "to": 0, "cut": [], "text": text}}
-        with mock.patch.object(C, "snapshot", lambda: glob):
-            self.assertEqual([(a["key"], a["msg"]) for a in C.collect(load(self.cfgs["pa"]))["alerts"]], [("rebalance:pa", text)])
         pi = {p["id"]: p for p in Overview([Project(pid) for pid in self.cfgs]).proj_info()}
         self.assertEqual((pi["pa"]["alerts"], pi["pa"]["alert_msgs"]), (0, []))
 

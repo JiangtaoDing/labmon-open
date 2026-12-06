@@ -10,7 +10,7 @@
     labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
-    labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、挪法建议、告警；只读）
+    labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、告警；只读）
     labmon disk    [项目 id | --me] [-c monitor.toml] [--json] 磁盘用量：查项目存储，或 --me（及无 monitor.toml 时）查本人共享盘汇总与总盘余量（只读）
     labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   项目的记录（拉起、掉线、续租、失败、临时指令……；只读）
     labmon check   -c monitor.toml [--probe]                 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）；末尾列出同步状态与待拉回消息
@@ -885,7 +885,7 @@ def cmd_report(argv: list[str]) -> int:
     return client.run("POST", "/api/report", payload, ap=ap, timeout=30)
 
 
-READS = {"status": "项目现状：各主机与卡、各车道、运行中（进度、预计结束、CPU、日志最后一行）、排队的预计开始、失败、计划项、挪法建议、告警",
+READS = {"status": "项目现状：各主机与卡、各车道、运行中（进度、预计结束、CPU、日志最后一行）、排队的预计开始、失败、计划项、告警",
          "disk": "项目的磁盘：共享盘上本项目各目录的大小与近 24 小时、7 天的增量，整块盘剩多少、几天满；各主机本地盘上本项目的缓存与单格临时",
          "records": "项目的记录（记录页里与本项目有关的：开始、失败、拉起、掉线、续租、临时指令……），新的在前"}
 

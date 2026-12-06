@@ -20,7 +20,7 @@ def qslug(root, jobs):
 
 def regs(qdir, *, cache=None, with_meta=False):
     """一台主机登记目录（Paths.queues）下的登记：[(文件, 登记内容（带 _slug）或读坏了时的异常)]，按登记文件名（qslug）的顺序，不是登记先后。
-    登记文件只在这里读：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry、pool-migrate 都经它（#164）。
+    登记文件只在这里读：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry 都经它（#164）。
     cache：可选的 {文件: (rsig, st_mtime, reg)} 缓存；只缓存成功读到的 dict，临时读取失败或坏 JSON 不缓存，下一轮自动重试；已消失的文件一并清理。
     with_meta=True 时返回 [(文件, 登记内容或异常, rsig, st_mtime, changed)]（rsig 为文件签名，changed 表示相较缓存有更新）。"""
     out, seen = [], set()
@@ -115,11 +115,11 @@ def reg_added(reg):
 
 def reg_dirs():
     """各主机的登记目录 {主机: Paths.queues}（共享盘上同一个 HOME，含已归还的、主机清单里已没有的）：worker add 搬登记、查共用状态目录用（#95）。
-    算力池共享模式的登记目录（hosts/<池伪主机 id>/shared，#581）也算一处，键是 shared_key（"pool:a100/shared"）：同一条清单只登记在一处、状态目录唯一，与各主机目录同一口径。"""
+    共享清单的登记目录（hosts/<池伪主机 id 或 domain>/shared，#581、#671 B4）也算一处，键是 shared_key（"pool:a100/shared"、"domain/shared"）：同一条清单只登记在一处、状态目录唯一，与各主机目录同一口径。"""
     out = {os.path.basename(os.path.dirname(d)): d for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")))}
     for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
         phid = os.path.basename(os.path.dirname(d))
-        if _P.is_pool_id(phid) and os.path.isdir(d):
+        if _P.is_shared_host(phid) and os.path.isdir(d):
             out[_P.shared_key(phid)] = d
     return out
 
@@ -155,7 +155,8 @@ def queue_state_conflict(queue, host, directories):
                     same = False
             if not same:
                 sh = _P.shared_host_of(h)
-                where = "" if h == host else ("算力池 %s 的共享队列里登记的" % sh) if sh else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h)
+                where = ("" if h == host else ("域 %s 的共享清单里登记的" % sh) if sh == _P.DOMAIN else ("算力池 %s 的共享队列里登记的" % sh) if sh
+                         else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h))
                 return "状态目录 %s 已被%s %s/%s 用着：请修改清单旁 .env 中的 QUEUE_STATE" % (
                     st_norm, where, other["root"], other["jobs"])
     return None
@@ -170,7 +171,7 @@ def reg_lock(*, required=False):
 
 
 def env_path(root, jobs):
-    """一条清单的 .env 路径（清单名 .txt 换成 .env；load_queue 与 offers 比两条清单的环境共用。看板探针 probe.py 不 import 本文件，另有一份）。"""
+    """一条清单的 .env 路径（清单名 .txt 换成 .env；load_queue 用。看板探针 probe.py 不 import 本文件，另有一份）。"""
     return os.path.join(root, re.sub(r"\.txt$", ".env", jobs))
 
 
@@ -201,9 +202,6 @@ def load_queue(reg, *, read_env=True):
             "env": ev, "_env_ok": env_ok, "gpus": reg.get("gpus"),
             # 项目 id 就是登记时写的 --project（add 必写）
             "project": project, "stop": reg.get("stop") or "boundary",
-            # 算力池放过来的整条登记（#212 存池 id 字符串；兼容旧 1/True）：看板据它认出还没迁的（pool._whole_regs），cur_lock 据它加锁，offers 不叫会话挪它。
-            # 可删（#671 PR4a，2026-12-05 起不再产生：worker add 到池只写共享目录，--pool 已删）：部署后看板一轮迁完，2026-12-19 连同 pool-migrate 一起删
-            "pool": reg.get("pool") if isinstance(reg.get("pool"), str) and reg.get("pool") else (_P.POOL if reg.get("pool") else None),
             "added_t": reg_added(reg),            # 登记时刻（epoch 秒）：状态里带出去，看板在同一清单登记在两台在用主机上时取晚的（collect.reg_queues）
             "state": st, "logs": lg}
 
@@ -262,7 +260,7 @@ def claimed(q, mine=()):
 
 def first_rows(rows):
     """[(任务, X)] → {任务: X}：同名的取第一条（worker 跑的是第一条：next_job 取第一个没标完的，它跑完后同名的后一条因名字已标完永远不跑；
-    job_cmd 同理）。按名字取清单行的资源提示都经它（proj_lanes、queue_durs）。"""
+    job_cmd 同理）。按名字取清单行的资源提示都经它（queue_durs）。"""
     out = {}
     for n, x in rows:
         out.setdefault(n, x)
@@ -358,7 +356,7 @@ def read_current(state, strict=False):
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
     attempt 只有算力池共享队列的认领行写（第 6 段 a<N>，#581），别的为 None；按位置取的（c[:4]、c[3]）不受影响。
     接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。
-    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（pool-migrate 与 add 到池核在跑行的主机）用它。"""
+    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（add 到共享清单入口核在跑行的主机）用它。"""
     out = []
     for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
         p = line.split()
@@ -407,8 +405,8 @@ def list_lock(q, required=False):
 
 def cur_lock(q):
     """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：一律在清单短锁里读改写（#581、#671 PR4a）。
-    清单随时可能被 worker add 交给算力池（或部署那次被 pool-migrate 原地转成共享）：放它的那台这一轮还拿着改登记前的队列对象收尾，
-    池内别的主机已经在这把锁里认领，两边不在同一把锁里就会互相吞掉对方刚写的 current 行。开跑、收尾都是逐个任务一次，开销可忽略。
+    清单随时可能被 worker add 交给共享清单入口（算力池或域）原地转成共享：放它的那台这一轮还拿着改登记前的队列对象收尾，
+    领它的别的主机已经在这把锁里认领，两边不在同一把锁里就会互相吞掉对方刚写的 current 行。开跑、收尾都是逐个任务一次，开销可忽略。
     清单目录不在或写不了（建不了 .lock）时照旧不加锁，不因此不开跑；锁不上（共享盘没起 lockd）同样照旧。"""
     d = os.path.dirname(q.get("jobs_path") or "")
     if d and os.path.isdir(d) and os.access(d, os.W_OK):
@@ -438,7 +436,7 @@ def is_claim(c, name, pid, host, attempt):
 
 def shared_row(q, attempt=None):
     """这一格按不按共享协议收尾（#581，唯一判定；finish、adopt、fail_unstarted 共用）：共享认领的（有 attempt），或所在清单此刻是共享的
-    （pool-migrate 原地转来、转换前就在跑的旧行没有 attempt，按 PID 认；可删：2026-12-19 迁移窗口过后只剩有 attempt 的）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
+    （worker add 到共享清单入口原地转来、转换前就在跑的旧行没有 attempt，按 PID 认）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
     结果消息与提交之后的事（成组结果、完成或失败事件、主副本）等提交了再做（Worker.after_commit）。"""
     return bool(attempt or q.get("shared"))
 
@@ -691,7 +689,7 @@ def local_deps(queues, data_root, envs):
 
 
 def job_cmd(q, name, rows=None):
-    """清单里叫 name 的那一行的命令（按名字找清单行只在这里：接管与旁观的任务、offers 查本地依赖、fit 找清单行）：取第一条、跳过注释行，
+    """清单里叫 name 的那一行的命令（按名字找清单行只在这里：接管与旁观的任务、fit 找清单行）：取第一条、跳过注释行，
     没有为 None。rows 是已经读好的 list_jobs(q)（fit 一次调用里只读一遍），不给就现读。"""
     return next((c.strip() for n, c in (list_jobs(q) if rows is None else rows) if n == name), None)
 

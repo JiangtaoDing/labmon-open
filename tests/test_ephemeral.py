@@ -1371,7 +1371,7 @@ class EphemeralColabV2Test(unittest.TestCase):
 
         # 按用户严格隔离：users.view(alice) 见 alice；users.view(admin) 与 users.view(bob) 绝不见 alice 的 my_colab
         base_snap = {"generated": 1700001200.0, "lan": True, "hosts": [], "projects": [], "archived": [],
-                     "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
+                     "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
         alice_id = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
         bob_id = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "kb")
         admin_id = U.Ident("admin", "admin", frozenset(U.SCOPES), "session", "kadm")
@@ -1450,7 +1450,7 @@ class EphemeralColabV2Test(unittest.TestCase):
 
         # 真实上游集成：users.view(alice) 透传 my_colab.last_ended_at
         base_snap = {"generated": t_rel + 30.0, "lan": True, "hosts": EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_rel + 30.0)[0],
-                     "projects": [], "archived": [], "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
+                     "projects": [], "archived": [], "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
         alice_id = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
         va = U.view(alice_id, base_snap)
         self.assertEqual(va["my_colab"]["last_ended_at"], t_rel)
@@ -1793,7 +1793,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
         """#364、#468：主节点管理员用过 Colab 时，GET / 首屏即带 my_colab；从未用过则隐藏。"""
         base_snap = {
             "generated": time.time(), "lan": True, "hosts": [], "projects": [], "archived": [],
-            "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {},
+            "colors": {}, "regs": [], "occ": {}, "event_kinds": {},
         }
         ST.save_json(ST.state_dir() / "snapshot.json", base_snap)
         static_html = "<!doctype html><script>const DATA = {}; const ME = null;</script><!-- STATIC_INDEX_SENTINEL -->"

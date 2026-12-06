@@ -219,7 +219,7 @@ def snap_ngpus(S):
 
 
 def gpu_cpu_reserve(cards, cap):
-    """有 GPU 的主机为 GPU 任务预留的保底 CPU 核数（真放行、推演、fit、offers、开跑导出与记账共用，#225）：
+    """有 GPU 的主机为 GPU 任务预留的保底 CPU 核数（真放行、推演、fit、开跑导出与记账共用，#225）：
     无 CPU 配额或无 GPU（cards 为空或 0）为 0；有卡为 min(max(2, 卡数 × 2), cap // 4)。"""
     if cap is None or cap <= 0:
         return 0
@@ -331,7 +331,7 @@ def gpu_dyn_reserve(S, reqs, t, check=None):
 
 
 def gpu_cpu_flex(x, S, n, blocked=()):
-    """纯 CPU 实测超核挤满 cpu_free 且 GPU 空闲时的有限弹性放行（真放行、推演、fit、offers 共用，#225）：
+    """纯 CPU 实测超核挤满 cpu_free 且 GPU 空闲时的有限弹性放行（真放行、推演、fit 共用，#225）：
     纯 CPU 任务在 GPU 主机已自动降 nice，若其超核把记账挤满而 GPU 空着，允许低核 GPU 任务在保底核范围内放行。
     返回 (可用空闲卡 UUID 集合, 原因说明)，不满足为 (None, None)。硬护栏：
     - 仅限非占位、非整机独占的 GPU 任务（ngpu > 0, n > 0），且主机有配额与保底核（rsv > 0）；
@@ -1554,6 +1554,32 @@ def gpu_slack(cards, jobs, th, cap, hist=None, env_of=None, resets=None):
 
 class SchedMixin:
 
+    def local_cards(self):
+        """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
+        吃满了的卡（util_full：近 10 分钟利用率到 UTIL_FULL 算满，降到 UTIL_FULL_CLEAR 以下才算不满，#579）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）
+        与 Apple Silicon MPS 逻辑卡（默认单卡互斥）不放；还没有利用率样本的卡照放。加行门槛（par_gate）、推演的 card_cap 与调 par 提示的空卡（forecast.spare_cards）
+        都按它，滞回状态 self.ufull 同一份。
+        同一组利用率重复调结论不变（滞回对同一输入幂等），一轮里调几次都一致。"""
+        now = _C.time.time()
+        u10, gs = self.util10(now), self.info.get("gpus") or []
+        cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
+        self.ufull = {c["uuid"] for c in cards if _M.util_full(c["uuid"] in self.ufull, c["util"])}
+        sl = gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")),
+                          hist=self.hist, env_of=self.qenv, resets=getattr(self, "hist_resets", None))
+        if sl["throttle"] is not None:
+            return None, sl["throttle"] + "：先减线程，不再给这条清单加行"
+        if cards and all(c.get("backend") == "mps" for c in cards):
+            return None, "Apple Silicon MPS 逻辑卡默认单卡互斥，不再给这条清单加行"
+        unacct_blocked = set() if self.allow_shared_gpu() else {u for u, v in (self.other.get("unacct") or {}).items() if v.get("busy")}
+        ok = [c["i"] for c in cards if c.get("backend") != "mps" and c["uuid"] not in self.ufull and c["uuid"] not in sl["bound"] and c["uuid"] not in unacct_blocked]
+        if ok or not cards:
+            return ok or None, None
+        if unacct_blocked and all(c["uuid"] in unacct_blocked for c in cards):
+            return None, "各卡有外部（如宿主机）占卡，暂不给这条清单加行"
+        if sl["bound"]:
+            return None, "利用率低的卡上在跑的任务跑满了给它的核：先给它们加核（cpus=），不再给这条清单加行"
+        return None, "各卡近 10 分钟利用率吃满了（到 %d%% 算满，降到 %d%% 以下才算有余量），不再给这条清单加行" % (_C.UTIL_FULL, _C.UTIL_FULL_CLEAR)
+
     # ---- 估计与记账 ----
     def live_cpu(self):
         """本机与同共享盘活跃主机上满 CPU_LIVE_SHRINK_S 的在跑任务实测峰值轨迹（供 estimate 的 cpu_shrink 共用，#292）。"""
@@ -2076,8 +2102,8 @@ class SchedMixin:
         todo 在那台 worker 不在时（状态没更新、又没有 worker stop 留下的 stopped）DEP_STALE_S 内照样算：续租、重启后那些任务还会跑；
         worker stop 过的（含借用归还）不算。另记下与本机在同一物理机上（状态里共享盘的 clientaddr 相同）的别的主机在跑的任务（peer_box，
         读写拥塞嫌疑的事件里列出）：29、29-15158、29-15159 这类同一物理机的几个容器读到的共享盘计数是同一份，按 addr 归到一起、不相加。
-        没过期、没 worker stop 过的状态整份留在 peer_st（offers 读别的主机的清单、推演与临时指令），这些主机登记的清单记进 peer_regs（registry 认同一条清单归谁）。
-        一并读看板写来的 returned.json（主机清单里已归还的，平台上关了机的自用主机也标成归还）进 gone：只给 offers 用，依赖照旧按 peer_todo。
+        没过期、没 worker stop 过的状态整份留在 peer_st（推演、共享清单与临时指令），这些主机登记的清单记进 peer_regs（registry 认同一条清单归谁）。
+        一并读看板写来的 returned.json（主机清单里已归还的，平台上关了机的自用主机也标成归还）进 gone：它们放行、认领着的行由别的主机代收（run_elsewhere、deps.list_state），依赖照旧按 peer_todo。
         有没有更新看状态里那台 worker 自己写的时刻 t，不看文件修改时间：修改时间是共享盘服务器的时钟，比各容器慢 3 分多钟，看上去总超过 STATUS_STALE_S。"""
         if now - self.peer_t >= _C.PEER_EVERY:
             self.peer_t, self.peer, self.peer_ends, self.peer_todo, self.peer_box, self.peer_st = now, [], {}, [], [], {}

@@ -1351,7 +1351,6 @@ class LabmonAgent:
                 trimmed["waiting"] = []
                 trimmed["queues"] = []
                 trimmed["todo"] = []
-                trimmed["offers"] = {}
                 trimmed["plan"] = {}
                 trimmed["voided"] = []
                 status = trimmed

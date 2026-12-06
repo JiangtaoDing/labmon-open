@@ -221,7 +221,7 @@ class SimulateTest(unittest.TestCase):
 
     def test_stuck_on_dep_marked(self):
         # #183：排不上的队列里停在依赖上的记进 on_dep（写了依赖、等的不知道何时跑完的那一行；前面的占位任务不知道何时放行的那个占位任务），
-        # 别的原因（放不下、时长不明、截止前跑不完）不记：offers 只把后者当“原处跑不了”
+        # 别的原因（放不下、时长不明、截止前跑不完）不记：依赖链空等的提醒只看后者
         on_dep = {}
         out, stuck = self.run_([(0, "A", 40000.0)], [], [self.q("big", [self.job("huge", 88.0)]),
                                                          self.q("h", [self.job("hold1", 0.0, None, ngpu=0, hold=True), self.job("after_hold")]),

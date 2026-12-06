@@ -38,20 +38,20 @@ from . import hostcheck as HC
 from . import lan as L
 from . import lease as LS
 from . import pool as PO
-from . import rebalance as RB
+from . import depchain as DC
 from . import renew as R
 from . import store as DB
 from . import projects as PJ
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of
+from .worker.pure import DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of, source_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -156,10 +156,10 @@ def _reg_cmd(h: dict) -> str:
                 f"if [ -n \"$hd\" ]; then echo \"{REG} \"{hid}; "
                 f"for f in \"$hd\"/queues/*.json; do [ -f \"$f\" ] || continue; "
                 f"echo \"{REG} \"{hid}\" ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; fi; fi; ")
-    # 算力池共享模式的登记（hosts/<池伪主机 id>/shared，#581）一并读回：只认池伪主机（pool、pool:*）下的，标成 `<池伪主机 id>/shared`，
-    # _parse_regs 归到那个池下并带 shared
+    # 共享清单的登记（hosts/<池伪主机 id 或 domain>/shared，#581、#671 B4）一并读回：只认池伪主机（pool、pool:*）与域 domain 下的，标成 `<入口>/shared`，
+    # _parse_regs 归到那个入口下并带 shared
     return (f"for hd in {home}/hosts/*/; do hd=${{hd%/}}; id=${{hd##*/}}; sh=; "
-            f"case $id in {POOL}|{POOL}:*) [ -d \"$hd/{SHARED_SUB}\" ] && sh=1;; esac; [ -d \"$hd/queues\" ] || [ -n \"$sh\" ] || continue; "
+            f"case $id in {POOL}|{POOL}:*|{DOMAIN}) [ -d \"$hd/{SHARED_SUB}\" ] && sh=1;; esac; [ -d \"$hd/queues\" ] || [ -n \"$sh\" ] || continue; "
             f"case {act} in *\" $id \"*) [ -f \"$hd/status.json\" ] && continue;; esac; echo \"{REG} $id\"; "
             f"for f in \"$hd\"/queues/*.json; do [ -f \"$f\" ] || continue; "
             f"echo \"{REG} $id ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; "
@@ -167,16 +167,7 @@ def _reg_cmd(h: dict) -> str:
             f"echo \"{REG} $id/{SHARED_SUB} ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; ")
 
 
-REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）；池放的另带 pool（_pool_mark，#79）
-
-
-def _pool_mark(reg: dict) -> dict:
-    """共有池落机登记（旧 worker add --pool <池id>，#212）在全局视图里带 pool: "<池id>"（兼容旧 True → "pool"），别的不带这个键：pool._whole_regs 据它认出还没迁的。
-    可删（#671 PR4a，2026-12-05 起不再产生）：2026-12-19 连同 pool._migrate_step 一起删。"""
-    v = reg.get("pool")
-    if isinstance(v, str) and v:
-        return {"pool": v}
-    return {"pool": POOL} if v else {}
+REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
 
 
 def _parse_regs(text: str, *, strict: bool = False) -> dict:
@@ -187,7 +178,7 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         head, _, body = chunk.partition("\n")
         hid, _, f = head.strip().partition(" ")
         f, _, mt = f.partition(" ")
-        sh = shared_host_of(hid)                  # 共享队列登记（#581）：归到池伪主机下，每条带 shared: <池 id>
+        sh = shared_host_of(hid)                  # 共享队列登记（#581、#671 B4）：归到池伪主机或域下，每条带 shared: <来源 id>
         if sh:
             hid = sh
         elif "/" in hid:
@@ -204,7 +195,7 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         if strict and not (isinstance(reg, dict) and isinstance(reg.get("project"), str)):
             raise ValueError("登记归属未核实")
         if isinstance(reg, dict):
-            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **_pool_mark(reg), **({"shared": pool_id_of(sh)} if sh else {}),
+            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **({"shared": source_of(sh)} if sh else {}),
                          "added": reg.get("added"), "added_t": int(mt) if mt.isdigit() else None,
                          "key": f[:-5] if f.endswith(".json") else f})
     return out
@@ -215,16 +206,16 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     已归还的与主机清单里已没有的（state 为 returned、unlisted）取每个 worker_home 挑的那一台读回的登记文件（_reg_cmd），
     在用而 worker 从没写过状态的也取文件。这一轮没读到的沿用上一轮快照的那一项、标 stale（上一轮也没有的 queues 为 None）：代读的那台连不上、
     本机不在内网；在用主机这轮连不上（它有 status.json，代读时跳过了它，不能当成没有登记）；刚归还、代读的又连不上（上一轮还是在用，状态按主机清单改）。
-    在用的在前（照主机清单顺序，带 pool（平台资源池名）与上一台 prev），再是算力池（host 为 config.POOL、state 为 pool，#24）、
-    已归还的（归还晚的在前）、主机清单里没有的。
+    在用的在前（照主机清单顺序，带 pool（平台资源池名）与上一台 prev），再是共享清单入口（算力池 pool、pool:<id> 与域 domain，state 都是 pool，#24、#671 B4）、
+    已归还的（归还晚的在前）、主机清单里没有的。域每个 worker_home 一份（各共享盘上各有 hosts/domain/shared），按 (domain, home) 分开（config.reg_key）。
     只读，不改登记。"""
-    files, read = {}, set()                          # 主机 → (worker_home, 登记)；这一轮读到了的 home_key
+    files, read = {}, set()                          # reg_key(主机, home) → (worker_home, 登记)；这一轮读到了的 home_key
     for hid, h in by.items():
         raw = got[hid][0] if h.get("regs") is not None else None
         if isinstance(raw, dict):
             if isinstance(raw.get("regs"), list):
                 files[hid] = (h["worker_home"], [
-                    {**{k: r.get(k) for k in REG_KEYS}, **_pool_mark(r), "added": r.get("added"),
+                    {**{k: r.get(k) for k in REG_KEYS}, "added": r.get("added"),
                      "added_t": r.get("added_t"), "key": r.get("key")}
                     for r in raw["regs"] if isinstance(r, dict)
                 ])
@@ -232,9 +223,9 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
             continue
         parts = raw.split(SEP + "\n") if raw else []
         if len(parts) > 7:
-            files.update({k: (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
+            files.update({reg_key(k, h["worker_home"]): (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
             read.add(home_key(h))
-    prev = {x["host"]: x for x in old.get("regs") or []}
+    prev = {reg_key(x["host"], x.get("home")): x for x in old.get("regs") or []}
     out = []
     for e in hosts:
         h, st = by[e["id"]], e.get("status") or {}
@@ -245,7 +236,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         x = {"host": e["id"], "label": e["label"], "state": "active", "returned": None, "home": h["worker_home"], "standalone": standalone,
              "stale": False, "pool": h.get("platform_pool"), "prev": (prev_host or {}).get("id")}
         if "queues" in st:                            # 不在内网时 status 是沿用上一次采到的
-            x.update(t=st.get("t"), queues=[{**{k: q.get(k) for k in REG_KEYS}, **_pool_mark(q), "empty": bool(q.get("empty")),
+            x.update(t=st.get("t"), queues=[{**{k: q.get(k) for k in REG_KEYS}, "empty": bool(q.get("empty")),
                                              "sleeping": bool(q.get("sleeping")), "added_t": q.get("added_t")} for q in st["queues"]],
                      stale=bool(e.get("lan_off")))
         elif e["id"] in files or (home_key(h) in read and got[e["id"]][0] is not None and not st and not e.get("status_error")):
@@ -262,8 +253,11 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     except ConfigError:
         pm = {}
     p_by_hid = {p["host_id"]: p for p in pm.values()}
-    # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的，迁移窗口里还可能有池待放目录没迁的整条登记
+    # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的；
+    # 域 domain 下的是同一共享盘上几台一起领的共享清单（#671 B4），同样标 pool，pool_id 是 DOMAIN
     def tag(hid):
+        if hid == DOMAIN:
+            return {"label": DOMAIN_LABEL, "state": "pool", "pool_id": DOMAIN, "returned": None, "standalone": False}
         if is_pool_id(hid):
             p = p_by_hid.get(hid)
             return {"label": p["label"] if p else (POOL_LABEL if hid == POOL else hid), "state": "pool",
@@ -271,14 +265,15 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         return {"label": known[hid]["label"] if hid in known else hid, "state": "returned" if hid in known else "unlisted",
                 "standalone": is_standalone(known[hid]) if hid in known else False,
                 "returned": parse_time(str(known[hid]["returned"])) if hid in known and known[hid].get("returned") else None}
-    rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs} for hid, (home, qs) in files.items() if hid not in act]
-    seen = {x["host"] for x in rest}
+    rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs}
+            for k, (home, qs) in files.items() for hid in [k.partition("\t")[0]] if hid not in act]
+    seen = {reg_key(x["host"], x["home"]) for x in rest}
     def _prev_key(hid: str, x: dict) -> tuple:
         wh = str(x.get("home") or "").rstrip("/")
         st_flag = x.get("standalone") if "standalone" in x else (is_standalone(known[hid]) if hid in known else False)
         return ("host", hid, wh) if st_flag else ("shared", wh)
-    rest += [{**x, **tag(hid), "stale": True} for hid, x in prev.items()
-             if hid not in act | seen and _prev_key(hid, x) not in read and x.get("queues") is not None]
+    rest += [{**x, **tag(x["host"]), "stale": True} for k, x in prev.items()
+             if x["host"] not in act and k not in seen and _prev_key(x["host"], x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
     rest = _shared_empty(rest, hosts)
     from . import queuectl as QCTL
@@ -359,6 +354,8 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     active_ids = {h["id"] for h in active}
     for hid in associated - {None, ""}:
         if hid in eph_ids or EP.is_ephemeral(hid):
+            continue
+        if hid == DOMAIN:   # 域每块盘一项（config.reg_key）：本项目的域盘上面已按有本项目清单的那项加过，reg_by 按 host 只留得下一项
             continue
         h = known.get(hid) or configured.get(hid)
         if h and h.get("returned") and is_standalone(h):
@@ -743,7 +740,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None):
     """给 worker 的文件（eta.json、sched.json、returned.json；独立机另带 hist_shared.json；overview.fetch 变了才写）：运行中任务的预计结束（项目看板按日志进度算的）给 worker 推演，
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
-    returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：worker 不在时负载均衡的提示不让它们挡（#25）。
+    returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
     属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（份额只算它们的用量，#683），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
@@ -1110,7 +1107,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     colors = load_json(sd / "colors.json", {})
     # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
     sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
-    old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；挪法建议的滞回；独立机历史筛选登记项目
+    old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
     prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
     hcfg = {h["id"]: h for h in active_hosts()}
     homes = LS.homes(list(hcfg.values()))
@@ -1186,8 +1183,6 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     notice_groups: dict[str, list[str]] = {}
     notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                      user_groups=user_notice_groups, host_active=host_active)
-    if lan["ok"]:
-        RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
     pm: dict = {}
     try:
@@ -1196,7 +1191,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm)
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)
@@ -1208,17 +1203,14 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": []}
     wake = wake + _cycle_wakes(hosts)
-    all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
-    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm) if lan["ok"] else old.get("rebalance") or {}
+    all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
-        wake = wake + RB.dep_chain_wakes(hosts, rebal, t, scope_hosts=list(hcfg.values()), pool_map=pm)
+        wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "host_active_projects": host_active,      # 各主机最近在线活跃项目（含 slot，供掉线当轮按需推送回退，#489）
             "user_notices": per_user,                 # 公共主机上属于特定普通用户的任务告警（仅定向推给项目主人，#479）
             "user_notice_groups": user_notice_groups,  # 按推送类别拆分的定向用户通知（如共享盘个人超线/暴涨，#489）
-            # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
-            "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),

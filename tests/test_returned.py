@@ -383,10 +383,10 @@ class RegLanesTest(Base):
                                            f'returned = "2026-11-04 18:40"\nshared = ["{self.d}"]\n')
 
     def regs(self, *xs):
-        """写全局快照（工作台上一轮的）的 regs：xs 是 (主机, state, [(项目, root, jobs)])。"""
+        """写全局快照（工作台上一轮的）的 regs：xs 是 (主机, state, [(项目, root, jobs[, 共享清单的来源])])。"""
         from labmon.state import save_json, state_dir
         save_json(state_dir() / "snapshot.json", {"regs": [{"host": h, "label": h, "state": st, "stale": False, "t": 0,
-                                                            "queues": None if qs is None else [{"root": r, "jobs": j, "project": p, "stop": None, "gpus": None} for p, r, j in qs]}
+                                                            "queues": None if qs is None else [{"root": q[1], "jobs": q[2], "project": q[0], "stop": None, "gpus": None, **({"shared": q[3]} if len(q) > 3 else {})} for q in qs]}
                                                            for h, st, qs in xs]})
 
     def cfg(self, queues: str = "") -> dict:
@@ -416,15 +416,15 @@ class RegLanesTest(Base):
         self.assertEqual(snap["alerts"], [])
 
     def test_pool_lane(self):
-        # #24、#417：池里的清单（regs 里 host 为 pool）：项目页上有「算力池」小卡与一条车道；#671 PR4a 起不再有“等着放到某台”（pool_wait 删了），
-        # 迁移前留在池待放目录的整条登记照样出车道、不报警；项目处于不限模式时同时按 compute_scope 展开可用主机 here
-        self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt")]), ("here", "active", []))
+        # #24、#417：池里的清单（regs 里 host 为 pool）：项目页上有「算力池」小卡与一条车道；#671 PR4a 起池只用共享队列，登记带 shared；
+        # 项目处于不限模式时同时按 compute_scope 展开可用主机 here
+        self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt", "pool")]), ("here", "active", []))
         snap = C.collect(self.cfg())
         self.assertEqual([(h["id"], h["label"], h.get("pool")) for h in snap["hosts"]], [("here", "here", None), ("pool", "算力池", True)])
         ln, = snap["lanes"]
-        self.assertEqual((ln["host"], ln.get("pool"), ln["alive"], ln["waiting"]), ("pool", True, False, C.POOL_MIGRATE_WAIT))
+        self.assertEqual((ln["host"], ln.get("pool"), ln.get("shared"), ln["alive"]), ("pool", True, "pool", False))
         self.assertIn("a_done", {j["id"] for j in snap["jobs"]})          # 清单状态经 here 代读到了
-        self.assertEqual([a["key"] for a in snap["alerts"]], [])
+        self.assertEqual([a["key"].split(":")[0] for a in snap["alerts"]], ["lock_dead"])   # 没有 worker 领它、锁里的进程不在：照报
 
 
     def test_pool_lane_running_elsewhere(self):

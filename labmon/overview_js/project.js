@@ -52,7 +52,7 @@ let RMSG = null;                                          // 上一次换、不�
 const regId = (x, q) => `${x.host}\n${nrm(q.root)}\n${q.jobs}`;
 const regHost = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : (D.regs || []).find(x => x.host === id)?.label || id; };
 const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q.project, stop: q.stop || null});
-const regMine = (hid, pid) => { const x = (D.regs || []).find(y => y.host === hid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
+const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
 // 一台主机此刻空着几张卡（没有任务占着的 GPU，含旧 gpu_queue.sh 的任务）：「换到」里给人挑主机用，不进准入
 const freeCards = h => { const gs = h?.status?.info?.gpus || [], busy = new Set(jobsOf(h).flatMap(j => j.gpus || [])); return gs.length ? `空 ${gs.filter(g => !busy.has(g.uuid)).length}/${gs.length} 张卡` : ""; };
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
@@ -97,9 +97,9 @@ function regHostBtns(x, qs, p) {
     `<div class="rn-note">把 <b>${who}</b> 在 <b>${from}</b> 上的 ${n} 条清单改到${to.length > 1 ? "哪台跑：" : ` ${tn} 跑`}</div>${pick}
     <div class="sm mut">${[run ? `${from} 上正在跑的 ${run} 个跑完再走，没跑的到 ${tn} 接着跑` : `没跑的到 ${tn} 接着跑`, gp ? `${gp} 条原来限定了 ${from} 的卡号，换过去不限` : "",
       "暂停时怎么停跟着走；实验会话会收到一条消息"].filter(Boolean).join("。")}。</div>${err()}`, go("mvgo", "换过去"), true);
-  const pool = x.state === "pool", rmText = pool ? "从算力池撤回" : "不用这台";
+  const pool = x.state === "pool", dom = x.host === DOMAIN_ID, rmText = dom ? "撤回共享清单" : pool ? "从算力池撤回" : "不用这台";
   const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, run ? `有 ${run} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!run), popIs("rrm", id), !popIs("rrm", id) ? "" :
-    `<div class="rn-note">${pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
+    `<div class="rn-note">${dom ? `把 <b>${who}</b> 的 ${n} 条同盘共享清单撤回：这块共享盘上各台不再认领其中的任务` : pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
     <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }
@@ -139,7 +139,7 @@ const regMsg = () => RMSG ? `<div class="rn-state">${esc(RMSG)}</div>` : "";
 let ADOPT = null;                                         // {host, sel: {登记 id: 勾没勾}, busy, err}
 function adoptSrc(h) {
   if (h.ephemeral || h.pool_exclusive || isOtherMemberAuto(h)) return null;
-  const me = (D.regs || []).find(x => x.host === h.id);
+  const me = regOf(h.id);
   if (!canWrite() || !me || me.standalone || h.standalone || me.state !== "active" || me.stale || !Array.isArray(me.queues) || me.queues.length || !h.status) return null;
   const src = D.regs.filter(x => !x.standalone && (x.state === "returned" || x.state === "unlisted") && nrm(x.home) === nrm(me.home) && (x.queues || []).some(q => q.project));
   return src.length ? {me, src: [...src.filter(x => x.host === me.prev), ...src.filter(x => x.host !== me.prev)]} : null;
@@ -176,7 +176,7 @@ function adoptCard(h) {
 }
 // 平台操作“换给自己”“开机”做完的那句结果后面：这台还没有登记、上一台（regs 的 prev）留着登记时，提示到主机页接上
 function adoptHint(hid) {
-  const me = (D.regs || []).find(x => x.host === hid), pv = me?.prev && D.regs.find(x => x.host === me.prev);
+  const me = regOf(hid), pv = me?.prev && regOf(me.prev);
   const n = (pv?.queues || []).filter(q => q.project).length;
   return me && Array.isArray(me.queues) && !me.queues.length && n ? `。上一台 ${esc(pv.label || pv.host)} 上登记着 ${n} 条队列：<a href="#/host/${encodeURIComponent(hid)}">到主机页接上</a>` : "";
 }
@@ -358,7 +358,8 @@ function projRegSec(p) {
     const name = h ? `<a href="#/host/${encodeURIComponent(x.host)}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="#/pool" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
       : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
-    const tags = [pool ? `<span class="badge b-acc" ${tip("交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
+    const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? `交给${sharedWhat(DOMAIN_ID).name}的清单：${sharedWhat(DOMAIN_ID).who}逐行认领，在跑的行跑在认领它的那台`
+      : "交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
       : off ? `<span class="badge b-mute">已归还${x.returned ? " " + esc(ts(x.returned)) : ""}</span>` : "",
       x.stale ? `<span class="badge b-warn" ${tip(off ? "代读它的那台在用主机这一轮没连上，或本机不在内网" : "这台这一轮没读到状态")}>这轮没读到，用的是 ${x.t ? esc(ts(x.t)) : "上一轮"} 的</span>` : ""].filter(Boolean);
     const shown = qs.filter(q => !regQuiet(p, x, q)), hid = qs.length - shown.length;

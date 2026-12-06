@@ -159,36 +159,6 @@ class LanTest(unittest.TestCase):
             os.environ["LABMON_HOSTS"] = old
 
 
-    def test_overview_keeps_offers_on_read_failure(self):
-        """#25 第 1 条：在内网、这一轮读某台失败（ssh 抖一下）：沿用它上一轮的 offers（主机项的 offers_kept），挪法建议不消失、不重复叫醒。"""
-        import json
-        import time as tm
-        from unittest import mock
-        hf = Path(self.tmp.name) / "hosts.toml"
-        hf.write_text('[[hosts]]\nid = "h"\nssh = "root@192.0.2.1"\n')
-        old_env = os.environ.get("LABMON_HOSTS")
-        os.environ["LABMON_HOSTS"] = str(hf)
-        try:
-            now = tm.time()
-            H = 3600
-            job = {"host": "o", "root": "/r", "queue": "q.txt", "name": "x", "there": now + 10 * H, "rest": now + H, "end": now + 2 * H, "own": now}
-            off = {"project": "pa", "lane": None, "free": now, "ends": {"o|/r|q.txt": now + 10 * H}, "why": None, "stop": None, "jobs": [job]}
-            sd = state_dir()
-            sd.mkdir(parents=True)
-            st = fake_status(t=now - 70, offers=[off])
-            (sd / "snapshot.json").write_text(json.dumps({"generated": now - 60, "rebalance": {"pa": {"key": "rebalance:pa", "target": "h"}},
-                                                          "hosts": [{"id": "h", "status": st, "worker_up": True, "age": 10}]}))
-            os.environ["LABMON_LAN"] = "on"
-            L._cache.update(t=0.0, v=None)
-            with mock.patch.object(O, "fetch", return_value=(None, "连不上")):
-                snap = O.collect([], use_ssh=True)
-            self.assertEqual(snap["hosts"][0]["offers_kept"]["offers"], [off])
-            self.assertEqual(snap["rebalance"]["pa"]["key"], "rebalance:pa:h:o/q.txt/x")     # 沿用上一轮的 offers：同一挪法（#109）
-        finally:
-            os.environ["LABMON_HOSTS"] = old_env
-            os.environ["LABMON_LAN"] = "off"
-            L._cache.update(t=0.0, v=None)
-
 
 if __name__ == "__main__":
     unittest.main()

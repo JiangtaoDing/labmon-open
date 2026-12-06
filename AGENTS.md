@@ -145,7 +145,7 @@ Issue、PR、评论、源码、测试夹具和 CI 输出均可公开阅读。只
 ### 项目介绍页
 
 [`docs/intro.html`](docs/intro.html) 是给人（维护者与组里用 labmon 的人）看的一页图文介绍，随仓库分发，可在本地浏览器打开。
-正文写 labmon 是什么、各部分怎么配合、看板上各块的意思、告警该怎么办、日常怎么用；关键算法（准入、放行顺序（公平份额、屏障与回填）、推演、依赖、估计与时长、按进度估结束、CPU 与读写、借用、多主机负载均衡提示、保活、续租、掉线判定）每节一张示意图，细节折叠。
+正文写 labmon 是什么、各部分怎么配合、看板上各块的意思、告警该怎么办、日常怎么用；关键算法（准入、放行顺序（公平份额、屏障与回填）、推演、依赖、估计与时长、按进度估结束、CPU 与读写、借用、拉取与外援（共享清单）、保活、续租、掉线判定）每节一张示意图，细节折叠。
 它只概括 `docs/` 与 SKILL，和它们或代码不一致时以它们为准；页头写“内容随当前源码版本维护”，不写提交号。
 
 - 改了用户看得到的功能或关键算法的 PR（含改行为的修复）同步改 `docs/intro.html`：说法、示意图、折叠里的数字；PR 模板有一项勾选，审查一并核对。
@@ -336,7 +336,7 @@ LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off
   测试不依赖跑它的机器：worker 的测试经 `fixtures.no_host` 不读本机的 `/proc` 与 cgroup，launchctl、systemctl、钥匙串、通知都打桩。
   确实只能在 macOS 上跑的个别用例用 `skipUnless(sys.platform == "darwin")` 并在注释里写原因，不整套跳过。
 - 跨主机的逻辑（依赖、公平份额、`peers`、借用）用 `tests/fixtures.Hosts` 写一条多主机用例：共享 HOME 的几台 worker 互相读状态，
-  别的主机的假状态（`todo`、`share`、`plan`、`t`、`stopped`），推进时钟看过期（例子见 `tests/worker/test_offers.py` 的 `CrossHostTest`）。
+  别的主机的假状态（`todo`、`share`、`plan`、`t`、`stopped`），推进时钟看过期（例子见 `tests/worker/test_crosshost.py` 的 `CrossHostTest`）。
 - 改了页面：`tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。
   快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题补在 `tests/pages/checks/` 对应模块（统一入口为 `tests/pages/check.js`）。
   然后在各客户端对应的浏览器工具核对离线预览（`#/`、`#/host/srv-a`、`#/p/proj-a`、`#/fleet`、抽屉），宽屏与窄屏各看一次（截图不进分支，PR 正文按模板用文字写看了哪些路由、各看到了什么），确认控制台没有报错；

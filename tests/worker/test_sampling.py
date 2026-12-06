@@ -704,7 +704,7 @@ class PressTest(UnitBase):
 
     def test_cpu_low_suppressed_for_singlethread_jobs(self):
         # #286：单线程 GPU 任务在 cpus=1 与 cpus=2 下不再触发 cpu_low ↔ cpu_high 互斥告警；
-        # gpu_slack（fit / offers）共用同一抑制口径
+        # gpu_slack（fit）共用同一抑制口径
         t = self.hosts.now()
         use = lambda avg, peak=None: {   # noqa: E731
             "t": t, "pk0": t - 700, "pks": [[t - 60 * i, avg] for i in range(10)],

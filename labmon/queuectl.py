@@ -124,7 +124,7 @@ def pool_for_target(hid: str, *, who=None) -> dict | None:
     if not hid:
         return None
     try:
-        if WP.is_pool_id(hid) or str(hid).startswith("pool:"):
+        if CF.is_entry(hid):
             return CF.resolve_pool(str(hid), who=who)
         return CF.host_pool(str(hid))
     except CF.ConfigError:
@@ -132,7 +132,7 @@ def pool_for_target(hid: str, *, who=None) -> dict | None:
 
 
 def _host_cfg_for(hid: str | None) -> dict | None:
-    if not hid or WP.is_pool_id(hid) or str(hid).startswith("pool:"):
+    if not hid or CF.is_entry(hid):
         return None
     for h in CF.all_hosts():
         if str(h.get("id")) == str(hid):
@@ -193,15 +193,32 @@ def _standalone_user_fence(hc: dict, who: U.Ident, desc: str) -> tuple[str, str,
     return pref, desc, True
 
 
+def domain_fence_pools(project: str | None) -> list[dict]:
+    """同盘域 domain（#671 B4）的目录围栏来源：域里会领这个项目的主机（pool.domain_hosts）所在、配了 user_root_prefix 的共有池（按池 id 排序）。
+    清单交给域就会在这些主机上跑，它们所在池的围栏照样要守，不能因为换成逻辑入口就绕开（独立主机不进域，它们的围栏用不上）。"""
+    if not project:
+        return []
+    try:
+        pm = CF.pools()
+        hs = PO.domain_hosts(project)
+    except CF.ConfigError:
+        return []
+    fps = {p["id"]: p for p in (CF.host_pool(str(h["id"]), pm) for h in hs) if p and p.get("user_root_prefix")}
+    return [fps[k] for k in sorted(fps)]
+
+
 def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
-                         host_cfg: dict | None = None, hid: str | None = None) -> tuple[str | None, str, bool]:
+                         host_cfg: dict | None = None, hid: str | None = None, project: str | None = None) -> tuple[str | None, str, bool]:
     """解析用户在共有算力池、公共固定独立主机或他人共享个人独立主机上的受控目录前缀（唯一实现，#423/#481）。
     返回 (prefix_path, target_desc, require_child)：
     - 个人独立主机（is_personal_host 且 is_standalone）：按 who.name.lower() != host_owner(hc) 判定，不再豁免 admin；
       非机主（含被共享管理员）一律强制围栏至 <data_root>/users/<账号>/projects/<项目>/（或机主 user_root_prefix）；机主本人不受限。
-    - 共有算力池与公共固定独立主机（is_public_standalone）：普通用户受围栏约束，管理员豁免。"""
+    - 共有算力池与公共固定独立主机（is_public_standalone）：普通用户受围栏约束，管理员豁免。
+    - 同盘域 domain（hid 为 DOMAIN，带 project）：按 domain_fence_pools 的第一个池（几个池都配了的由 check_user_root_fence 逐个核）。"""
     if who is None:
         return None, "", False
+    if pool_cfg is None and hid == WP.DOMAIN:
+        pool_cfg = next(iter(domain_fence_pools(project)), None)
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     if hc and CF.is_personal_host(hc) and CF.is_standalone(hc):
         if U.is_non_owner_personal(who, hc):
@@ -220,9 +237,13 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
 
 
 def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None = None, *,
-                          host_cfg: dict | None = None, hid: str | None = None) -> None:
-    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）。
-    越界抛 403。"""
+                          host_cfg: dict | None = None, hid: str | None = None, project: str | None = None) -> None:
+    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）；
+    同盘域 domain 按域里会领这个项目的主机所在池的围栏逐个核（domain_fence_pools，#671 B4）。越界抛 403。"""
+    if pool_cfg is None and hid == WP.DOMAIN:
+        for fp in domain_fence_pools(project):
+            check_user_root_fence(who, root, fp)
+        return
     pref, desc, req_child = user_root_prefix_for(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid)
     if not pref:
         return
@@ -457,7 +478,8 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
     hid = str(entry["host"])
     q = dict(entry["queue"])
     nr, nj = q["root"], q["jobs"]
-    row = next((x for x in regs if isinstance(x, dict) and str(x.get("host") or "") == hid), None)
+    rk = CF.reg_key(hid, entry.get("home"))            # 域 domain 每个 worker_home 一项（config.reg_key）
+    row = next((x for x in regs if isinstance(x, dict) and CF.reg_key(str(x.get("host") or ""), x.get("home")) == rk), None)
     if row is not None:
         qs = row.get("queues")
         if not isinstance(qs, list):
@@ -520,7 +542,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "platform_pool": platform_pool,
         "queue": q_entry,
     }
-    k = (sd_key, str(host), WP.path_key(WP.list_path(nr, nj)))
+    k = (sd_key, CF.reg_key(str(host), home), WP.path_key(WP.list_path(nr, nj)))
     with _RECENT_REGS_LOCK:
         _RECENT_REGS[k] = entry
 
@@ -564,7 +586,7 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
                 eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
                 if eh_norm == h_norm and k[1] != str(host):
                     _RECENT_REGS.pop(k, None)
-            elif k[1] == str(host):
+            elif k[1] == CF.reg_key(str(host), home):
                 _RECENT_REGS.pop(k, None)
 
 
@@ -581,6 +603,7 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
             if k[0] != sd_key:
                 continue
             hid = str(entry["host"])
+            rk = CF.reg_key(hid, entry.get("home"))
             q = entry["queue"]
             nr, nj = q["root"], q["jobs"]
             e_sa = bool(entry.get("standalone"))
@@ -594,7 +617,7 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
                     continue
                 xh = str(x.get("host") or "")
                 x_stale = bool(x.get("stale"))
-                if xh == hid:
+                if CF.reg_key(xh, x.get("home")) == rk:
                     for cur in x.get("queues") or []:
                         if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                             already = True
@@ -619,11 +642,38 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
 
 
 def _reg_pool_id(reg_host: str, q: dict) -> str | None:
-    """登记所属的算力池 id：池里的清单只登记在池入口下（共享队列的带 shared: <池 id>，#671 PR4a）；不在池入口下的为 None。"""
+    """登记所属的算力池 id：池里的清单只登记在池入口下（共享队列的带 shared: <池 id>，#671 PR4a）；不在池入口下的、域 domain 的共享清单为 None。"""
+    if q.get("shared") == WP.DOMAIN:
+        return None
     return q.get("shared") or (WP.pool_id_of(reg_host) if WP.is_pool_id(reg_host) else None)
 
 
-def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None) -> bool:
+def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
+                  snap: dict | None = None) -> tuple[dict | None, str | None]:
+    """命令里的 host 是共享清单入口时它指向哪（#671 B4）：(池配置, 域的 worker_home)。池走 resolve_pool（普通用户只解析到自己是成员的池，
+    没有就 403，管理员 404）；域走 pool.domain_home（一个项目的域只在一块盘上：已有登记就是那块盘，new 新建也只能落在那里；定不了 409），
+    root、jobs 只在域登记分在几块盘上时用来认这条清单在哪块。不是入口的为 (pool_for_target 所属的池, None)。"""
+    if not CF.is_entry(hid):
+        return pool_for_target(hid, who=who), None
+    if hid == WP.DOMAIN:
+        try:
+            return None, PO.domain_home(project, new=new, root=root, jobs=jobs, snap=snap)
+        except CF.ConfigError as e:
+            raise QueueError(409, str(e)) from e
+    try:
+        pcfg = CF.resolve_pool(str(hid), who=who)
+    except CF.ConfigError as e:
+        raise QueueError(400, str(e)) from e
+    if pcfg is None:
+        if who is not None and who.role != "admin":
+            raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
+        raise QueueError(404, f"未配置算力池 {hid}")
+    return pcfg, None
+
+
+def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None, dom_home: str | None = None, reg_home: str | None = None) -> bool:
+    if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份，一个项目只在一块盘上（_entry_target 定的 dom_home）：只认那块盘上的
+        return reg_host == want_host and bool(dom_home) and str(reg_home or "").rstrip("/") == str(dom_home).rstrip("/")
     if reg_host == want_host:
         return True
     if pcfg is not None:
@@ -649,18 +699,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         raise QueueError(400, f"清单文件 jobs 路径无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
-    want_pool_entry = WP.is_pool_id(hid) or str(hid).startswith("pool:")
-    if want_pool_entry:
-        try:
-            pcfg = CF.resolve_pool(str(hid), who=who)
-        except CF.ConfigError as e:
-            raise QueueError(400, str(e)) from e
-        if pcfg is None:
-            if who is not None and who.role != "admin":
-                raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
-            raise QueueError(404, f"未配置算力池 {hid}")
-    else:
-        pcfg = pool_for_target(hid, who=who)
+    want_pool_entry = CF.is_entry(hid)
+    pcfg, dom_home = _entry_target(who, project, hid, root=root, jobs=jobs, snap=snap)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
             try:
@@ -683,7 +723,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
             if not (qr and qj):
                 continue
-            if not _host_matches(xh, q, hid, pcfg if want_pool_entry else None):
+            if not _host_matches(xh, q, hid, pcfg if want_pool_entry else None, dom_home, xhome):
                 continue
             hit = WP.same_list(q, root, jobs) if root else (WP.norm_path(str(qj)) == norm_j)
             if not hit:
@@ -692,8 +732,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                 matches.append({
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
                     "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
-                    "is_pool": bool(WP.is_pool_id(xh)),
-                    "shared": q.get("shared") or None,   # 算力池共享队列的登记（#581）：清单逐行由池内各台认领
+                    "is_pool": bool(WP.is_shared_host(xh)),
+                    "shared": q.get("shared") or None,   # 共享清单的登记（算力池或域，#581、#671 B4）：清单逐行由几台认领
                 })
             elif qp:
                 foreign.append(str(qp))
@@ -710,14 +750,14 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     uniq: dict[tuple[str, str], dict] = {}
     for m in matches:
         k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
-        if k not in uniq or (WP.is_pool_id(uniq[k]["host"]) and not WP.is_pool_id(m["host"])):
+        if k not in uniq or (WP.is_shared_host(uniq[k]["host"]) and not WP.is_shared_host(m["host"])):
             uniq[k] = m
     if len(uniq) > 1:
         dirs = "、".join(sorted({m["root"] for m in uniq.values()}))
         raise QueueError(400, f"匹配到多条同名清单 {jobs}（目录：{dirs}），请用 --root 明确指定目录")
 
     chosen = next(iter(uniq.values()))
-    if who is not None and not WP.is_pool_id(chosen["host"]):
+    if who is not None and not WP.is_shared_host(chosen["host"]):
         if who.role == "admin":
             try:
                 U.need_host(who, chosen["host"])
@@ -732,7 +772,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else None)
-    check_user_root_fence(who, nr, eff_pool, hid=chosen["host"])
+    check_user_root_fence(who, nr, eff_pool, hid=chosen["host"], project=project)
     return chosen
 
 
@@ -749,7 +789,7 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
 
     wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
     pool_hosts: set[str] | None = None
-    if host and (WP.is_pool_id(host) or str(host).startswith("pool:")):
+    if host and (CF.is_entry(host)):
         pcfg = pool_for_target(host)
         if pcfg:
             pool_hosts = set(pcfg.get("hosts") or ())
@@ -1703,18 +1743,8 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             raise QueueError(400, f"清单文件 jobs 无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
-    want_pool = bool(host and (WP.is_pool_id(host) or str(host).startswith("pool:")))
-    if want_pool:
-        try:
-            pcfg = CF.resolve_pool(str(host), who=who)
-        except CF.ConfigError as e:
-            raise QueueError(400, str(e)) from e
-        if pcfg is None:
-            if who is not None and who.role != "admin":
-                raise QueueError(403, f"你没有使用算力池 {host} 的权限或尚未配置可用算力池")
-            raise QueueError(404, f"未配置算力池 {host}")
-    else:
-        pcfg = pool_for_target(host, who=who) if host else None
+    want_pool = bool(host and (CF.is_entry(host)))
+    pcfg, dom_home = _entry_target(who, project, host, root=root, jobs=jobs, snap=snap) if host else (None, None)
     if who is not None and host and not want_pool:
         if who.role == "admin":
             try:
@@ -1742,13 +1772,13 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             qr, qj = q.get("root"), q.get("jobs")
             if not (qr and qj):
                 continue
-            if host and not _host_matches(xh, q, host, pcfg if want_pool else None):
+            if host and not _host_matches(xh, q, host, pcfg if want_pool else None, dom_home, xhome):
                 continue
             if who is not None and not U.may_host(who, xh):
                 qp = _reg_pool_id(xh, q)
                 if who.role == "admin" or not (qp and PO.member(who, qp)):
                     continue
-            if adm_projs is not None and not WP.is_pool_id(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
+            if adm_projs is not None and not WP.is_shared_host(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
                 blocked_personal = True
                 continue
             if norm_r and norm_j:
@@ -1813,7 +1843,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             if q.get("error"):
                 lines_out.append(f"  ! {q['error']}")
             for r in q["rows"]:
-                at = f"@{r['host']}" if r.get("host") and WP.is_pool_id(q["host"]) else ""
+                at = f"@{r['host']}" if r.get("host") and WP.is_shared_host(q["host"]) else ""
                 lines_out.append(f"  [{r['status']}{at}] {r['line']}")
     return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
 
@@ -1989,7 +2019,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
 def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str, to_host: str, to_jobs: str,
               job_names: list[str], *, from_root: str | None = None, to_root: str | None = None,
               before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
-    """同项目跨清单安全挪行（服务 rebalance: 闭环）与同清单内原子重排（#400）：
+    """同项目跨清单安全挪行（如把被挡住的行挪进共享清单）与同清单内原子重排（#400）：
     - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（_REMOTE_REORDER）：
       核对未运行/未结束、--before 锚点与未完成依赖护栏、过 _check_cycle（含 par_window_blocks）后原子落盘并记审计；
     - 跨清单时：
@@ -2327,7 +2357,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         except ValueError as e:
             raise QueueError(400, str(e)) from e
         if who is not None and who.role != "admin":
-            if WP.is_pool_id(sh) or sh.startswith("pool:"):
+            if CF.is_entry(sh) and sh != WP.DOMAIN:      # 域按项目判（上面 need_project 之外不再按主机核）
                 try:
                     pcfg = CF.resolve_pool(sh, who=who)
                 except CF.ConfigError as e:
@@ -2376,7 +2406,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
     uniq: dict[tuple[str, str], dict] = {}
     for m in matches:
         k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
-        if k not in uniq or (WP.is_pool_id(uniq[k]["host"]) and not WP.is_pool_id(m["host"])):
+        if k not in uniq or (WP.is_shared_host(uniq[k]["host"]) and not WP.is_shared_host(m["host"])):
             uniq[k] = m
     if len(uniq) > 1 and norm_r:
         nr_k = WP.path_key(norm_r)
@@ -2388,7 +2418,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))
     eff_pool = pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else pool_for_target(chosen["host"], who=who)
-    check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"])
+    check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"], project=project)
     return chosen
 
 
@@ -2415,12 +2445,16 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     nj_raw = validate_new_queue_name(jobs)
 
     snap = snapshot() if snap is None else snap
-    want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
+    want_pool = CF.is_entry(hid)
     data_root: str | None = None
     host_data_root: str | None = None
     allow_outside = False
     non_owner_personal = False
-    if want_pool:
+    eff_pool: dict | None = None
+    if hid == WP.DOMAIN:                     # 域（#671 B4）：登记在项目的域盘（pool.domain_home new：已有登记的那块盘，没有时按可用算力）下的 hosts/domain/shared
+        _, target_home = _entry_target(who, project, hid, new=True, snap=snap)
+        target_hid, standalone = WP.DOMAIN, False
+    elif want_pool:
         try:
             pcfg = CF.resolve_pool(hid, who=who)
         except CF.ConfigError as e:
@@ -2469,7 +2503,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             if not allow_outside:
                 data_root = host_data_root
 
-    if err := PJ.check_compute_target(project, target_hid, who=who):
+    if err := PJ.check_compute_target(project, target_hid, who=who, snap=snap):
         raise QueueError(403, err)
 
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap) if env_from else None
@@ -2501,7 +2535,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             if cand_roots:
                 hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）"
             else:
-                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
                 if u_pref:
                     base = u_pref.rstrip("/")
                     pbase = base if base.endswith("/projects") else f"{base}/projects"
@@ -2510,7 +2544,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                     dr = None
                     if not want_pool and hc and hc.get("data_root"):
                         dr = str(hc["data_root"])
-                    elif want_pool and eff_pool:
+                    elif eff_pool:
                         act_map = {str(h["id"]): h for h in CF.active_hosts()}
                         for ph in eff_pool.get("active_hosts") or []:
                             if ph in act_map and act_map[ph].get("data_root"):
@@ -2524,7 +2558,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
-    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
     host_urp = (None if want_pool else (hc.get("user_root_prefix") if hc else None))
     if data_root and WP.is_abs_path(data_root):
         urp_chk = host_urp if (isinstance(host_urp, str) and not host_urp.strip().startswith("~")) else None
@@ -2564,7 +2598,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
     env_rel = re.sub(r"\.txt$", ".env", nj)
 
-    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
     new_spec: dict = {
         "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
         "data_root": data_root, "user_root_prefix": host_urp,
@@ -2607,9 +2641,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         project=project,
         home=target_home,
         standalone=standalone,
-        label=(eff_pool["label"] if want_pool else (hc.get("label") or target_hid)),
+        label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else eff_pool["label"] if want_pool else (hc.get("label") or target_hid)),
         is_pool=want_pool,
-        pool_id=(eff_pool["id"] if want_pool and eff_pool else None),
+        pool_id=(WP.DOMAIN if hid == WP.DOMAIN else eff_pool["id"] if want_pool and eff_pool else None),
         platform_pool=(None if want_pool else (hc.get("platform_pool") if hc else None)),
         stop=stop,
     )
@@ -2659,9 +2693,21 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
             raise QueueError(400, f"清单目录 root 无效：{root}")
         norm_r = WP.norm_path(r_raw)
 
-    want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
+    want_pool = CF.is_entry(hid)
     pcfg: dict | None = None
-    if want_pool:
+    if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
+        # 再加上快照里在跑本项目域行、在这块盘上的主机：已从可用算力里去掉、还在收尾的主机上的行照样终止得了
+        snap = snapshot() if snap is None else snap
+        _, dom_home = _entry_target(who, project, hid, snap=snap)
+        dk = CF.home_key({"id": WP.DOMAIN, "worker_home": dom_home})
+        target_hosts = list(dict.fromkeys([str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)] + [
+            str(e["id"]) for e in (snap or {}).get("hosts") or [] if e.get("id") and e.get("home")
+            and CF.home_key({"id": WP.DOMAIN, "worker_home": e["home"]}) == dk
+            and any(isinstance(j, dict) and j.get("project") == project and j.get("shared") == WP.DOMAIN for j in (e.get("status") or {}).get("running") or [])]))
+        if not target_hosts:
+            raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，也没有在跑它的域任务的主机")
+        target_label = CF.DOMAIN_LABEL
+    elif want_pool:
         try:
             pcfg = CF.resolve_pool(hid, who=who)
         except CF.ConfigError as e:
@@ -2682,9 +2728,9 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         try:
             if who.role != "admin":
                 U.need_project(who, project)
-            if want_pool:
+            if pcfg is not None:
                 U.need_host(who, pcfg["host_id"])
-            else:
+            elif not want_pool:
                 U.need_host(who, hid)
                 U.need_host_project(who, hid, project)
         except U.Denied as e:
@@ -2701,7 +2747,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
             continue
         st = e.get("status") or {}
         for j in st.get("running") or []:
-            if not isinstance(j, dict) or j.get("name") != job_name:
+            if not isinstance(j, dict) or j.get("name") != job_name or (hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN):   # 域只认域清单的行
                 continue
             jr = WP.norm_path(str(j["root"])) if j.get("root") else None
             if norm_r and jr and WP.path_key(jr) != WP.path_key(norm_r):
@@ -2742,7 +2788,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
     if chosen["root"]:
         eff_pool = pcfg or pool_for_target(th, who=who)
-        check_user_root_fence(who, chosen["root"], eff_pool, hid=th)
+        check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)

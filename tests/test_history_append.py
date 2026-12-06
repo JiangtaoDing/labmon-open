@@ -192,7 +192,6 @@ label = "主机二"
                 {"id": "h1", "busy": [{"i": 0, "m10": 45.0}]},
                 {"id": "h2", "busy": [{"i": 0, "m10": 65.0}]},
             ],
-            "rebalance": {},
             "pool": {"lists": {}},
             "wake": [],
         }
@@ -279,7 +278,7 @@ returned = "2026-11-01"
         hist_path = out_dir / ".labmon" / "history.jsonl"
         t0 = 1700000000.0
         with mock.patch.object(C.time, "time", return_value=t0):
-            snap = C.build(cfg, {"h-ret": (None, None)}, out_dir, glob_snap={"hosts": [], "rebalance": {}, "pool": {"lists": {}}, "wake": []})
+            snap = C.build(cfg, {"h-ret": (None, None)}, out_dir, glob_snap={"hosts": [], "pool": {"lists": {}}, "wake": []})
         self.assertFalse(hist_path.exists())
         self.assertEqual(DB.read_history("demo-empty"), [])
         self.assertEqual(snap["history"], [])
@@ -306,7 +305,7 @@ label = "主机二"
         )
         cfg = CF.load(cfg_path)
         out_dir = self.d / "out_debounce"
-        glob_snap = {"hosts": [], "rebalance": {}, "pool": {"lists": {}}, "wake": []}
+        glob_snap = {"hosts": [], "pool": {"lists": {}}, "wake": []}
         t0 = 1700000000.0
 
         # 第 1 轮 t0：首次采样，两台均落库
@@ -449,7 +448,7 @@ jobs = "q.txt"
                 {"id": "h1", "busy": [{"i": 0, "m10": 60.0, "now": 60.0}]},
                 {"id": "h2", "busy": [{"i": 0, "m10": 1.0, "now": 1.0}]},
             ],
-            "rebalance": {}, "pool": {"lists": {}}, "wake": [],
+            "pool": {"lists": {}}, "wake": [],
         }
 
         with mock.patch.object(C.time, "time", return_value=t_now):
@@ -562,7 +561,7 @@ jobs = "q.txt"
             {"t": t0 - 15 * 60 + i * 60, "host": "h1", "ok": True, "util": [0.0], "mem": [512]}
             for i in range(16)
         ])
-        glob_snap = {"hosts": [], "rebalance": {}, "pool": {"lists": {}}, "wake": []}
+        glob_snap = {"hosts": [], "pool": {"lists": {}}, "wake": []}
 
         def _probe_with_job(util: float, ts: float) -> dict:
             p = _make_probe(util, t=ts)

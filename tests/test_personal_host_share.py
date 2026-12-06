@@ -402,9 +402,9 @@ class PersonalHostShareP1Test(unittest.TestCase):
         self.assertEqual(QCTL.user_root_prefix_for(boss, host_cfg=h_map["pub-sa"]), (None, "", False))
         self.assertEqual(QCTL.user_root_prefix_for(alice, host_cfg=h_map["pub-sa"])[0], str(work / "users" / "alice" / "projects"))
 
-    def test_worker_allowed_projects_restrict_env_rebalance_and_notify_isolation(self):
-        """矩阵 4：_host_allowed_projects / sched.json allowed_projects / LABMON_RESTRICT_PROJECTS / rebalance / miss 通知隔离。"""
-        from labmon import agent as AG, labmon_agent as LA, rebalance as RB, serve as SV, workerctl as WCTL
+    def test_worker_allowed_projects_restrict_env_depchain_and_notify_isolation(self):
+        """矩阵 4：_host_allowed_projects / sched.json allowed_projects / LABMON_RESTRICT_PROJECTS / depchain / miss 通知隔离。"""
+        from labmon import agent as AG, labmon_agent as LA, depchain as DC, serve as SV, workerctl as WCTL
         CF, OV, PJ = self.CF, self.OV, self.PJ
 
         self.hosts_path.write_text(
@@ -473,13 +473,13 @@ class PersonalHostShareP1Test(unittest.TestCase):
         h_revoked = dict(h_map["bob-sh"], users=["bob", "boss"])
         self.assertEqual(OV._host_allowed_projects(h_revoked), {"p-bob", "p-boss", "p-legacy"})
 
-        # 5. rebalance 放行机主与被共享成员、拦截未共享成员 carol
-        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-bob", self.U.owner_of))
-        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-alice", self.U.owner_of))
-        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-boss", self.U.owner_of))
-        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-legacy", self.U.owner_of))
-        self.assertFalse(RB._priv_host_allows_project(h_map["bob-sh"], "p-carol", self.U.owner_of))
-        self.assertFalse(RB._priv_host_allows_project(h_map["boss-priv"], "p-alice", self.U.owner_of))
+        # 5. 依赖链唤醒（depchain）放行机主与被共享成员、拦截未共享成员 carol
+        self.assertTrue(DC._priv_host_allows_project(h_map["bob-sh"], "p-bob", self.U.owner_of))
+        self.assertTrue(DC._priv_host_allows_project(h_map["bob-sh"], "p-alice", self.U.owner_of))
+        self.assertTrue(DC._priv_host_allows_project(h_map["bob-sh"], "p-boss", self.U.owner_of))
+        self.assertTrue(DC._priv_host_allows_project(h_map["bob-sh"], "p-legacy", self.U.owner_of))
+        self.assertFalse(DC._priv_host_allows_project(h_map["bob-sh"], "p-carol", self.U.owner_of))
+        self.assertFalse(DC._priv_host_allows_project(h_map["boss-priv"], "p-alice", self.U.owner_of))
 
         # 6. overview.health + push_host_users：个人共享机上被共享成员项目缺文件告警仅推给该项目主人，不泄露给机主
         per_host: dict[str, list[str]] = {}

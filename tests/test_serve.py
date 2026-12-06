@@ -1716,6 +1716,39 @@ class AuthTest(unittest.TestCase):
                                       "items": [{"root": "/root", "jobs": "own.txt"}]}, tok=amy)[0], 200)
             self.assertEqual(run.call_args.kwargs, {"home": None, "expect_project": "exp"})
 
+    def test_reg_rm_and_move_domain_home_from_snapshot(self):
+        """#671 B4（Codex 审查）：在页面上撤回、搬走同盘域 domain 的登记：请求里的 home 不算数，按 pool.domain_home 定的盘代办
+        （一个项目的域只在一块盘上；分在两块盘上时只在一块上的那条可以单独撤，一次撤两块盘上的 409）。"""
+        amy = make_token("amy", role="user", scopes=("project",))
+        PJ.put_config("exp", 'id = "exp"\n', owner="amy")
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nworker_home = "/disk1/labmon"\nusers = ["amy"]\n')
+        save_json(state_dir() / "snapshot.json", {"regs": [
+            {"host": "domain", "home": "/disk2/labmon", "queues": [{"root": "/disk2/exp", "jobs": "other.txt", "project": "exp", "shared": "domain"}]},
+            {"host": "domain", "home": "/disk1/labmon", "queues": [{"root": "/disk1/exp", "jobs": "d.txt", "project": "exp", "shared": "domain"}]},
+        ]})
+        with mock.patch.object(S.W, "run_out", return_value=(0, "完成")) as run, mock.patch.object(S.L, "check", return_value={"ok": True}):
+            st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "home": "/fake", "project": "exp",
+                                                     "items": [{"root": "/disk1/exp", "jobs": "d.txt"}]}, tok=amy)
+            self.assertEqual(st, 200, r)
+            self.assertEqual(run.call_args.args[:2], ("rm", "domain"))
+            self.assertEqual(run.call_args.kwargs, {"home": "/disk1/labmon", "expect_project": "exp"})
+            run.reset_mock()
+            st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "project": "exp", "items": [
+                {"root": "/disk1/exp", "jobs": "d.txt"}, {"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=amy)
+            self.assertEqual(st, 409, r)                                                   # 分在两块盘上：一次只动一块盘上的
+            run.assert_not_called()
+            # 管理员也不信请求里的 home：按 pool.domain_home 定的盘代办（#699）
+            boss = make_token("boss", role="admin", scopes=("admin", "project"))
+            st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "home": "/fake", "project": "exp",
+                                                     "items": [{"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=boss)
+            self.assertEqual(st, 200, r)
+            self.assertEqual(run.call_args.kwargs.get("home"), "/disk2/labmon")
+        # 搬走：从域搬出的来源盘按 pool.domain_home 定，请求里伪造的 home 绕不过“不在同一块共享盘”
+        with mock.patch.object(S.W, "run_out", return_value=(0, "完成")) as run:
+            with self.assertRaisesRegex(K.ConfigError, "不在同一块共享盘"):
+                S.reg_move("a", [{"host": "domain", "project": "exp", "root": "/disk2/exp", "jobs": "other.txt", "home": "/disk1/labmon"}])
+            run.assert_not_called()
+
     def test_focus_owner_and_isolation(self):
         """#535：优先、撤销优先向项目主人开放（页面与命令行两个入口，仅本人名下项目，绝不越权动他人项目或无权主机）；权重仍仅限管理员。"""
         amy = make_token("amy", role="user", scopes=("project",))
@@ -3850,26 +3883,6 @@ class ProjectReloadTest(unittest.TestCase):
             self.assertEqual((proj.id, proj.cfg["id"]), ("out", "out"))
             self.assertIn("沿用旧配置", buf.getvalue())
             self.assertIn("登记目录里的配置 id 改成了 renamed", buf.getvalue())
-
-
-class AlertLogTest(unittest.TestCase):
-    def test_rebalance_time_tail_not_logged(self):
-        # #25 审查非阻塞 3：挪法建议句尾的“按 HH:MM 的推演”每轮都变；服务日志判告警变没变时不看它（页面与 wait 照样显示），
-        # 免得建议一直在时每个项目每轮往 labmon.log 记一整行
-        import contextlib
-        import io
-        from unittest import mock
-        from labmon import serve as SV
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td + "/state"}):
-            d = Path(td)
-            proj = Project(register(write_config(d, d / "proj", d / "out")), interval=3600)
-            text = "把 o 上 /r/q.txt 的 a5 挪到 t（接在 /r/r.txt 后面）：整批预计从 11-10 02:00 提前到 11-09 20:00（早 6.0 小时）；按 %s 的推演"
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), mock.patch.object(proj, "_reload"):
-                for hm in ("14:02", "14:04", "14:06"):
-                    with mock.patch.object(SV.C, "collect", return_value={"alerts": [{"key": "rebalance:pa", "msg": text % hm, "page": ""}]}):
-                        proj.once()
-            self.assertEqual(buf.getvalue().count("告警 1 条"), 1, buf.getvalue())
 
 
 class ParseUntilTest(unittest.TestCase):

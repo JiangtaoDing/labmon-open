@@ -17,7 +17,6 @@ from labmon import config as C
 from labmon import fleetboot as FB
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
-from labmon import rebalance as RB
 from labmon import serve as S
 from labmon import users as U
 from labmon import workerctl as W
@@ -337,52 +336,6 @@ exclusive = true
         self.assertIn("srv-a", out)
         self.assertNotIn("srv-b", out)
 
-    def test_rebalance_respects_compute_scope_with_multihost_fixture(self):
-        # 使用多主机夹具 tests/fixtures.Hosts 构造多台共享 worker_home 的主机状态并验证 rebalance.suggest
-        _write_hosts(self.hf, self._base_hosts_toml())
-        PJ.set_compute("p2", ["srv-a", "pool:gpu"], "boss", who=self.admin_id)
-        mh = FX.Hosts(self.root / "mh")
-        self.addCleanup(mh.close)
-        now = mh.now()
-        # 模拟三台目标机（srv-b 在范围外、p-2 在逻辑池内、lent-p2 为借用机）都对 p2 给出大幅提前的 offer
-        def _make_entry(hid: str, *, borrow: dict | None = None, pool_id: str | None = None):
-            st_path = mh.status(hid, offers=[{
-                "project": "p2", "lane": None, "free": now,
-                "ends": {"srv-a|/data/p2|q.txt": now + 10800},
-                "jobs": [{"host": "srv-a", "root": "/data/p2", "queue": "q.txt", "name": "j1",
-                          "there": now + 10800, "rest": now + 600, "end": now + 1800, "own": now}],
-            }])
-            st = json.loads(st_path.read_text())
-            e = {"id": hid, "label": hid, "worker_up": True, "lan_off": False, "stopped": None, "status": st}
-            if borrow:
-                e["borrow"] = borrow
-            if pool_id:
-                e["pool_id"] = pool_id
-                e["pool_exclusive"] = True
-            return e
-
-        # 仅 srv-b 给出 offer 时：因 srv-b 不在 p2 的 compute_scope 内，rebalance 必须过滤掉不推荐
-        e_b = _make_entry("srv-b")
-        res_blocked = RB.suggest([e_b], {}, now)
-        self.assertNotIn("p2", res_blocked)
-
-        # 池内主机 p-2 给出 offer 时：通过第二层池展开在范围内，正常产出推荐
-        e_p2 = _make_entry("p-2", pool_id="gpu")
-        res_pool = RB.suggest([e_b, e_p2], {}, now)
-        self.assertIn("p2", res_pool)
-        self.assertEqual(res_pool["p2"]["target"], "p-2")
-
-        # 命中借用机 lent-p2 给出 offer 时：通过第三层借用派生在范围内，正常产出推荐
-        e_bor = _make_entry("lent-p2", borrow={"holder": "ERIN", "since": now - 600, "for": ["p2"]})
-        res_bor = RB.suggest([e_b, e_bor], {}, now)
-        self.assertIn("p2", res_bor)
-        self.assertEqual(res_bor["p2"]["target"], "lent-p2")
-
-        # 限定给 p1 的借用机 lent-p1 即使给出 offer，也绝不推荐给 p2
-        e_other_bor = _make_entry("lent-p1", borrow={"holder": "CARL", "since": now - 600, "for": ["p1"]})
-        res_other = RB.suggest([e_other_bor], {}, now)
-        self.assertNotIn("p2", res_other)
-
     def test_admin_edit_preserves_owner_member_auto(self):
         # 管理员编辑普通用户项目 compute 时，自动保留原配置中属于该项目主人的不可见 member_auto 主机，防误删
         _write_hosts(self.hf, """
@@ -428,7 +381,7 @@ port = 22
                 "static_hosts": ["srv-a", "srv-secret"], "pools": [], "pool_hosts": [],
                 "borrowed_hosts": [], "hosts": ["srv-a", "srv-secret"], "stale": ["srv-gone"],
             }}],
-            "archived": [], "rebalance": {}, "colors": {}, "regs": [], "occ": {},
+            "archived": [], "colors": {}, "regs": [], "occ": {},
         }
         save_json(state_dir() / "snapshot.json", snap)
         uv = U.view(self.amy_id, snap)

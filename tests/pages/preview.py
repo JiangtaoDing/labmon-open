@@ -223,9 +223,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                     "pools": [{"id": p["id"], "host_id": p["host_id"], "label": p["label"],
                                "hosts": [h["id"] for h in p.get("hosts") or []], "members": list(p.get("members") or []),
                                "member_weights": dict(p.get("member_weights") or {}),
-                               "exclusive": bool(p.get("exclusive")), "shared": bool(p.get("shared")), "worker_home": "/root/data1/labmon",
+                               "exclusive": bool(p.get("exclusive")), "worker_home": "/root/data1/labmon",
                                "user_root_prefix": "/root/data1/{user}",
-                               "pending": p.get("pending", 0), "placed": p.get("placed", 0)} for p in p_list],
+                               "lists": (p.get("queue") or {}).get("lists", 0)} for p in p_list],
                     "hosts": [
                         {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",

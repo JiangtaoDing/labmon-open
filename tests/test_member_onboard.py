@@ -575,22 +575,6 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
                 self.assertIsNone(w.override_hit({"project": "p-alice", "name": "s2", "kind": "slot"}))
                 self.assertEqual(w.override_hit({"project": "p-admin", "name": "s1", "kind": "slot"})[0], "owner")
 
-                # 3. worker.offers() 同样硬过滤非本人项目，绝不为他人项目生成挪法建议或 why（#236）
-                peer_dir = home / "hosts" / "fixed-a"
-                peer_dir.mkdir(parents=True)
-                now = time.time()
-                (peer_dir / "status.json").write_text(json.dumps({
-                    "t": now, "running": [], "waiting": [], "queues": [],
-                    "todo": [{"project": "p-admin", "root": str(root / "b"), "queue": "jobs.txt", "jobs": ["j1"]}],
-                    "plan": {"lanes": [{"kind": "queue", "project": "p-admin", "root": str(root / "b"), "queue": "jobs.txt",
-                                        "jobs": [{"name": "j1", "t0": now + 100, "t1": now + 7200}]}]},
-                }))
-                w.peers(now)
-                offs = w.offers([], {"cards": [], "ngpus": 0, "limit": 64.0, "room": 50.0, "margin": 8.0, "cpu_cap": 8, "cpu_room": 8.0,
-                                     "jobs": [], "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
-                                     "who": "labmon 之外的进程", "kept": False, "cut": None, "brief": False,
-                                     "gholds": {}, "gangs": {}, "gfirst": {}}, now, w.policy(), set(), {}, {})
-                self.assertEqual([o["project"] for o in offs], [])
             finally:
                 if old_rp is None:
                     os.environ.pop("LABMON_RESTRICT_PROJECTS", None)
@@ -599,7 +583,7 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
 
 
 class MemberAutoIsolationAndStoppedTest(unittest.TestCase):
-    """Issue #236：彻底隔离他人 member_auto 主机（视图/HTTP/API/CLI/rebalance/assign/reg_move）及历史 stopped 清理回归测试。"""
+    """Issue #236：彻底隔离他人 member_auto 主机（视图/HTTP/API/CLI/assign/reg_move）及历史 stopped 清理回归测试。"""
 
     def setUp(self):
         no_git_env()
@@ -647,10 +631,9 @@ pool = "pool-public"
                 os.environ[k] = v
         self.tmp.cleanup()
 
-    def test_admin_isolation_across_config_view_api_assign_reg_move_rebalance(self):
+    def test_admin_isolation_across_config_view_api_assign_reg_move(self):
         """管理员默认隔离他人 member_auto（srv-alice），保留管理员本人 member_auto（srv-admin-ma）与自用机（fixed-a）；组员本人照常可见可用。"""
         from labmon import api as A
-        from labmon import rebalance as RB
 
         # 1. config 唯一判定：member_owner / is_other_member_auto / own_hosts / home_host 优先非 member_auto
         hs = {h["id"]: h for h in C.active_hosts()}
@@ -724,23 +707,6 @@ pool = "pool-public"
             A.override("pause", "p-admin", None, None, True, by="admin", who=self.admin_id)
         self.assertNotIn("srv-alice", m_ovr.call_args.args[3])
 
-        # 4. rebalance.suggest 过滤他人 member_auto 的 offers，绝不把 srv-alice 推荐给 p-admin
-        now = time.time()
-        rb_hosts = [
-            {"id": "srv-alice", "label": "10（ALICE）", "member_auto": True, "member_account": "alice", "worker_up": True,
-             "lan_off": False, "stopped": None, "status": {"offers": [
-                 {"project": "p-admin", "lane": None, "free": now, "ends": {"fixed-a|/r|q": now + 7200},
-                  "jobs": [{"host": "fixed-a", "root": "/r", "queue": "q", "name": "j1", "there": now + 7200, "rest": now + 100, "end": now + 600, "own": now}],
-                  "why": None, "stop": None, "idle": True},
-                 {"project": "p-alice", "lane": None, "free": now, "ends": {"fixed-a|/r|q2": now + 7200},
-                  "jobs": [{"host": "fixed-a", "root": "/r", "queue": "q2", "name": "ja", "there": now + 7200, "rest": now + 100, "end": now + 600, "own": now}],
-                  "why": None, "stop": None, "idle": True},
-             ]}},
-        ]
-        sug = RB.suggest(rb_hosts, {}, now)
-        self.assertNotIn("p-admin", sug)
-        self.assertIn("p-alice", sug)
-
     def test_http_endpoints_isolate_other_member_auto_and_clear_stopped_on_manage(self):
         """HTTP GET /、/overview.json、/api/hosts、POST /collect 对管理员排除他人 member_auto；workerctl stop 写 manual: 且 clear_stopped 实际删文件。"""
         import subprocess
@@ -756,7 +722,7 @@ pool = "pool-public"
             ],
             "occ": {"fixed-a": [], "srv-alice": []},
             "regs": [{"host": "fixed-a", "state": "active", "queues": []}, {"host": "srv-alice", "state": "active", "queues": []}],
-            "projects": [], "archived": [], "colors": {}, "rebalance": {}, "fleet": FV.view(), "disk": {}, "pool": None, "sched": None, "server": {"role": "primary"},
+            "projects": [], "archived": [], "colors": {}, "fleet": FV.view(), "disk": {}, "pool": None, "sched": None, "server": {"role": "primary"},
         }
         save_json(state_dir() / "snapshot.json", snap)
         CO.write_page("overview.html", snap, state_dir() / "index.html")

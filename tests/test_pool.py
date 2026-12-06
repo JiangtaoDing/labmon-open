@@ -2,7 +2,7 @@
 - 旧借用推广型算力池字段（lend / lend_hours / borrow_pool）与旧路由彻底移除；
 - `[pools.<id>]` 多池配置强校验（非法 id、重名、非 share_host、独立机、借用机、跨 worker_home、单机双池互斥、默认池解析、exclusive 缺省 true）；
 - 权限与隐私隔离（池成员 / 通配 * / 非成员 / 管理员、pool.summary 脱敏、kind=pool 归 sched 分类且按本人项目过滤、exclusive=true 拦截直投单台）；
-- 池只用共享队列（#671 PR4a）：pool.tick 不落机不搬，只把还没迁的整条登记一次迁成共享（主租约与内网、冷却、只写类别）、出池卡共享队列统计；
+- 池只用共享队列（#671 PR4a）：pool.tick 不落机不搬，只记失联、出池卡共享队列统计；
 - 多池共存、worker status/fit --list/add/rm 路由、借来主机认领与失联跟踪。
 不连服务器：ssh 打桩，主机清单与状态目录都在临时目录。
 
@@ -31,6 +31,7 @@ from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
+from labmon.state import load_json, save_json, state_dir  # noqa: E402
 
 HOSTS = """[[hosts]]
 id = "here"
@@ -279,24 +280,23 @@ members = ["bob"]
         self.assertEqual(CF.resolve_pool("pool")["id"], "pool")
         self.assertEqual(CF.resolve_pool("pool")["host_id"], "pool")
 
-    def test_shared_key_ignored_and_agent_host_rejected(self):
-        # #671 PR4a：池只用共享队列。旧的 [pools.<id>] shared 读到忽略（可删，2026-12-31），结果里不再有这个键；
+    def test_shared_key_rejected_and_agent_host_rejected(self):
+        # #671 PR4a：池只用共享队列。旧的 [pools.<id>] shared 开关 #671 PR4b 起按“不认识”报错；
         # 池里有出站 Agent 主机一律报错（不再只在开共享时拒），原因与池编辑页候选主机的说法同一句
         base = '[pools.a100]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
-        for extra in ("", "shared = false\n", "shared = true\n", "shared = 1\n"):
+        self.write_shared(base)
+        self.assertNotIn("shared", CF.pools()["a100"])
+        for extra in ("shared = false\n", "shared = true\n"):
             self.write_shared(base + extra)
-            self.assertNotIn("shared", CF.pools()["a100"])
+            with self.assertRaises(CF.ConfigError) as e:
+                CF.pools()
+            self.assertIn("不认识 shared", str(e.exception))
         ag = '[[hosts]]\nid = "ag1"\ntransport = "agent"\nstandalone = false\nworker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nshare_host = true\n\n'
         self.write_shared(ag + '[pools.a100]\nhosts = ["h1", "ag1"]\nmembers = ["alice"]\n')
         with self.assertRaises(CF.ConfigError) as e:
             CF.pools()
         self.assertIn("ag1", str(e.exception))
         self.assertIn(CF.POOL_AGENT_WHY, str(e.exception))
-        # 保存池时去掉旧的 shared 行
-        self.write_shared(base + "shared = true\n")
-        with mock.patch.object(LS, "need", lambda *a, **k: None):
-            CF.save_pool("a100", hosts=["h1", "h2"], members=["alice"], by="boss")
-        self.assertNotIn("shared", (self.d / "hosts.toml").read_text())
 
     def test_validation_rejects_bad_configs(self):
         cases = [
@@ -445,18 +445,17 @@ members = ["alice"]
             "pools": [{"id": "a100", "host_id": "pool:a100", "label": "A100 共有池", "exclusive": True,
                        "members": ["alice"], "hosts": [{"id": "h1", "online": True}], "online": 1, "total": 2,
                        "gpus": 2, "free_gpus": 1, "running": 1, "queued": 0,
-                       "queue": {"lists": 2, "claims": {"h1": 1}, "backlog": 3}, "migrate": {"left": 1, "why": None}}],
+                       "queue": {"lists": 2, "claims": {"h1": 1}, "backlog": 3}}],
         }
         # #550：管理员保留完整池管理（含 members）；#671 PR4a：池卡只有共享队列统计（不带清单路径与项目），成员与管理员看到一样的数
         adm = P.summary(snap_pool, who("boss", "admin"))
         self.assertEqual(adm["pools"][0]["members"], ["alice"])
         self.assertEqual(adm["pools"][0]["queue"]["backlog"], 3)
         self.assertNotIn("lists", adm)
-        # 池成员 alice：看不到 members，共享队列统计与待迁条数照看
+        # 池成员 alice：看不到 members，共享队列统计照看
         mem = P.summary(snap_pool, who("alice"))
         self.assertNotIn("members", mem["pools"][0])
         self.assertEqual(mem["pools"][0]["queue"], {"lists": 2, "claims": {"h1": 1}, "backlog": 3})
-        self.assertEqual(mem["pools"][0]["migrate"]["left"], 1)
         self.assertNotIn("/data/lab", json.dumps(mem, ensure_ascii=False))
         # 非池成员 bob：返回 None
         self.assertIsNone(P.summary(snap_pool, who("bob")))
@@ -512,42 +511,17 @@ members = ["alice", "bob"]
         self.t = 1_700_000_000.0
         self.sw = {"owner": {"pa": "k-alice", "pb": "k-bob"}, "weight": {}, "focus": {}, "pause": {}}
 
-    def test_tick_migrates_whole_regs_only(self):
-        # #671 PR4a：池只用共享队列。tick 不落机、不搬；还没迁的整条登记（池待放目录里的、各台目录下带 pool 的）经 migrate_fn 一次迁成共享，
-        # 只有共享登记时不调；备用节点或不在内网不调、池卡写原因；冷却内不重调；迁动了告诉清单的项目会话；先不迁的只写类别不写原文
+    def test_tick_only_counts_shared_regs(self):
+        # #671：池只用共享队列。tick 不落机、不搬、不迁；池卡只统计共享登记，旧的整条登记不算，也不出 migrate；状态只存失联
         hosts = [make_host_entry(h, gpus=2, busy_gpus=0, t=self.t) for h in ("h1", "h2", "h3")]
-        shared = {"host": "pool:a100", "state": "pool", "queues": [
-            {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}
-        calls, tells = [], []
-
-        def mig(res):
-            return lambda pcfg: calls.append(pcfg["id"]) or res
-
-        def run(regs, t, fn, primary=True, lan_ok=True):
-            with mock.patch.object(LS, "primary", return_value=primary), mock.patch.object(P, "tell", side_effect=lambda *a: tells.append(a)):
-                return P.tick(hosts, regs, t, lan_ok=lan_ok, migrate_fn=fn)["pools"][0]
-        pc = run([shared], self.t, mig(None))
-        self.assertEqual(calls, [])
-        self.assertNotIn("migrate", pc)
+        regs = [{"host": "pool:a100", "state": "pool", "queues": [
+                    {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"},
+                    {"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb"}]}]
+        with mock.patch.object(LS, "primary", return_value=True):
+            pc = P.tick(hosts, regs, self.t)["pools"][0]
         self.assertEqual(pc["queue"]["lists"], 1)
-        whole = [shared, {"host": "pool:a100", "state": "pool", "queues": [{"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb"}]},
-                 {"host": "h1", "state": "active", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/p.txt", "project": "pa", "pool": "a100"},
-                                                               {"root": "/data/lab/pa", "jobs": "jobs/own.txt", "project": "pa"}]}]
-        pc = run(whole, self.t, mig(None), primary=False)
-        self.assertEqual(calls, [])
-        self.assertEqual(pc["migrate"], {"left": 2, "why": "备用节点或不在内网，不做迁移"})
-        res = {"ok": True, "moved": [{"root": "/data/lab/pa", "jobs": "jobs/p.txt", "project": "pa"}],
-               "skipped": [{"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb", "kind": "host", "why": "主机 h9 /secret/path 还没升级"}]}
-        pc = run(whole, self.t, mig(res))
-        self.assertEqual(calls, ["a100"])
-        self.assertEqual(pc["migrate"]["left"], 1)
-        self.assertIn(P.MIGRATE_SKIP_TEXT["host"], pc["migrate"]["why"])
-        self.assertNotIn("/secret/path", json.dumps(pc, ensure_ascii=False))
-        self.assertEqual([(x[0], x[1]) for x in tells], [("pa", "pool")])
-        run(whole, self.t + P.MIGRATE_COOL_S - 1, mig(res))                       # 冷却内不重调
-        self.assertEqual(calls, ["a100"])
-        run(whole, self.t + P.MIGRATE_COOL_S, mig(res))
-        self.assertEqual(calls, ["a100", "a100"])
+        self.assertNotIn("migrate", pc)
+        self.assertEqual(set(load_json(P.state_file(), {})), {"t", "down_state"})
 
     def test_api_fit_fallback_and_reg_move_pool_alias(self):
         """Codex P2：① worker fit pool:<id> --list 首台不可达时自动回退下一台可用池主机；② reg_move('pool', ...) 规范化为实际池入口 pool:a100。"""
@@ -594,7 +568,6 @@ members = ["alice"]
             return (raw, None)
 
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", return_value={"moved": [], "skipped": []}), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -603,7 +576,6 @@ members = ["alice"]
             pool_reg = next((r for r in snap1["regs"] if r["host"] == "pool:a100"), None)
             self.assertIsNotNone(pool_reg, snap1["regs"])
             self.assertEqual(len(pool_reg["queues"]), 1)
-            self.assertEqual(snap1["pool"]["pools"][0]["migrate"]["left"], 1)     # 池待放目录里的旧整条登记：等迁成共享
             # 第二轮：old_hosts 已知 h1 失败，直接选 h2 读 regs，不再补采
             calls.clear()
             snap2 = OV.collect(use_ssh=True)
@@ -633,7 +605,6 @@ members = ["alice"]
             return (raw, None)
 
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -657,7 +628,6 @@ members = ["alice"]
 label = "双机池"
 hosts = ["h1", "h2"]
 members = ["alice"]
-shared = true
 """) + """
 [fleet]
 interval = 600
@@ -695,8 +665,7 @@ borrow_for = ["pa", "pc"]
 
         def collect():
             with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                    mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
-                    mock.patch.object(LS, "decide", return_value="primary"), \
+                        mock.patch.object(LS, "decide", return_value="primary"), \
                     mock.patch.object(LS, "primary", return_value=True), \
                     mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
                 return OV.collect(use_ssh=True)
@@ -750,7 +719,6 @@ members = ["alice", "bob"]
                                                   reg_part if h.get("regs") is not None else "", ""])
             return (raw, None)
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -786,6 +754,256 @@ members = ["alice", "bob"]
         regs = OV._parse_regs(out)
         self.assertEqual(sorted(regs), ["pool:a100"])                  # h1 在用、有状态：跳过；h9 不是池，只有 shared 子目录的不认
         self.assertEqual(sorted((q["jobs"], q.get("shared")) for q in regs["pool:a100"]), [("jobs/s.txt", "a100"), ("jobs/w.txt", None)])
+
+class DomainSharedTest(Base):
+    """同盘域 domain（#671 B4）：项目可用算力里同一共享盘上的几台一起逐行领的共享清单。走真实上游：overview.collect 代读 hosts/domain/shared →
+    _regs（每块盘一项）→ _to_worker → pool.claim_sources；worker add domain 经 api.worker 定盘、带 home 代办；check_compute_target 与 domain_home 判能不能用。"""
+
+    def setUp(self):
+        super().setUp()
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+"""))
+        PJ.put_config("pa", 'id = "pa"\n', owner="boss")
+        PJ.put_config("pb", 'id = "pb"\n', owner="boss")
+
+    def collect(self, st, reg_part, now):
+        from labmon import overview as OV
+
+        def fake_fetch(h):
+            raw = ("\n" + OV.SEP + "\n").join([json.dumps(st[h["id"]]), "", "", str(int(now)), "", "", "",
+                                                  reg_part if h.get("regs") is not None else "", ""])
+            return (raw, None)
+        with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(LS, "decide", return_value="primary"), \
+                mock.patch.object(LS, "primary", return_value=True), \
+                mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+            return OV.collect(use_ssh=True)
+
+    def test_domain_consumer_down_freezes_claims(self):
+        # Codex 审查：领域清单的自用主机（不在池里、不是借来的）失联满 POOL_DOWN_S，它认领着的行也要冻结、retry --force 收得回；没配池时同样要记
+        for pm in ({}, CF.pools()):
+            save_json(P.state_file(), {})
+            t0 = 1_700_000_000.0
+            with mock.patch.object(LS, "primary", return_value=True):
+                for dt in (0, 300, P.POOL_DOWN_S + 100):
+                    down = dict(make_host_entry("h3", gpus=2, busy_gpus=0, t=t0 + dt), error="连不上")
+                    P.tick([make_host_entry("h1", gpus=2, busy_gpus=0, t=t0 + dt), down], [], t0 + dt, pool_map=pm)
+            self.assertNotIn("h3", P.live_hosts(), pm)
+            self.assertTrue(P.frozen_claim("h3"), pm)
+            self.assertFalse(P.frozen_claim("h1"), pm)
+
+    def test_real_collect_domain_claims(self):
+        from labmon import overview as OV
+        import time
+        now = time.time()
+        sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
+        st = {h: make_host_entry(h, gpus=2, busy_gpus=0, share=sh, t=now)["status"] for h in ("h1", "h2", "h3", "solo")}
+        for h in ("h1", "h2", "h3"):
+            st[h]["caps"] = ["shq1", "shq2", "dom1"]
+        st["solo"]["caps"] = ["shq1", "shq2"]                                        # 旧版 worker：没报 dom1，不领域
+        reg_part = f"{OV.REG} domain/shared pa.json {int(now)}\n" + json.dumps({"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa"}) + "\n"
+        snap = self.collect(st, reg_part, now)
+        dom = [r for r in snap["regs"] if r["host"] == "domain"]
+        self.assertEqual([(r["state"], r["home"], [(q["jobs"], q.get("shared")) for q in r["queues"]]) for r in dom],
+                         [("pool", "/data/lab/labmon", [("jobs/s.txt", "domain")])])
+        self.assertEqual(dom[0]["label"], CF.DOMAIN_LABEL)
+        sc = PJ.compute_scope("pa")
+        self.assertTrue({"h3"} <= set(sc["static_hosts"]), sc)
+        hosts = {str(h["id"]): h for h in CF.user_hosts()}
+        _, for_host = OV._to_worker([], now, {}, snap, pool_map=CF.pools())
+        claims = {hid: for_host(h)["sched.json"].get("claim") for hid, h in hosts.items()}
+        want_dom = {hid: ({"pool": "domain", "projects": ["pa"]} if hid in sc["static_hosts"] else None) for hid in ("h1", "h2", "h3")}
+        self.assertEqual(claims["h3"], [want_dom["h3"]])                           # 池外自用机：只领域
+        for hid in ("h1", "h2"):                                                     # 池内成员：领自己的池，可用算力含它时另领域
+            self.assertEqual(claims[hid], [{"pool": "a100", "projects": None}] + ([want_dom[hid]] if want_dom[hid] else []))
+        self.assertIsNone(claims["solo"])
+        self.assertEqual(P.domain_home("pa"), "/data/lab/labmon")
+        self.assertIsNone(PJ.check_compute_target("pa", "domain"))
+
+    def test_reg_cmd_reads_domain_dir_in_shell(self):
+        import subprocess
+        from labmon import overview as OV
+        home = self.d / "wh"
+        (home / "hosts" / "domain" / "shared").mkdir(parents=True)
+        (home / "hosts" / "domain" / "shared" / "d.json").write_text(json.dumps({"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa"}))
+        cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
+        regs = OV._parse_regs(subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(q["jobs"], q.get("shared")) for q in regs["domain"]], [("jobs/d.txt", "domain")])
+
+    def test_domain_home_needs_one_shared_disk(self):
+        txt = (self.d / "hosts.toml").read_text().replace('id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/lab"\nworker_home = "/data/lab/labmon"',
+                                                         'id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/other"\nworker_home = "/data/other/labmon"')
+        (self.d / "hosts.toml").write_text(txt)
+        with self.assertRaises(CF.ConfigError) as cm:
+            P.domain_home("pa")
+        self.assertIn("几个共享盘", str(cm.exception))
+        self.assertIn("几个共享盘", PJ.check_compute_target("pa", "domain") or "")
+        with mock.patch.object(LS, "need", return_value=None):
+            PJ.set_compute("pa", ["h3"], "boss")
+            self.assertEqual(P.domain_home("pa"), "/data/other/labmon")
+            PJ.set_compute("pa", ["pool:a100"], "boss")                                # 只勾了池：池内各台按池领，域里没有它能用的自用主机
+        self.assertIn("没有共享盘上的主机", PJ.check_compute_target("pa", "domain") or "")
+
+    def test_domain_keeps_pool_user_root_fence(self):
+        # Codex 审查：项目能用的主机在配了 user_root_prefix 的池里时，换成 domain 入口也要守那个池的目录围栏（新建、worker add、搬登记同一口径）；
+        # 只有不在这种池里的主机时不设围栏，管理员照旧豁免
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+user_root_prefix = "/data/lab/{user}"
+"""))
+        from labmon import queuectl as QC
+        alice = who("alice")
+        sc = {"static_hosts": ["h1", "h3"], "borrowed_hosts": []}
+        with mock.patch.object(P.PJ, "compute_scope", return_value=sc):
+            self.assertEqual([p["id"] for p in QC.domain_fence_pools("pa")], ["a100"])
+            with self.assertRaises(QC.QueueError) as e:
+                QC.check_user_root_fence(alice, "/data/lab/pa", hid="domain", project="pa")
+            self.assertEqual(e.exception.code, 403)
+            QC.check_user_root_fence(alice, "/data/lab/alice/pa", hid="domain", project="pa")
+            QC.check_user_root_fence(who("boss", "admin"), "/data/lab/pa", hid="domain", project="pa")
+            self.assertEqual(QC.user_root_prefix_for(alice, hid="domain", project="pa")[0], "/data/lab/alice")
+            calls = []
+            with mock.patch.object(W, "run_out", side_effect=lambda sub, hid, args, **kw: calls.append((sub, hid, kw.get("home"))) or (0, "已登记")), \
+                    mock.patch.object(LS, "need", return_value=None):
+                with self.assertRaises(QC.QueueError):
+                    A.worker("add", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa", who=alice)
+                self.assertEqual(calls, [])
+                with self.assertRaisesRegex(CF.ConfigError, "清单目录位于 /data/lab/alice/ 下"):
+                    S.reg_move("domain", [{"host": "h1", "project": "pa", "root": "/data/lab/pa", "jobs": "jobs/q.txt"}], who=alice)
+                self.assertEqual(calls, [])
+        with mock.patch.object(P.PJ, "compute_scope", return_value={"static_hosts": ["h3"], "borrowed_hosts": []}):
+            self.assertEqual(QC.domain_fence_pools("pa"), [])
+            QC.check_user_root_fence(alice, "/data/lab/pa", hid="domain", project="pa")
+
+    def test_worker_add_domain_goes_to_project_disk(self):
+        calls = []
+
+        def fake_run_out(sub, hid, args, gpus=None, home=None, **kw):
+            calls.append((sub, hid, args, home))
+            return 0, "已登记"
+        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None):
+            res = A.worker("add", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            res = A.worker("status", "domain", [])
+        self.assertEqual(calls, [("add", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon"),
+                                 ("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
+        self.assertNotEqual(res["rc"], 0)
+        cands = W.via_candidates("domain", "/data/lab/labmon")
+        self.assertTrue({c["id"] for c in cands} <= {"h1", "h2", "h3", "solo"} and cands, cands)
+        with self.assertRaises(CF.ConfigError):
+            W.via_candidates("domain", None)
+
+
+    def _two_disks(self, *static):
+        """h3 挪到另一块盘 /data/other，项目 pa 的可用算力换成 static 这几台。"""
+        txt = (self.d / "hosts.toml").read_text().replace('id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/lab"\nworker_home = "/data/lab/labmon"',
+                                                         'id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/other"\nworker_home = "/data/other/labmon"')
+        (self.d / "hosts.toml").write_text(txt)
+        with mock.patch.object(LS, "need", return_value=None):
+            PJ.set_compute("pa", list(static), "boss")
+
+    def test_domain_stays_on_registered_disk(self):
+        # #699 方向 A：一个项目的域登记只在一块盘上。已有登记时一律用它所在的盘：可用算力换到别的盘后新建被拒（409，先撤掉或搬走），
+        # 已有清单照样只在它那块盘上撤；可用算力跨两块盘、其中一块是登记所在的盘时，新建落在登记那块
+        A_HOME = "/data/lab/labmon"
+        reg = {"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "domain", "home": A_HOME, "queues": [reg]}]})
+        self._two_disks("h3")
+        calls = []
+
+        def fake_run_out(sub, hid, args, gpus=None, home=None, **kw):
+            calls.append((sub, hid, home))
+            return 0, "已登记"
+        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None):
+            self.assertEqual(P.domain_home("pa"), A_HOME)                                     # 看、调已有清单：登记所在的盘
+            with self.assertRaisesRegex(CF.ConfigError, "已登记在 /data/lab/labmon"):
+                P.domain_home("pa", new=True)
+            self.assertIn("已登记在", PJ.check_compute_target("pa", "domain") or "")
+            res = A.worker("add", "domain", ["/data/other/pa", "jobs/n.txt"], project="pa")
+            self.assertNotEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [])                                                       # 换盘后新建被拒，没连上去
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"])                     # 没带 --project：按这条登记的项目定盘
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("rm", "domain", A_HOME)])
+            calls.clear()
+            self._two_disks("solo", "h3")                                                       # 可用算力跨两块盘：新建落在登记所在的那块
+            res = A.worker("add", "domain", ["/data/lab/pa", "jobs/n.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("add", "domain", A_HOME)])
+        save_json(state_dir() / "snapshot.json", {"regs": []})
+        self.assertIn("几个共享盘", PJ.check_compute_target("pa", "domain") or "")              # 还没有登记：可用算力要在一块盘上
+
+    def test_domain_lane_reads_current_disk(self):
+        # #699（Codex 审查）：读侧按本轮看到的登记定域盘，不让缓存的旧车道决定。先撤掉 A 盘上的、再在 B 盘新建以后，
+        # 经真实的 reg_queues → with_queues：合成的域主机在 B 盘、新清单由 B 盘上的主机代读；旧车道过了 REG_GONE_S 不因别的盘上有慢主机而算“暂时看不到”
+        from labmon import collect as C
+        self._two_disks("h3")
+        cfg = PJ.load_cfg("pa")
+        sd = self.d / "out" / ".labmon"
+        sd.mkdir(parents=True)
+        t = 1_700_000_000.0
+        reg = lambda home, root, jobs: {"host": "domain", "state": "pool", "home": home, "stale": False,  # noqa: E731
+                                        "queues": [{"root": root, "jobs": jobs, "project": "pa", "shared": "domain"}]}
+        C.lanes_cfg(cfg, {"regs": [reg("/data/lab/labmon", "/data/lab/pa", "jobs/old.txt")]}, sd, t)
+        cur = {"regs": [reg("/data/other/labmon", "/data/other/pa", "jobs/new.txt")]}
+        e = C.lanes_cfg(cfg, cur, sd, t + 30)
+        dom = next(h for h in e["hosts"] if h["id"] == "domain")
+        self.assertEqual(dom["worker_home"].rstrip("/"), "/data/other/labmon")
+        lanes = {q["jobs"]: q for q in e["queues"] if q["host"] == "domain"}
+        self.assertEqual(set(lanes), {"jobs/old.txt", "jobs/new.txt"})                    # 旧车道还在 REG_KEEP_S 里
+        self.assertEqual(lanes["jobs/new.txt"]["read_via"], "h3")
+        h3 = {"host": "h3", "state": "active", "home": "/data/other/labmon", "stale": False, "queues": []}
+        qs, _ = C.reg_queues(cfg, cur["regs"] + [h3], load_json(sd / "reg_lanes.json", {}), t + C.REG_GONE_S + 60, {"h3"})   # B 盘上的 h3 慢：只影响 B 盘上的域车道
+        live = {q["jobs"]: q["reg_live"] for q in qs if q.get("host") == "domain"}
+        self.assertEqual(live, {"jobs/old.txt": False, "jobs/new.txt": True})
+
+    def test_project_idle_checks_only_own_domain_disk(self):
+        # #699 扫查：删项目前核收尾，域按本项目那一项（有本项目清单的）定盘；登记视图里别的项目在另一块盘上的域项不顶掉它，
+        # 那块盘上没有在用主机也不该挡住本项目
+        from labmon import overview as OV
+        dom = lambda home, pid: {"host": "domain", "state": "pool", "home": home, "queues": [{"root": "/x/" + pid, "jobs": "j.txt", "project": pid, "shared": "domain"}]}  # noqa: E731
+        glob = {"hosts": [], "regs": [dom("/data/lab/labmon", "pa"), dom("/data/nowhere/labmon", "pb")]}
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def fake_gather(targets, fn, *a):
+            seen.append(sorted(targets))
+            raise Stop
+        with mock.patch.object(OV.L, "gather", side_effect=fake_gather), self.assertRaises(Stop):
+            OV.check_project_idle("pa", {"regs": []}, {"hosts": []}, {"hosts": [], "lanes": []}, glob)
+        self.assertEqual(seen, [[("shared", "/data/lab/labmon")]])
+
+    def test_domain_regs_on_two_disks_not_merged(self):
+        # #699：登记分在两块盘上（快照没跟上时两次新建撞了）不猜：同一路径两块盘都有的拒绝，只在一块盘上的清单可以单独撤，新建一律拒
+        A_HOME, B_HOME = "/data/lab/labmon", "/data/other/labmon"
+        same = {"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}
+        only_b = {"root": "/data/lab/pa", "jobs": "jobs/b.txt", "project": "pa", "shared": "domain"}
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "domain", "home": B_HOME, "queues": [same, only_b]},
+                                                                {"host": "domain", "home": A_HOME, "queues": [same]}]})
+        self._two_disks("solo", "h3")
+        calls = []
+        with mock.patch.object(W, "run_out", side_effect=lambda sub, hid, args, gpus=None, home=None, **kw: calls.append((sub, home)) or (0, "ok")), \
+                mock.patch.object(LS, "need", return_value=None):
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertNotEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [])
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/b.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("rm", B_HOME)])
+            with self.assertRaisesRegex(CF.ConfigError, "分在几块共享盘上"):
+                P.domain_home("pa", new=True, root="/data/lab/pa", jobs="jobs/b.txt")
+
 
 class PoolInfraTest(Base):
     def test_locate_and_worker_rm(self):
@@ -950,16 +1168,15 @@ pool = "P"
         self.assertEqual((self.d / "hosts.toml").read_text(), before)
 
     def test_remove_pool_guards_active_lists(self):
-        """共享队列里还有清单（含还没迁的整条登记）时默认阻止删除并提示条数，force=True 可强制删除。"""
+        """共享队列里还有清单时默认阻止删除并提示条数（旧的整条登记不算），force=True 可强制删除。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["alice"], create=True, by="boss")
         snap = {
             "regs": [
                 {"host": "pool:a100", "state": "pool", "queues": [
                     {"root": "/data/lab/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"},
                     {"root": "/data/lab/pa", "jobs": "jobs/q0.txt", "project": "pa", "shared": "a100", "empty": True},
-                ]},
-                {"host": "h2", "state": "active", "queues": [
-                    {"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa", "pool": "a100"},
+                    {"root": "/data/lab/pa", "jobs": "jobs/q3.txt", "project": "pa", "shared": "a100"},
+                    {"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa"},
                 ]},
             ],
         }
@@ -1431,16 +1648,13 @@ pool = "P"
                 self.assertIn("平台操作", str(cm_pbusy.exception))
 
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
-        """Codex P2-1：池的共享队列里还有清单（或还没迁的整条登记）时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
+        """Codex P2-1：池的共享队列里还有清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
         before = (self.d / "hosts.toml").read_text()
         snap_shared = {
             "regs": [{"host": "pool:a100", "state": "pool", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"}]}],
         }
-        snap_whole = {
-            "regs": [{"host": "h1", "state": "active", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa", "pool": "a100"}]}],
-        }
-        for label, sn in (("共享", snap_shared), ("没迁的整条", snap_whole)):
+        for label, sn in (("共享", snap_shared),):
             with self.assertRaises(CF.ConfigError, msg=label) as e:
                 CF.save_pool("a100", label="A100 池", hosts=["h3"], members=["alice"], create=False, by="boss", snap=sn)
             self.assertIn("共享域", str(e.exception))
@@ -1451,8 +1665,8 @@ pool = "P"
         self.assertTrue(res["changed"])
         self.assertEqual(res["pool"]["worker_home"], "/data/other/labmon")
 
-    def test_pool_activity_counts_shared_and_unmigrated(self):
-        """池还没跑完的清单（#671 PR4a）：共享队列里没空、没休眠的，加上还没迁的整条登记；空的、休眠的、别的池的不算，不阻断删池或切域。"""
+    def test_pool_activity_counts_shared_only(self):
+        """池还没跑完的清单（#671 PR4a）：共享队列里没空、没休眠的；空的、休眠的、别的池的、旧的整条登记不算，不阻断删池或切域。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
         snap_done = {"regs": [
             {"host": "pool:a100", "state": "pool", "home": "/data/lab/labmon", "queues": [
@@ -1467,7 +1681,7 @@ pool = "P"
         snap_live = {"regs": snap_done["regs"] + [
             {"host": "pool:a100", "state": "pool", "queues": [{"root": "/data/other/pa", "jobs": "jobs/new.txt", "project": "pa", "shared": "a100"},
                                                               {"root": "/data/other/pa", "jobs": "jobs/old.txt", "project": "pa"}]}]}
-        self.assertEqual(P.pool_activity("a100", snap=snap_live), {"lists": 2})
+        self.assertEqual(P.pool_activity("a100", snap=snap_live), {"lists": 1})
         msg = CF.remove_pool("a100", force=False, by="boss", snap=snap_done)
         self.assertIn("已删除", msg)
 
@@ -1487,7 +1701,7 @@ pool = "P"
             "pool": {"lists": {"a100|/data/other/pa|jobs/q1.txt": {"pool": "a100", "root": "/data/other/pa", "jobs": "jobs/q1.txt", "done": False}}},
             "regs": [
                 {"host": "pool:a100", "state": "pool", "home": "/data/other/labmon", "queues": [
-                    {"root": "/data/other/pa", "jobs": "jobs/q1.txt", "project": "pa"},
+                    {"root": "/data/other/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"},
                 ]},
             ],
         }
@@ -1666,7 +1880,7 @@ class PoolMemberWeightsTest(Base):
                              "running": [], "external": [], "gpu_procs": [], "waiting": [], "overrides": []}}]
         regs = [{"host": "pool:a100", "queues": [{"root": "/data/pa", "jobs": "q.txt", "project": "pa", "shared": "a100"}]}]
         with mock.patch.object(P.LS, "primary", return_value=True):
-            res = P.tick(hosts, regs, t, lan_ok=True, use_ssh=True, migrate_fn=lambda pcfg: self.fail("共享登记不迁"))
+            res = P.tick(hosts, regs, t, lan_ok=True)
         self.assertEqual(res["pools"][0]["member_weights"], {"alice": 2})
         self.assertEqual([(r["user"], r["weight"]) for r in res["pools"][0]["shares"]], [("alice", 2), ("bob", 1)])
         # 3. 恢复均分后，_to_worker 不再下发 person_weight

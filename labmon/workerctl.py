@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_shared_host, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -64,7 +64,8 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
     """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
     - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选
       （严格排除他人个人私有主机，对普通用户还须满足 users.may_host 权限边界）；
-    - 已归还、清单已无或共有池入口（is_pool_id）返回同共享域的非私有在用主机（非独立主机），优先按全局快照把在线主机排前。"""
+    - 已归还、清单已无或共享清单入口（池 is_pool_id、域 domain）返回同共享盘的非私有在用主机（非独立主机），优先按全局快照把在线主机排前；
+      域每个 worker_home 一份，home 必须给（pool.domain_home 或登记里的 home）。"""
     from . import users as U
     act = active_hosts()
     non_admin = who is not None and getattr(who, "role", None) != "admin"
@@ -85,6 +86,8 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
             peers.append(host_conf(str(o["id"])))
             rest.remove(o)
         return [h0, *_rank_online(peers)]
+    if hid == DOMAIN and home is None:
+        raise ConfigError(f"域 {DOMAIN} 的登记要指明在哪个共享盘（worker_home）：带上 --project <项目>")
     if is_pool_id(hid) and home is None:                 # 共有型算力池（#24、#212）：登记在对应池的 worker_home 下，经共用该目录的在用主机代办
         home = pool_home(hid)
         if home is None:
@@ -208,7 +211,9 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
       （<user_pref>/projects/<名称>/，若 user_pref 已以 /projects 结尾则 <user_pref>/<名称>/）；共有池受控目录模式绝不覆写公共 README.md；管理员不受限。"""
     from . import queuectl as QCTL
 
-    want_pool = is_pool_id(hid) or str(hid).startswith("pool:")
+    if hid == DOMAIN:
+        raise ConfigError(f"域 {DOMAIN} 不是一台主机：project init 请写项目所在共享盘上的某台主机")
+    want_pool = is_entry(hid)
     pcfg: dict | None = None
     if want_pool:
         pcfg = resolve_pool(hid, who=who)
@@ -748,13 +753,13 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             return 2, str(e)
     if sub in CHANGE or (sub == "clean" and opts.get("yes")):
         LS.need(f"worker {sub}")
-    cands = via_candidates(hid, home, who=who) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
+    cands = via_candidates(hid, home, who=who) if (sub == "rm" or is_shared_host(hid)) else [host_conf(hid)]
     h = cands[0]
-    if who is not None and not is_pool_id(hid):
+    if who is not None and not is_shared_host(hid):
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
         if is_other_private_host(target_h, who):
             return 2, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
-    if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_pool_id(hid) and args:
+    if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_shared_host(hid) and args:
         if bad := _check_standalone_root(h, args[0], who=who):
             return 2, bad
     user_fence = opts.pop("user_fence", None)
@@ -763,7 +768,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         rc, out = AG.worker_run_out(h, sub, args, gpus=gpus, user_fence=user_fence, user_fence_child=user_fence_child, **opts)
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
-            QCTL.forget_reg(hid, args[0], args[1])
+            QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
         elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
@@ -881,7 +886,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
-        QCTL.forget_reg(hid, args[0], args[1])
+        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
     elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)

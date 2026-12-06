@@ -586,7 +586,7 @@ class ViewTest(UsersBase):
         snap = {"generated": T0, "lan": {"ok": True}, "event_kinds": {"done": "跑完"}, "sched": {"rows": []}, "future_secret": {"x": 1},
                 "pool_observed": {"x": 1}, "host_notices": {"h": ["掉线"]}, "cached": True,
                 "hosts": [{"id": "h", "status": {"running": [{"project": "q", "cmd": "python train.py"}]}}, {"id": "z"}],
-                "projects": [{"id": "p"}, {"id": "q"}], "archived": [{"id": "p"}, {"id": "q"}], "rebalance": {"p": 1, "q": 2},
+                "projects": [{"id": "p"}, {"id": "q"}], "archived": [{"id": "p"}, {"id": "q"}],
                 "colors": {"p": "#111", "q": "#222", "某人": "#333"},
                 "server": {"role": "standby", "id": "srv-main", "holder": "srv-other", "renew": T0, "until": T0, "bad": None, "home": "/h", "say": "主是 srv-other"},
                 "disk": {"root": "/data", "df": {"free": 1}, "eta": 3, "hist": [[T0, 1]], "warn_gb": 9, "at": T0, "units": 4, "pending": 1, "yield": None,
@@ -596,7 +596,7 @@ class ViewTest(UsersBase):
                                   "projects": {"p": {"b": 1, "jobs": []}, "q": {"b": 2, "jobs": [{"name": "别人的任务"}]}}},
                          "alerts": [{"key": "low"}, {"key": "soon"}, {"key": "burst:zz"}, {"key": "x"}]}}
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
-        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "rebalance", "regs", "occ",
+        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
                                   "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
                                   "ephemeral_ended"})
         self.assertEqual(len(v["hosts"]), 1)
@@ -1010,10 +1010,6 @@ class ViewTest(UsersBase):
                         {"kind": "focus", "target": "secret-proj", "by": "boss"},
                         {"kind": "guest", "target": "my-proj,secret-proj", "by": "boss"},
                     ],
-                    "pool_heads": {
-                        "pool|/data/amy/my-proj|jobs/a.txt": {"project": "my-proj"},
-                        "pool|/data/bob/secret-proj|jobs/b.txt": {"project": "secret-proj"},
-                    },
                     "local": {"t": T0, "jobs": [
                         {"project": "my-proj", "job": "my_wait", "files": ["/tmp/my.bin"], "bytes": 100, "heal": True},
                         {"project": "secret-proj", "job": "secret_wait_job", "files": ["/tmp/secret_weights.pt"], "bytes": 999, "heal": False},
@@ -1115,7 +1111,7 @@ class ViewTest(UsersBase):
         self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
         self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
         self.assertEqual([x["jobs"] for x in st["shared_lists"]], ["jobs/s.txt"])
-        for internal_key in ("dep_miss", "offers", "reg_idle", "pool_heads"):
+        for internal_key in ("dep_miss", "offers", "reg_idle"):
             self.assertNotIn(internal_key, st, internal_key)
         self.assertEqual([o["project"] for o in st["throttle"]["over"]], ["my-proj"])
         self.assertEqual([(o["kind"], o.get("target")) for o in st["overrides"]],
@@ -1460,7 +1456,6 @@ class AdminIsolation479Test(UsersBase):
                 {"id": "p-alice"},
             ],
             "archived": [{"id": "p-boss"}, {"id": "p-alice"}],
-            "rebalance": {"p-boss": {"text": "ok"}, "p-alice": {"text": "secret"}},
             "colors": {"p-boss": "#111", "p-alice": "#222"},
             "regs": [
                 {"host": "pub-1", "state": "active", "queues": [
@@ -1507,9 +1502,8 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual([p["id"] for p in va["projects"]], ["p-boss", "p-legacy"])
         self.assertEqual(va["projects"][0]["compute"]["hosts"], ["pub-1"])
         self.assertEqual([a["id"] for a in va["archived"]], ["p-boss"])
-        self.assertEqual(list(va["rebalance"]), ["p-boss"])
         # #550：公共机 pub-1 上的他人项目 p-alice 保留在 colors / proj_meta / hosts / occ / regs / sched 中，
-        #       而他人私有主机 ext-a / ma-a / colab-alice 与日常防打扰边界（projects/archived/rebalance/notices/wake/disk.ours）仍严格隔离
+        #       而他人私有主机 ext-a / ma-a / colab-alice 与日常防打扰边界（projects/archived/notices/wake/disk.ours）仍严格隔离
         self.assertEqual(set(va["colors"]), {"p-boss", "p-alice"})
         self.assertIn("p-alice", va["proj_meta"])
         self.assertEqual([x["host"] for x in va["regs"]], ["pub-1"])
@@ -1526,7 +1520,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["pool"]["pools"][0]["queue"]["backlog"], 4)
         self.assertEqual(va["notices"], ["公共机 1 掉线"])
         self.assertEqual([w["key"] for w in va["wake"]], ["k1", "k4"])
-        dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "rebalance", "colors", "regs", "occ", "sched", "notices", "wake", "proj_meta")}, ensure_ascii=False)
+        dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "colors", "regs", "occ", "sched", "notices", "wake", "proj_meta")}, ensure_ascii=False)
         for secret in ("ext-a", "ma-a", "colab-alice"):
             self.assertNotIn(secret, dumped_work)
 
@@ -1690,7 +1684,6 @@ class AdminIsolation479Test(UsersBase):
                     "running": [{"project": "my-proj", "name": "run_now", "gpus": ["G0"]}],
                     "queues": [{"project": "my-proj", "root": "/r", "jobs": "j.txt", "dur": dict(raw_dur)}],
                     "offers": [{"project": "my-proj"}],
-                    "pool_heads": {"pool|/r|j.txt": {"project": "my-proj"}},
                     "shared_room": {"cards": [[0, int(T0), 40960, 0]], "jobs": [[int(T0) + 60, None, "secret-tag"]], "tags": {"secret-tag": 1}},
                     "reg_idle": {"k": {"since": int(T0)}},
                     "dep_miss": [["my-proj", "d1", int(T0)]],
@@ -1703,7 +1696,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(len(h["done"]), 20)
         self.assertEqual([r["name"] for r in h["done"]], [f"j{i}" for i in range(5, 25)])
         self.assertEqual(h["status"]["queues"][0]["dur"], {"run_now": 12.5})
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
+        for k in ("offers", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, h["status"])
         # 原始快照未被原地修改
         self.assertEqual(len(snap["hosts"][0]["done"]), 35)
@@ -1712,7 +1705,7 @@ class AdminIsolation479Test(UsersBase):
         # 管理员视图同样剔除 notice_groups 与后端内部字段
         v_adm = U.view(boss, snap)
         self.assertNotIn("notice_groups", v_adm)
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
+        for k in ("offers", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
     def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):
@@ -1774,7 +1767,6 @@ class AdminIsolation479Test(UsersBase):
                 {"id": "p-bob", "title": "鲍勃语音", "owner": "bob"},
             ],
             "archived": [{"id": "p-boss"}, {"id": "p-alice"}],
-            "rebalance": {"p-boss": {"text": "ok"}, "p-alice": {"text": "alice-rebal"}},
             "colors": {"p-boss": "#111", "p-alice": "#222", "p-bob": "#333"},
             "regs": [
                 {"host": "pool-1", "queues": [
@@ -1822,7 +1814,6 @@ class AdminIsolation479Test(UsersBase):
             self.assertEqual([h["id"] for h in v["hosts"]], ["pool-1"])
             self.assertEqual([p["id"] for p in v["projects"]], ["p-boss"])
             self.assertEqual([a["id"] for a in v["archived"]], ["p-boss"])
-            self.assertEqual(list(v["rebalance"]), ["p-boss"])
             self.assertEqual(set(v["colors"]), {"p-boss", "p-alice", "p-bob"})
             self.assertEqual(v["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
             self.assertEqual(v["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
@@ -2002,7 +1993,7 @@ worker_home = "/data/w"
                 O.health(entries, hcfg, T0, fleet_ids=set())
             snap = {
                 "generated": T0, "hosts": entries, "projects": [], "archived": [],
-                "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "sched": None,
+                "colors": {}, "regs": [], "occ": {}, "sched": None,
                 "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
                 "lan": {"ok": True}, "server": {"role": "primary"},
             }

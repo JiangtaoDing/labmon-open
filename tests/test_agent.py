@@ -2796,7 +2796,7 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             self.assertIsNone(sent_bodies[-1]["probe"])
             self.assertEqual(min_st["pid"], 12345)
             self.assertEqual(min_st["queues"], [])
-            for req_key in ("running", "external", "waiting", "queues", "todo", "offers", "plan", "voided"):
+            for req_key in ("running", "external", "waiting", "queues", "todo", "plan", "voided"):
                 self.assertIn(req_key, min_st)
             self.assertFalse(ag._skip_probe_once)
             self.assertFalse(ag._minimal_sync_once)

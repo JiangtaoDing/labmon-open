@@ -847,7 +847,7 @@ class AdmissionUnitTest(UnitBase):
 
     def test_fit_list_deps_by_state(self):
         # #144：写了 after= 的行按前置此刻的状态（同真放行的 dep_block）分：前置已跑成功的、afterany= 等的已跑完（失败也算）的照常分；
-        # 前置还会跑的、跑失败的留在原处并写是哪一个；有别的行写 after= 等着的那一行也留在原处（同 offers 的 cant_move）。
+        # 前置还会跑的、跑失败的留在原处并写是哪一个；有别的行写 after= 等着的那一行也留在原处（`dep_waiters`）。
         # 旧代码见 after= 就整行不分。另有 #147 参考里的场景：别的主机另一条清单上的缓存行跑完了（用量记录），等它的行照常分
         now = self.hosts.now()
         self.hosts.usage("t", [usage_row("j_s0", "bp", now - 3600, now - 1800, ram_peak=1.0, vram_peak=2000.0, cores_peak=1.0)])

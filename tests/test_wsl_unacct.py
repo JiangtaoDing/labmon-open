@@ -2,7 +2,7 @@
 1. unacct_vram 差额识别：底噪（<512 MiB）过滤、1.5 GiB（1536 MiB）显存触发、无可见进程+利用率 >=15% 触发、
    WDDM 单进程显存 [N/A]（mb <= 0）保护、有我方/保活可见进程时不误靠利用率触发、滞回（1024 MiB / 5%）解除与释放自动恢复；
 2. 准入与全链路对齐：默认整卡暂停放新任务（ext_gpu、不成屏障不挡纯 CPU 任务、不报异常/不产生告警、不杀已跑非独占任务）、
-   多卡隔离、allow_shared_gpu 经 sched.json 免重启切换为按剩余显存共享、真放行 place 与 simulate/forecast/fit/offers 一致、
+   多卡隔离、allow_shared_gpu 经 sched.json 免重启切换为按剩余显存共享、真放行 place 与 simulate/forecast/fit 一致、
    独占任务（exclusive=gpu/host）准入拦截与运行中持续 2 轮外部占卡触发 void_check 作废重排、保活自动让路、重启 load_prev 保留滞回；
 3. WSL2 /mnt/[a-z]/ 9p 路径预警：is_wsl_mnt / wsl_mnt_warn 唯一实现，覆盖 worker status、labmon check、exthost.test_external；
 4. 看板后端集成：workerctl.worker_env、overview._to_worker 下发 allow_shared_gpu、exthost 读写校验、collect._hosts 透传
@@ -140,7 +140,7 @@ class UnacctVramPureTest(unittest.TestCase):
 
 
 class Wsl2SchedulingE2ETest(unittest.TestCase):
-    """端到端 WSL2 外部占卡调度：默认整卡暂停、allow_shared_gpu 切换、多卡隔离、推演/fit/offers、独占与保活让路。"""
+    """端到端 WSL2 外部占卡调度：默认整卡暂停、allow_shared_gpu 切换、多卡隔离、推演/fit、独占与保活让路。"""
 
     def _mk_worker(self, d: Path, **env):
         data_root = d / "work"
@@ -193,7 +193,7 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 self.assertIn("keep-run", w.running)
                 self.assertFalse(w.running["keep-run"].get("void_n"))
 
-                # 推演与 fit、offers 对齐
+                # 推演与 fit 对齐
                 sim_s = m.sim_snapshot(S, None)
                 self.assertIn("GPU-wsl-0", sim_s["unacct"])
                 spick, swhy, sbar = m.place(req_gpu, sim_s, now)

@@ -1,7 +1,7 @@
-"""登记搬家与 worker 慢时的车道判定（#614）：池里整条清单一次迁成共享（pool-migrate，#671 PR4a）的那几轮，
+"""登记搬家与 worker 慢时的车道判定（#614）：整条清单经 worker add 交给池、原地转成共享（#671 PR4a）的那几轮，
 以及 worker 单轮慢（状态过期、进程在，#599）时，在线主机上的车道不误报 lock_dead、不被当成 worker rm 收起。
 
-走真实上游：tests/fixtures.Hosts 的共享 HOME（各台 hosts/<主机>/ 下的状态与登记）、真 pool-migrate 搬登记、
+走真实上游：tests/fixtures.Hosts 的共享 HOME（各台 hosts/<主机>/ 下的状态与登记）、真 worker add 搬登记、
 真 overview.collect（本机 fetch：读状态、登记文件与 worker.pid，_host_entry、_regs）写全局快照，再由真 collect.collect（本机探针）出项目快照。
 
     python -m unittest tests.test_pool_flux -v
@@ -104,11 +104,9 @@ members = ["alice"]
     def no_lock_dead(self, snap: dict) -> None:
         self.assertFalse([a["key"] for a in snap["alerts"] if a["key"].startswith("lock_dead:")])
 
-    def pool_migrate(self) -> dict:
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(self.H.m.main(["pool-migrate", "--host", "pool:xp"]), 0)
-        return json.loads(out.getvalue().strip().splitlines()[-1])
+    def add_to_pool(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.H.m.main(["add", str(self.root), "jobs/q.txt", "--host", "pool:xp", "--project", "p1"]), 0)
 
     def test_slow_worker_is_not_lock_dead(self):
         """worker 单轮慢（状态过期 >STALE_S、进程在，#598 那天约 290 秒一轮）：登记在这台、锁里是别的容器的 PID，算 worker 在管，不报 lock_dead；
@@ -132,18 +130,18 @@ members = ["alice"]
         self.assertFalse(self.lane(snap)["managed"])
         self.assertIn(f"lock_dead:la/jobs/q.txt:{self.foreign}", [a["key"] for a in snap["alerts"]])
 
-    def test_pool_migrate_whole_to_shared(self):
-        """整条 → 共享（真 pool-migrate 搬登记，#671 PR4a 部署那次的一次迁移）：全局快照还按 h2 上一轮状态把车道放在 h2、h2 新状态已不列它的那一轮，
-        h2 的 worker 在就算在管；刚转成共享、各台还没列进 shared_lists（或都慢）时，池里有消费这个池的 worker 就算有人接，不报 lock_dead。
-        再跑一次 pool-migrate 什么也不搬（幂等）。"""
-        reg = dict(self.reg, pool="xp")
+    def test_add_to_pool_whole_to_shared(self):
+        """整条 → 共享（真 worker add pool:xp 把 h2 上的登记搬进池的共享目录，#671 PR4a）：全局快照还按 h2 上一轮状态把车道放在 h2、h2 新状态已不列它的那一轮，
+        h2 的 worker 在就算在管；刚转成共享、各台还没列进 shared_lists（或都慢）时，池里有消费这个池的 worker 就算有人接，不报 lock_dead。"""
+        reg = dict(self.reg)
         (self.regdir("h2") / "la.json").write_text(json.dumps(reg))
         cap = {"caps": [SHARED_CAP], "shared_pools": ["xp"]}
         self.status("h1", [], **cap)
         self.status("h2", [reg], **cap)
         self.glob()                                                          # 看板这一轮：h2 还列着
-        self.assertEqual([m["jobs"] for m in self.pool_migrate()["moved"]], ["jobs/q.txt"])
-        self.assertEqual(self.pool_migrate()["moved"], [])                  # 幂等：已经没有整条登记
+        self.add_to_pool()
+        self.assertEqual(list(self.regdir("h2").glob("*.json")), [])        # h2 上的整条登记搬走了
+        self.assertEqual(len(list(self.regdir("pool:xp", "shared").glob("*.json"))), 1)
         self.status("h2", [], **cap)                                         # 之后 h2 重读：整条登记没了，共享清单还没载入
         snap = self.proj()
         ln = self.lane(snap)

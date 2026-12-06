@@ -322,7 +322,7 @@ function home() {
   s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
     (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
       return `<tr class="link" tabindex="0" data-go="#/p/${encodeURIComponent(p.id)}"><td><span class="dot" style="background:${color(p.id)}"></span> ${esc(p.title || p.id)}</td>
-      <td class="sm">${ts(p.generated)}</td><td class="sm">${p.no_work_since ? noWorkBadge(p.no_work_since) : D.hosts.some(h => planPrep(h, p.id)) ? `<span class="mut">${PREP_END}</span>` : ts(pEnd(p.id))}${rebalMark(D.rebalance?.[p.id])}</td><td class="sm">${m ? `${esc(m.label)} ${tsMD(m.ts)} <span class="mut">（${dur(m.ts - now)}后）</span>` : "—"}</td>
+      <td class="sm">${ts(p.generated)}</td><td class="sm">${p.no_work_since ? noWorkBadge(p.no_work_since) : D.hosts.some(h => planPrep(h, p.id)) ? `<span class="mut">${PREP_END}</span>` : ts(pEnd(p.id))}</td><td class="sm">${m ? `${esc(m.label)} ${tsMD(m.ts)} <span class="mut">（${dur(m.ts - now)}后）</span>` : "—"}</td>
       <td>${p.alerts ? `<span class="badge b-bad">${p.alerts} 条</span>` : `<span class="badge b-ok">无</span>`}</td></tr>`; }).join("")
       || `<tr class="m-empty"><td colspan="5" class="empty">看板服务里没有项目。</td></tr>`) + `</table></div></div>`;
   s += svcCard();

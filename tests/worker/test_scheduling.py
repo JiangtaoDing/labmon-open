@@ -848,7 +848,7 @@ class GpuCpuReserveTest(unittest.TestCase):
         self.assertEqual([c["uuid"] for c in cs3], ["GPU-a"])
         self.assertIsNone(why3)
 
-    def test_simulate_fit_and_offers_consistent_with_place(self):
+    def test_simulate_and_fit_consistent_with_place(self):
         # 推演（simulate）、fit（FitHost.open）与真放行（place）共用同一套纯函数，结论一致
         S = self.snap([self.card(0)], [self.ran("c_over", [], cpu=16.8, ngpu=0, t1=self.now + 3600)], cpu_cap=17)
         # 1) 推演：1 核 GPU 任务在 t=now 立刻弹性放行，3 核 GPU 任务排在纯 CPU 结束（t=now+3600）之后

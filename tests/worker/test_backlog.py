@@ -206,6 +206,18 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(self.m.pool_cands({h: sts[h] for h in ("b", "old")}, "p"), {"b": (T, False)})
         self.assertTrue(self.m.consumes(sts["b"], "p", "pa") and not self.m.consumes(sts["b"], "p", whole=True))
 
+    def test_domain_backlog_host_per_project(self):
+        # 域（#671 B4）的积压推演机按 (域, 项目) 各选一台（backlog_group）：候选是领域里这个项目的各台，只看这个项目那几条的 next 与 fc；
+        # 池仍按池选一台（键就是池 id）
+        caps = ["shq1", "shq2", "dom1"]
+        sl = lambda *xs: [dict(zip(("pool", "project", "next", "fc"), x)) for x in xs]
+        sts = {"a": {"shared_pools": ["domain"], "shared_scope": {"domain": ["pa", "pb"]}, "caps": caps,
+                     "shared_lists": sl(("domain", "pa", T + 60, False), ("domain", "pb", T, True))},
+               "b": {"shared_pools": ["domain"], "shared_scope": {"domain": ["pa"]}, "caps": caps, "shared_lists": sl(("domain", "pa", T + 30, False))}}
+        self.assertEqual(self.m.pool_cands(sts, "domain", "pa"), {"a": (T + 60, False), "b": (T + 30, False)})
+        self.assertEqual(self.m.pool_cands(sts, "domain", "pb"), {"a": (T, True)})
+        self.assertEqual((self.m.backlog_group("domain", "pa"), self.m.backlog_group("a100", "pa")), ("domain/pa", "a100"))
+
     def test_no_views(self):
         got, stuck = self.sched([{"key": "q", "jobs": [row("j1", 30)]}], {})
         self.assertEqual(got, {})

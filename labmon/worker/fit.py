@@ -13,14 +13,14 @@ from . import core as _W
 
 def known_lists(p):
     """fit 用：登记过的清单 [(主机, 队列, 清单行 list_jobs)]：本机（p）的在前，别的主机（共享 HOME 下的 hosts/*/queues）按主机名排在后面，
-    各按登记文件名的顺序；最后是算力池共享登记目录（hosts/<池伪主机>/shared，#581）里的，主机为池伪主机 id、队列带 shared（池 id）。一次 fit 调用只读一遍。"""
+    各按登记文件名的顺序；最后是共享登记目录（hosts/<池伪主机或 domain>/shared，#581、#671 B4）里的，主机为入口 id、队列带 shared（认领来源 id）。一次 fit 调用只读一遍。"""
     mine = os.path.normpath(p.queues)
     dirs = [mine] + sorted(d for d in glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")) if os.path.normpath(d) != mine)
     out = [(os.path.basename(os.path.dirname(d)), q, _Q.list_jobs(q)) for d in dirs for q in _Q.registry(d)[0]]
     for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
         ph = os.path.basename(os.path.dirname(d))
-        if _P.is_pool_id(ph):
-            out += [(ph, dict(q, shared=_P.pool_id_of(ph)), _Q.list_jobs(q)) for q in _Q.registry(d)[0]]
+        if _P.is_shared_host(ph):
+            out += [(ph, dict(q, shared=_P.source_of(ph)), _Q.list_jobs(q)) for q in _Q.registry(d)[0]]
     return out
 
 
@@ -298,7 +298,7 @@ def fit_deps(p, q, rows, hist, now):
     状态文件都按别的主机读（这台自己的 status.json 也读：它的 todo 里有别的清单还会跑的行）。"""
     w = object.__new__(_W.Worker)
     w.host, w.p, w.info, w.ovr, w.running, w.hist = p.host, types.SimpleNamespace(status=None, returned=p.returned), {}, [], {}, hist
-    w.qlists, w.olists, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, {}, {}, -math.inf
+    w.qlists, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, {}, -math.inf
     w.dep_state([q], now)
     w.ends = w.dep_base_ends()                # 与推演共用同一份基础依赖结束表：等待原因写“预计几点”（#166）
     return w
@@ -366,7 +366,7 @@ def fit(p, names, project=None):
 def fit_list(p, root, jobs, project, hosts):
     """一条清单里还会跑、互不依赖的行此刻能在几台主机上再开几条车道（labmon worker fit 主机 ROOT JOBS --list --project P，#35 B）：
     行取清单文件里没标完（.done、.failed）、不在哪台跑着的（rows_left）；单列、不分的：前置还没满足的（after= 没跑成功、afterany= 没跑完、等不来、成环，
-    同真放行的 dep_block，fit_deps）、有别的行写了依赖等着它的（同 offers 的 cant_move：挪走后等它的何时开始会变，dep_waiters）、gang=、占位任务（#144）。
+    同真放行的 dep_block，fit_deps）、有别的行写了依赖等着它的（挪走后等它的何时开始会变，dep_waiters）、gang=、占位任务（#144）。
     主机是 hosts（看板按共用 worker 目录的在用主机给，config.home_peers；不给只看这台），在这台上读它们的 status.json（共享 HOME，不多连 ssh），
     状态过期的写明没算。按清单顺序逐行，每行先在这次分到车道最少的那台上试（一样少的按 hosts 的顺序），判断同单行的 fit（FitHost.open）；
     哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。"""

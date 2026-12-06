@@ -61,7 +61,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 
 细则与命令见 [lists.md](lists.md)；进度行与队列命令的硬要求在「红线」。
 - 缓存：可重算缓存放 `$LABMON_CACHE`，下游用 `needs=` 声明（只写 `after=` 会在换容器后秒挂）；中间产物及时清理。
-- 清单与并行：每台按资源类建固定的长期清单，新任务追加到末尾。同一台多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调并行数，不拆清单；窗口占满、卡还有空时看板发 `par:` 提示，照它给的 N 调（[alerts.md「挪法建议」](alerts.md#挪法建议)）。跨主机分流用 `labmon queue new … --env-from` 新建登记再 `labmon queue move` 挪行；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>`。多机同步开跑写 `gang=组名:人数`。
+- 清单与并行：每台按资源类建固定的长期清单，新任务追加到末尾。同一台多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调并行数，不拆清单；窗口占满、卡还有空时看板发 `par:` 提示，照它给的 N 调（[alerts.md「并行与多台一起跑」](alerts.md#并行与多台一起跑)）。同一共享盘上几台一起跑一条清单交给同盘域：`labmon queue new domain <新清单> --env-from <原清单> --project <id>`，行用 `labmon queue move --to domain:<新清单>` 挪进去，项目可用算力里的几台（含借给本项目的）逐行认领，`par` 是合计；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>`。多机同步开跑写 `gang=组名:人数`。
 - 依赖：前后关系写 `after=` / `afterany=`，不在 GPU 命令里 sleep 轮询。
 - 先训练后 CPU 汇总的一条命令不必为腾显存拆成两行：用卡进程退出满 3 分钟、同类近几次都没再回卡时，worker 自动让出这条的显存；训练、评测交替用卡的同类会被认出来，不让（[worker.md「准入」](../../docs/worker.md#准入)）。只有后段要单独重试、或 CPU 配额要另算时才拆成两行用 `after=` 串（[alerts.md](alerts.md) `cpu_high:`）。
 - OOM 与旧峰值：worker 自动抬高估计，不改名、不换 tag、不拆清单。代码修了内存、显存泄漏或大幅瘦身后，仍被旧历史尖峰或 OOM 下限卡住队首的，运行 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]` 写时间戳水印（不删 `usage.jsonl`，不影响公平份额与时长）。
@@ -74,7 +74,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 3. 取回结果：实验完成后 tar 回约定的本机新目录，不覆盖已有产物。
 
 **查状态与数据**：
-- **综合状态**：`labmon status <项目>`（项目是位置参数，缺省取当前目录 `monitor.toml`；`host list`、`queue` 等才用 `--project <id>`）。看主机显存、GPU 保活、容器 CPU 记账、车道进度与预计结束、挪法建议、告警。
+- **综合状态**：`labmon status <项目>`（项目是位置参数，缺省取当前目录 `monitor.toml`；`host list`、`queue` 等才用 `--project <id>`）。看主机显存、GPU 保活、容器 CPU 记账、车道进度与预计结束、告警。
 - **预计结束**：以 `labmon status` 与 `labmon worker status` 的推演为准，不自己拿 `est_min` 外推。
 - **主机与卡**：`labmon host list [--project <id>]` 看在用、借用与共用目录主机（带 `--project` 按可用算力过滤）；`labmon worker status <主机>` 看具体队列与任务。
 - **磁盘**：`labmon disk` 看本项目共享盘、独立主机本地工作盘、可回收目录与各台临时缓存（本人共享盘总占用加 `--me`）。清自管缓存用 `labmon worker clean <主机> [--project <id>]`（缺省预览，加 `--yes` 才删，不碰 `projects/`）。
@@ -143,10 +143,10 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 
 用户授权且为共有算力池成员时，统一经池入口提交：`labmon worker add pool <目录> <清单> --project <id>`（多池时用 `pool:<id>`；单池时 `pool` 自动指向该池）。池里的清单一律登记在池的共享队列：不整条落到一台，池内各台逐行认领（[docs/fleet.md「算力池」](../../docs/fleet.md#算力池)）。
 
-- 要在池里跑的行都写进这条共享清单（`labmon queue add pool[:<id>] …`），不为池内某几台手动拆清单、开车道，也不会出拆分建议。`par=N` 是全池合计同时跑几行（缺省 1 仍串行），要多跑就调 `labmon queue par`，不照 `fit --list` 拆。行序只是领取先后，`par>1` 时要严格先后的写 `after=`。
+- 要在池里跑的行都写进这条共享清单（`labmon queue add pool[:<id>] …`），不为池内某几台手动拆清单、开车道。`par=N` 是全池合计同时跑几行（缺省 1 仍串行），要多跑就调 `labmon queue par`，不照 `fit --list` 拆。行序只是领取先后，`par>1` 时要严格先后的写 `after=`。
 - 看到“待核验”（`verify:` 提示：上次中断、结果未知）先核对那一行的输出，要重跑再 `labmon queue retry pool[:<id>] <清单> --project <id> --job <名>`；认领它的主机失联、行被冻结的，确认那台确实不在跑后才加 `--force` 收回（[docs/worker.md「共享队列」](../../docs/worker.md#共享队列)）。
 - 同一共享盘上借来的卡：借用项目的共享清单由它和池内各台一起逐行认领（`par` 是全部认领者合计），会话不挪行、不为它另建清单；对方用回、约定前跑不完的行它不领，留给池；要还了起它只把在跑的跑完，剩下的池接着领。
-- 交付后照常挂 `labmon wait`。以前整条交给池的清单，部署后由看板原地迁成共享（在跑的行原样跑完），迁动了会收到一条 `pool` 消息；还没迁的在项目页写「等看板迁进算力池的共享队列」，不用处理。
+- 交付后照常挂 `labmon wait`。
 - `worker add pool…` 回“这条清单还有行在跑”时：跑它的主机还不能按共享规矩收尾，等这几行跑完再交，或先 `labmon queue kill`。
 - **纯算力池普通用户（无直分单机）完整流程**：
   1. `labmon host list` 查看所属算力池入口（`pool` / `pool:<id>`）与展开后的个人受控目录 `user_root`；

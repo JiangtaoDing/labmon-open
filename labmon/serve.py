@@ -126,18 +126,17 @@ from . import platform as PF
 from . import pool as PO
 from . import projects as PJ
 from . import queuectl as QCTL
-from . import rebalance as RB
 from . import renew as R
 from . import users as U
 from . import waits as WT
 from . import workerctl as W
-from .worker import queue_stop_path
+from .worker import DOMAIN, queue_stop_path
 from . import api as A
 from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
@@ -510,7 +509,7 @@ class Project(_Collector):
                 self._last_html = now_h
             trouble(f"项目 {self.id} ", None)
             al = [a["msg"] for a in snap["alerts"]]
-            if [RB.log_text(x) for x in al] != [RB.log_text(x) for x in self.alerts]:   # 告警只在变了时记一行（挪法建议句尾的推演时刻不算变）
+            if al != self.alerts:                     # 告警只在变了时记一行
                 log(f"{self.id}：告警 {len(al)} 条" + ("：" + "；".join(al) if al else "，都已消失"))
                 self.alerts = al
             self.push_owner(snap["alerts"])
@@ -1410,7 +1409,7 @@ class Handler(BaseHTTPRequestHandler):
             _uh_cache: list[dict[str, dict] | None] = [None]
 
             def _hcfg(hid_chk: str) -> dict | None:
-                if not hid_chk or is_pool_id(hid_chk) or hid_chk.startswith("pool:"):
+                if not hid_chk or is_entry(hid_chk):
                     return None
                 if _uh_cache[0] is None:
                     _uh_cache[0] = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
@@ -1423,7 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
 
             def _check_cross_in_scope(hid_t: str, root_t: str, jobs_t: str, pid_t: str, snap_t: dict, conflict_code: int = 409) -> None:
                 tp = QCTL.pool_for_target(hid_t, who=who)
-                if tp and (is_pool_id(hid_t) or hid_t.startswith("pool:")):
+                if tp and (is_entry(hid_t)):
                     t_home, t_sa = tp.get("worker_home"), False
                 else:
                     hc_t = _hcfg(hid_t)
@@ -1438,7 +1437,7 @@ class Handler(BaseHTTPRequestHandler):
                 if r.method == "GET":
                     qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
                     qh = (qs.get("host") or "").strip()
-                    if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
+                    if qh and not (is_entry(qh)):
                         U.need_host(who, qh)
                         U.need_host_project(who, qh, (qs.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
                 else:
@@ -1448,7 +1447,7 @@ class Handler(BaseHTTPRequestHandler):
                     hs_chk = [str(body.get("from_host") or "").strip(), str(body.get("to_host") or "").strip()] \
                         if path == "/api/queue/move" else [str(body.get("host") or "").strip()]
                     for qh in hs_chk:
-                        if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
+                        if qh and not (is_entry(qh)):
                             U.need_host(who, qh)
                             U.need_host_project(who, qh, str(body.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
             elif r.own in ("worker", "init", "override", "reg"):
@@ -1459,7 +1458,7 @@ class Handler(BaseHTTPRequestHandler):
                 if r.own == "worker":
                     sub = path.rsplit("/", 1)[-1]
                     hid = s("host")
-                    if hid and not (sub == "reset-hist" and hid == "all") and not (is_pool_id(hid) or hid.startswith("pool:")):
+                    if hid and not (sub == "reset-hist" and hid == "all") and not (is_entry(hid)):
                         U.need_host(who, hid)
                         hc = _hcfg(hid)
                         if U.is_non_owner_personal(who, hc):
@@ -1505,13 +1504,13 @@ class Handler(BaseHTTPRequestHandler):
                     if path.endswith("/move"):
                         to_h = s("to")
                         to_cfg = None
-                        if to_h and not (is_pool_id(to_h) or to_h.startswith("pool:")):
+                        if to_h and not (is_entry(to_h)):
                             U.need_host(who, to_h)
                             to_cfg = _hcfg(to_h)
                         for it in items:
                             fh = it.get("host") or ""
                             fh_cfg = None
-                            if fh and not (is_pool_id(fh) or fh.startswith("pool:")):
+                            if fh and not (is_entry(fh)):
                                 U.need_host(who, fh)
                                 fh_cfg = _hcfg(fh)
                             if U.is_non_owner_personal(who, to_cfg) or U.is_non_owner_personal(who, fh_cfg):
@@ -1530,7 +1529,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         hid_r = s("host")
                         hc_r = None
-                        if hid_r and not (is_pool_id(hid_r) or hid_r.startswith("pool:")):
+                        if hid_r and not (is_entry(hid_r)):
                             U.need_host(who, hid_r)
                             hc_r = _hcfg(hid_r)
                         if U.is_non_owner_personal(who, hc_r):
@@ -1570,7 +1569,7 @@ class Handler(BaseHTTPRequestHandler):
             def _need_target_host(hid: str) -> None:
                 if not hid:
                     return
-                if is_pool_id(hid) or hid.startswith("pool:"):
+                if is_entry(hid):
                     try:
                         p = resolve_pool(hid, who=who)
                     except ConfigError as e:
@@ -1609,7 +1608,7 @@ class Handler(BaseHTTPRequestHandler):
             if pid:
                 U.need_project(who, pid)
             if hid:
-                if is_pool_id(hid) or hid.startswith("pool:"):
+                if is_entry(hid):
                     try:
                         p = resolve_pool(hid, who=who)
                     except ConfigError as e:
@@ -1628,7 +1627,7 @@ class Handler(BaseHTTPRequestHandler):
             self._guard(guard)
         elif r.own == "init":
             hid = s("host")
-            if is_pool_id(hid) or hid.startswith("pool:"):
+            if is_entry(hid):
                 try:
                     p = resolve_pool(hid, who=who)
                 except ConfigError as e:
@@ -1662,7 +1661,9 @@ class Handler(BaseHTTPRequestHandler):
             p, rm_checked = None, False
             if sub == "reset-hist" and hid == "all":
                 pass
-            elif is_pool_id(hid) or hid.startswith("pool:"):
+            elif hid == DOMAIN:                         # 域（#671 B4）不是主机：add 核项目与清单，rm 核这条域登记归他的项目（下面）
+                pass
+            elif is_entry(hid):
                 res_err = None
                 try:
                     p = resolve_pool(hid, who=who)
@@ -1712,7 +1713,7 @@ class Handler(BaseHTTPRequestHandler):
             items = _reg_items(body, move=path.endswith("/move"))
             if path.endswith("/move"):
                 to_h = s("to")
-                if is_pool_id(to_h) or to_h.startswith("pool:"):
+                if is_entry(to_h):
                     try:
                         p = resolve_pool(to_h, who=who)
                     except ConfigError as e:
@@ -1730,7 +1731,7 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_host(who, s("host"))
                 for it in items:
                     U.need_reg(who, s("host"), it["root"], it["jobs"], s("project"), snap)
-                body["home"] = None   # 代办目录由这台主机的现行清单决定
+                body["home"] = None   # 代办目录由这台主机的现行清单决定（域按项目的域盘，reg_rm 里定）
         return True
 
     def _guard(self, fn, hosts=()) -> None:
@@ -3408,10 +3409,13 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
     """把几条登记搬到在用主机 to（项目抽屉的「整台搬到…」、主机页的接上卡）：逐条 workerctl.run_out("add")，带登记的 project 与 stop，不带 --gpus（原主机的卡号）。
     原主机上的那份由 worker add 删掉（原主机手上在跑的跑完后 to 接着放；别处刚登记了更晚的退出码 2，原样报错）。一条失败就停，前面搬成的照样记；
     搬成的按项目各告诉一次实验会话（records.tell，中途失败也告诉已搬的）。返回给页面的一句话。
-    to 是池入口（pool / pool:<id>）时登记进这个池的共享队列（#671 PR4a，worker add 写 hosts/<池>/shared）；不能搬往独占共有池内的单台常驻主机（exclusive=true，引导改用池入口）。"""
+    to 是池入口（pool / pool:<id>）时登记进这个池的共享队列（#671 PR4a，worker add 写 hosts/<池>/shared）；to 是域 domain 时登记进各项目的域盘上的
+    hosts/domain/shared（#671 B4，pool.domain_home）；不能搬往独占共有池内的单台常驻主机（exclusive=true，引导改用池入口）。"""
     if not to or not items:
         raise ConfigError("没说搬到哪台、搬哪几条")
-    if is_pool_id(to) or str(to).startswith("pool:"):
+    if to == DOMAIN:
+        pass
+    elif is_entry(to):
         pcfg = resolve_pool(str(to), who=who)
         if pcfg:
             to = pcfg["host_id"]
@@ -3423,13 +3427,16 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
         if ep := PO.exclusive_pool(to):
             raise ConfigError(f"主机 {to} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），不能手动搬到单台；请改用 {ep['host_id']}")
     known = {str(h["id"]): h for h in all_hosts()}
-    def _domain(hid: str) -> tuple | None:
+    def _domain(hid: str, it: dict) -> tuple | None:
+        if hid == DOMAIN:
+            # 一个项目的域只在一块盘上（pool.domain_home）：搬进域的新登记落在那块盘，从域搬出的按登记所在的那块盘，不信请求里的 home
+            dh = PO.domain_home(str(it.get("project") or ""), new=hid == to, root=str(it.get("root") or ""), jobs=str(it.get("jobs") or ""))
+            return ("shared", dh.rstrip("/"))
         if is_pool_id(hid):
             ph = pool_home(hid)
             return ("shared", ph.rstrip("/")) if ph else None
         h = known.get(hid)
         return home_key(h) if h else None
-    to_dom = _domain(to)
     to_h = known.get(to)
     to_ma_allowed = None
     if to_h:
@@ -3450,9 +3457,15 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
                 raise ConfigError(f"{to} 仅限机主及已授权成员名下的项目使用，不能把项目 {pid} 搬过去")
             if err := PJ.check_compute_target(pid, to, who=who):
                 raise ConfigError(err)
+            try:                                       # 目录围栏（池的 user_root_prefix、公共与他人共享的独立主机；域按会领它的主机所在池，#671 B4）：搬过去同样要守
+                QCTL.check_user_root_fence(who, root, QCTL.pool_for_target(to, who=who) if to != DOMAIN else None,
+                                           host_cfg=to_h, hid=to, project=pid)
+            except QCTL.QueueError as e:
+                raise ConfigError(str(e)) from e
+            to_dom = _domain(to, it)
             if frm and frm != to:
                 frm_h = known.get(frm)
-                frm_dom = _domain(frm)
+                frm_dom = _domain(frm, it)
                 if (to_h and is_standalone(to_h)) or (frm_h and is_standalone(frm_h)):
                     raise ConfigError(f"不能跨独立主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
                 if frm_dom and to_dom and frm_dom != to_dom:
@@ -3467,6 +3480,7 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
                 if reason := A.unknown_project(pid, require=True):
                     raise ConfigError(reason)
                 rc, out = W.run_out("add", to, [root, jobs], project=pid, stop=it.get("stop") or None,
+                                    **({"home": to_dom[1]} if to == DOMAIN and to_dom else {}),
                                     **({"expect_project": pid} if (own or non_owner_mv) else {}))
             text = " ".join(out.strip().splitlines()[-2:])
             if rc != 0:
@@ -3491,6 +3505,13 @@ def reg_rm(hid: str, items: list, home: str | None = None, project: str | None =
     qs = [(str(it.get("root") or ""), str(it.get("jobs") or "")) for it in items or []]
     if not hid or not qs or not all(r and j for r, j in qs):
         raise ConfigError("没说是哪台主机的哪几条登记")
+    if hid == DOMAIN:   # 域没有主机配置可依（#671 B4）：一个项目的域只在一块盘上，在 pool.domain_home 定的那块盘代办，不信请求里的 home
+        if not project:
+            raise ConfigError(f"撤回{DOMAIN}的登记要说是哪个项目的")
+        hs = {PO.domain_home(project, root=r, jobs=j) for r, j in qs}
+        if len(hs) > 1:
+            raise ConfigError(f"这几条清单分在几块共享盘上（{'、'.join(sorted(hs))}）：一次只撤一块盘上的")
+        home = next(iter(hs))
     non_owner_rm = False
     if who is not None:
         th = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)

@@ -237,7 +237,7 @@
 - **跨主机聚合字段与权限校验**：
   - 共享 `worker_home` 的跨主机汇总字段 `status.share`、`sched`（`overview.sched_view`）必须裁剪仅在隐藏私有机或他人个人机上运行的纯私有项目（`exclude_projs`、`_host_projects` 禁止读跨主机 `status.share`），防止私有项目名通过共享盘统计外泄到公共主机视图。
   - 共享盘按人投影 `disk.person_storage`（`VIEW_DISK`）将账号名/人员名匹配到共享盘一级目录时必须防撞名拦截（核对大小写与多账号绑定冲突），不得把他人目录错算成当前用户的存储用量。
-  - 项目级可用算力范围 `projects.compute_scope` / `projects.check_compute_target` 必须贯穿主机列表、队列新增/登记/搬移、`rebalance.suggest` 与项目快照收口（`collect.lanes_cfg`），禁止越权落到未授权或范围外主机。
+  - 项目级可用算力范围 `projects.compute_scope` / `projects.check_compute_target` 必须贯穿主机列表、队列新增/登记/搬移、共享清单认领来源（`pool.claim_sources`）与项目快照收口（`collect.lanes_cfg`），禁止越权落到未授权或范围外主机。
 - **`serve.ROUTES` 鉴权与公网边界**：
   - 所有新路由必须先登记进 `serve.ROUTES`，按需声明 `admin`、`ops`、`lan`、`own`（对象归属统一走 `serve.Handler._own` / `guard`，锁内复核只调 `guard`）；平台操作与借还必须 `admin=True, ops=True`（公网经 `users.can_ops` 检查账号 `public_ops` 与 `admin` 令牌作用域）；部署、worker 推送与池管理保持 `admin=True, lan=True`，严禁加“源地址 127.0.0.1 即放行”的捷径。
 - **防串缓存与防快照污染硬要求**：
@@ -259,15 +259,15 @@ labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 
 
 - **共有算力池（`pool`）**：
   - 独占池与开放池入口约束：池配置经 `config.pools` 热读取、单机单池互斥强校验（`config.host_pool` / `pool.exclusive_pool`）；独占池与同池拆分的目标入口统一指向逻辑池 ID `pool:<id>`（`worker.pure.pool_host_id`），禁止绕过池直接把清单登记到独占池单台主机或跨池误搬。
-  - 池只用共享队列（#671 PR4a）：`pool.tick` 不落机、不搬，只记失联（冻结认领行）、迁还没迁的整条登记与出池卡统计；共享清单的行不出挪法（`rebalance.suggest` 不给），去处由各台开跑时的真放行定。新加跨主机逻辑别再让看板替各台估“立刻可放行”再搬清单：估不准就来回搬（#592 一条清单 1.5 小时搬了 6 台）。
+  - 池只用共享队列（#671 PR4a）：`pool.tick` 不落机、不搬，只记失联（冻结认领行）与出池卡统计；去处由各台开跑时的真放行定（#671 PR4b 起多主机挪法整个删了，同盘多台一起跑用域 `domain` 的共享清单）。新加跨主机逻辑别再让看板替各台估“立刻可放行”再搬清单：估不准就来回搬（#592 一条清单 1.5 小时搬了 6 台）。
   - `member_weights` 人员权重与冷启动公平份额：成员权重经 `pool.pool_shares` 与 `fleet.pool_person_weights` 写入 `sched.json`，由 `fair_key` + `person_use` 跨机按人算公平份额；冷启动或低用量成员按权重优先获得认领与放行机会，多用户跨机仲裁需累加虚拟用量（`charge`）防所有待跑任务集中压向同一台机。
   - 纯算力池无个人主机用户的 GUI/CLI 闭环：当普通用户名下没有任何个人 `[[hosts]]`、仅作为共有算力池成员使用时，工作台导航（含共享盘入口）、按人共享盘投影（`disk.person_storage` / `labmon disk --me`）、`user_root_prefix` 目录围栏（含 `{user}`/`{user_lower}`/`{person}`/`{disk_dir}` 占位符）及 `labmon host list` / `worker` / `queue` 命令必须全部闭环，不因“无个人主机”隐藏入口或报错。
 - **多主机形态适用与排除边界**：
   - **独立主机（`standalone`）**：统一经 `config.host_kind` 区分 `public` / `personal` / `owner_shared`（配置态与 `overview._host_entry()` 快照态 100% 等价）。没有共享盘（跨机 `worker_home` 隔离、仅靠 `hist_shared.json` 转送估时历史且不串份额）；受本地工作盘准入闸门（`DISK_WARN_GB`/`DISK_STOP_GB` 含滞回）、敏感目录与 `user_root_prefix` 围栏约束；个人共享独立机支持机主非抢占优先（`owner_projects`）；兼容原生 Windows（无 POSIX `setsid`/`.ps1` 启动/跳过重解析点）与 macOS（Apple Silicon MPS 单逻辑卡互斥 `WHY["mps_busy"]`、桌面默认留核 `MACOS_RESERVE_CPUS`）。
   - **出站 HTTPS Agent 主机（`config.is_agent`）**：无入站 SSH，所有探测与控制只能经 `agent.py` 白名单 `ALLOWED_OPS` 与 `/api/agent/{sync,poll,ack,bundle}` 通道，严禁对 Agent 主机直接拼 SSH 命令；`lease.homes()` 排除 Agent 主机；支持防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。
-  - **推模式临时主机（`ephemeral` / Colab）**：零 worker、无 SSH、不进入 `pool` 或 `rebalance` 调度，由客户端 `labmon_ephemeral.py` 推心跳至 `/api/ephemeral/push`（`ephemeral.py`）。仅参与运行态监控、归档拦截、远程停止请求与用量统计；实例释放后经 `cleanup` 收尾，绝不触发常驻主机掉线告警、保活或共享盘扫描逻辑。
+  - **推模式临时主机（`ephemeral` / Colab）**：零 worker、无 SSH、不进入 `pool` 或共享清单认领，由客户端 `labmon_ephemeral.py` 推心跳至 `/api/ephemeral/push`（`ephemeral.py`）。仅参与运行态监控、归档拦截、远程停止请求与用量统计；实例释放后经 `cleanup` 收尾，绝不触发常驻主机掉线告警、保活或共享盘扫描逻辑。
 
-相关代码：`pool.py`（`tick`、`pool_shares`、`exclusive_pool`、`locate`、`manage_data`）、`rebalance.suggest`、`worker/offers.py`、`config.pools`、`config.host_kind`、`config.is_standalone`、`config.is_agent`、`queuectl.user_root_prefix_for`、`agent.py`、`ephemeral.py`、`labmon/labmon_ephemeral.py`、`worker/osutil.py`。
+相关代码：`pool.py`（`tick`、`pool_shares`、`exclusive_pool`、`locate`、`manage_data`）、`pool.claim_sources`、`depchain.dep_chain_wakes`、`config.pools`、`config.host_kind`、`config.is_standalone`、`config.is_agent`、`queuectl.user_root_prefix_for`、`agent.py`、`ephemeral.py`、`labmon/labmon_ephemeral.py`、`worker/osutil.py`。
 
 漏过的：
 - 算力池主机在 `offers` 阶段一度跳过本机池清单导致池内长清单无法拆队尾分流；后续补上同池清单后，未开跑池清单又一度在 `ends` 计算中被漏掉，导致整批完工时间低估并引发误分流（#516、#544 改成未开跑同池清单保留参与 `ends`、仅在抽行阶段跳过）。
@@ -277,7 +277,7 @@ labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 
 
 ## 17. 性能
 
-新功能的性能要尽可能优（维护者 2026-12-04 定，#600）。热路径包括：worker 每轮 tick 的准入、推演、挪法（`admit`、`simulate`、`forecast`、`offers`），看板采集与 `pool.tick`、`rebalance.suggest`，HTTP 高频读路径与页面轮询。下面每一问都要给出具体答案，不写“影响不大”：
+新功能的性能要尽可能优（维护者 2026-12-04 定，#600）。热路径包括：worker 每轮 tick 的准入、推演（`admit`、`simulate`、`forecast`，含共享清单积压推演），看板采集与 `pool.tick`，HTTP 高频读路径与页面轮询。下面每一问都要给出具体答案，不写“影响不大”：
 
 - **最坏规模与复杂度**：按真实最坏规模估（例如主机数 × 共享清单数 × 每条行数 × 屏障/依赖数，写出各取多少），复杂度随哪一项怎么长；单轮/单次请求在这个规模下的耗时估算（实测或按单步耗时乘次数）。
 - **余量**：这个耗时比下面的上限低多少：worker 单轮对 `STATUS_STALE_S`（`worker/pure.py` 的 `STALE_S`，超了别的主机和看板就当它不在）与 tick 间隔 `TICK`；看板一轮采集对采集周期；HTTP 响应对 `serve.COLLECT_HTTP_TIMEOUT` 与反代超时。余量不到一个数量级的要说明为什么够。
@@ -296,7 +296,7 @@ labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 
 - **上线前基准**：涉及热路径或推演的改动，上线前必须用按真实最坏规模构造的基准测过；PR 正文给出改前、改后的耗时数字（同一台机器、同一输入），达不到上面写的余量不合并。
 - **性能回归用例**：涉及热路径或推演的改动，按上面写的最坏规模构造输入（可用 `tests/fixtures.Hosts` 多主机夹具），断言耗时或调用次数的上限（调用次数优先，不依赖机器快慢；耗时上限留足 CI 余量）。
 
-相关代码：`simulate`、`forecast`、`admit`、`offers`、`STATUS_STALE_S`、`TICK`；`pool.tick`、`rebalance.suggest`、`state.cached_json`、`state.cached_rows`、`serve._ver_cache_put`、`serve.COLLECT_HTTP_TIMEOUT`、`agent.sync_wakes`、`collect._should_persist_hist`、`lan.ssh_run`。
+相关代码：`simulate`、`forecast`、`admit`、`STATUS_STALE_S`、`TICK`；`pool.tick`、`state.cached_json`、`state.cached_rows`、`serve._ver_cache_put`、`serve.COLLECT_HTTP_TIMEOUT`、`agent.sync_wakes`、`collect._should_persist_hist`、`lan.ssh_run`。
 
 漏过的：
 - #581 共享队列上线后，真实规模（4 台主机、十几条共享清单、上百行排队、有屏障）下 worker 单轮推演要近 5 分钟（#598），超过状态过期阈值，看板把它当掉线反复替换（#599）；设计时没有估最坏规模下的单轮耗时。

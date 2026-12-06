@@ -42,10 +42,10 @@ from pathlib import Path
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_other_private_host, is_personal_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
 
@@ -1217,14 +1217,17 @@ def may_host(who: Ident, hid: str) -> bool:
     """能不能用这台主机（worker add、status、fit、project init，只给某几台的暂停与优先，队列 API）：
     - 管理员可用公共/算力池/本人主机，但不可使用他人个人私有主机（is_other_private_host，#479）；
     - 普通用户要主机清单里这台的 users 列着他，或是该主机所属共有型算力池的成员；
-    - 保留池入口 pool / pool:<id> 按 pool.member(who, pid) 判定。"""
+    - 保留池入口 pool / pool:<id> 按 pool.member(who, pid) 判定；
+    - 域入口 domain（#671 B4）不是一台主机：谁能往里登记、改清单按项目判（need_project、项目可用算力里有共享盘上的主机：pool.domain_home），这里放行。"""
+    if hid == DOMAIN:
+        return True
     if who.role == "admin":
-        if is_pool_id(str(hid)) or str(hid).startswith("pool:"):
+        if is_entry(str(hid)):
             return True
         raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
         return not is_other_private_host(raw, who)
     from .pool import member, user_pool_hosts         # pool 在顶层 import 本模块
-    if is_pool_id(str(hid)) or str(hid).startswith("pool:"):
+    if is_entry(str(hid)):
         try:
             p = resolve_pool(str(hid), who=who)
         except ConfigError:
@@ -1730,8 +1733,8 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
 # 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量快照，带本机 plan 各行的名称、记账、tag 与时刻，#671 PR2）：管理员与成员视图共用
-# pool_heads：#671 PR4a 起 worker 不再写（池只用共享队列）；部署前那版 worker 的状态里还带着（含别人池清单的队首），各台按新代码拉起、写过一轮状态后可删，最晚 2026-12-19
-VIEW_INTERNAL = ("dep_miss", "offers", "reg_idle", "pool_heads", "shared_room")
+# offers：#671 PR4b 起 worker 不再写（挪法删了）；部署前那版 worker 的状态里还带着（含别的项目队尾的行名），各台按新代码拉起、写过一轮状态后可删，最晚 2026-12-19
+VIEW_INTERNAL = ("dep_miss", "reg_idle", "offers", "shared_room")
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 
 
@@ -1771,7 +1774,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
-    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.offers / reg_idle / dep_miss / shared_room，旧版 worker 的 pool_heads）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
+    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.reg_idle / dep_miss / shared_room，旧版 worker 的 offers）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
     - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取），
       status.plan / status.todo 换成汇总（_lite_plan_todo，#603）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""
@@ -2553,7 +2556,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与共享队列统计）、
       hostcheck、server、event_cats、event_kinds、lan、generated、avatars、my_colab），
       日常工作台数据严格按 admin_projects(who) 与可见主机（排除他人个人私有主机与非管理员项目 ephemeral 主机）投影脱敏：
-      projects / archived / rebalance / colors / regs / sched / occ / wake / notices 均收口，剩余公共/池主机经 _clean_host 脱敏他人任务；
+      projects / archived / colors / regs / sched / occ / wake / notices 均收口，剩余公共/池主机经 _clean_host 脱敏他人任务；
       管理员快照严禁写入 access 字段（与 overview_js/app.js 角色切换判定严格对应，避免无限刷新）。
     - 普通用户按白名单取（VIEW_KEYS 原样；主机只留给他看的并经 _clean_host 投影；occ 经 clean_occ 脱敏；
       共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
@@ -2587,8 +2590,6 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         if isinstance(snap.get("archived"), list):
             out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
         out["ephemeral_ended"] = _ended_view(snap, adm_projs)
-        if isinstance(snap.get("rebalance"), dict):
-            out["rebalance"] = {k: v for k, v in snap["rebalance"].items() if k in adm_projs}
         if isinstance(snap.get("regs"), list):
             out["regs"] = [
                 {
@@ -2659,7 +2660,6 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects)
-    out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
     out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}
                    for x in snap.get("regs") or [] if x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or [])]

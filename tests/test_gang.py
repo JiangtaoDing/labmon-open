@@ -128,7 +128,7 @@ class GangPureTest(unittest.TestCase):
         self.assertEqual({e["name"]: (e["t0"] - self.NOW) / 60 for e in out}, {"A": 0.0, "D": 0.0, "B": 60.0})
 
     def test_simulate_unknown_peer_is_stuck_on_dep(self):
-        # 别的主机上的成员说不出何时能放行（at 为 None）：本机的成员排不上，记成停在依赖上（on_dep，offers 不当“原处跑不了”，#183），原因写明是成组的
+        # 别的主机上的成员说不出何时能放行（at 为 None）：本机的成员排不上，记成停在依赖上（on_dep，#183），原因写明是成组的
         gangs = {("p", "g"): {"at": None, "local": {("a", "a1"): self.NOW}}}
         on_dep = {}
         out, stuck = self.m.simulate(self.NOW, self.snap([self.card(0)]), [self.q("a", [self.spec("a1", 5.0, 30, gang="g"), self.spec("a2", 5.0, 30)])],

@@ -59,7 +59,7 @@ module.exports = function register(ctx) {
   });
   t("overview", "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式", () => {
     const h = page(O, "#/");
-    has(h, `>${run(O, `ts(${NOW + 8 * H})`)}${run(O, 'rebalMark(D.rebalance["proj-a"])')}</td>`, "proj-a 预计全部跑完（有挪法建议）");
+    has(h, `>${run(O, `ts(${NOW + 8 * H})`)}</td>`, "proj-a 预计全部跑完");
     has(h, `投稿截止 ${run(O, `tsMD(${NOW + 3 * 86400})`)} <span class="mut">（3.0 天后）</span>`, "里程碑");
     has(h, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
     has(h, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
@@ -118,14 +118,6 @@ module.exports = function register(ctx) {
   t("overview", "「看板服务」小卡：恶意字符串都转义", () => {
     const h = page(ovCtx(OVE, RRE), "#/"); clean(h, "evil #/"); has(h, "机" + BADESC); has(h, "隧道" + BADESC); has(h, "错" + BADESC);
     has(h, '<span class="badge b-mute">备用</span>');
-  });
-  t("overview", "总览：项目表的挪法建议（快照的 rebalance，rebalMark 与项目页同一个图标）：有建议标「⇄ 可提前」（窄屏只留 ⇄）、悬停写那句话；只有原因的灰「⇄」、悬停写原因", () => {
-    const h = page(O, "#/"), tp = tips(h);
-    ok((h.match(/b-warn" data-tip="[^"]*">⇄/g) || []).length === 1, "只有 proj-a 有建议");
-    has(h, run(O, 'rebalMark(D.rebalance["proj-a"])'), "proj-a 图标"); has(h, run(O, 'rebalMark(D.rebalance["proj-b"])'), "proj-b 灰图标");
-    has(tp, run(O, "esc(\"可以挪：\" + D.rebalance[\"proj-a\"].text)"), "proj-a 悬停");
-    has(tp, "别的主机接不了本项目的任务：", "proj-b 悬停");
-    ok(run(O, "rebalTip(undefined)") === "" && run(O, "rebalMark(null)") === "" && run(O, "rebalMark({why: []})") === "");
   });
   t("overview", "顶栏：更新时刻 = tsMD + tsHM 两段（窄屏只留时分）", () => {
     const top = el(O, "top").innerHTML;
@@ -460,7 +452,6 @@ module.exports = function register(ctx) {
     E.RTAB = "done";
     for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/fleet", "组内"], ["#/fleet/disk", "共享盘"], ["#/fleet/srv/srv-d", "服务器抽屉"], ["#/fleet/srv/srv-a", "自用主机抽屉"], ["#/fleet/people/NEWBIE", "人员抽屉"], ["#/log", "记录页"], ["#/fleet/guard", "保活守护"], ["#/fleet/renew", "批量续租抽屉"]])
       has(page(E, r), BADESC, what + " 没把恶意串转义后写出来：");
-    { const tp = tips(page(E, "#/")); has(tp, "挪" + BADESC, "挪法建议悬停"); }
     E.RTAB = "log"; has(page(E, "#/host/srv-a"), BADESC, "worker 日志");
     E.RTAB = "ovr"; has(page(E, "#/host/srv-a"), "proj-b", "临时指令");
     run(E, 'ST.get = (k, d) => k === "open" ? d : k === "cardOpen" ? {} : d; OPEN.add(jobKey({h: D.hosts[0], ...D.hosts[0].status.running[0]}))');

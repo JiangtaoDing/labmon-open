@@ -178,7 +178,7 @@ GANG_KEEP_S = 86400      # gang.json 里结束的记录留这么久：同伴按�
 GUEST_QUIET_S = 600      # 借来的主机上对方的用量回到预留以内后，这么久内那部分（那张卡、内存、CPU）仍不放新任务（对方可能接着跑下一个）
 
 
-GUEST_STUCK_S = 600      # 借来的主机上对方持续超出预留（含冷却期）满这么久后，纳入推演与挪法建议视作持续受阻（过滤短抖动，#333）
+GUEST_STUCK_S = 600      # 借来的主机上对方持续超出预留（含冷却期）满这么久后，纳入推演与依赖链唤醒（depchain）视作持续受阻（过滤短抖动，#333）
 
 
 GUEST_RAM_HOT = 2        # 借来的主机：对方内存连着几轮超出滞回上限才算超出预留（与 cpu_hot >= 2 对称，挡住单轮抖动）
@@ -213,7 +213,8 @@ TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收�
 
 SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
 CLAIM_CAP = "shq2"       # 认得 sched.json 的 claim（从哪几个池的共享清单、只领哪些项目的行，#671）：看板只给报了它的借来主机下发借用来源
-CAPS = (SHARED_CAP, CLAIM_CAP)   # worker 状态的 caps：这版 worker 会的协议，pool-migrate 与 add 到池前核对
+DOMAIN_CAP = "dom1"      # 认得域的共享清单（hosts/domain/shared，认领来源 DOMAIN，#671 B4）：看板只给报了它的主机下发域来源
+CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP)   # worker 状态的 caps：这版 worker 会的协议，add 到共享清单入口前核对
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581，按池选一台）：现任在本池各条里最早能接一行的时刻（shared_lists[].next）比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
 SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 
@@ -302,14 +303,7 @@ FORECAST_EVERY = 120     # 推演的输入没变时多久重算一次（在跑�
 
 DURK_MAX = 20000         # dur_k 的缓存最多留几条（各条按用到的历史组自己失效，不随历史整份清；多了整份清一次）
 FORECAST_BUDGET_S = 30   # 一轮推演（forecast）的时间预算（兜底，#598）：主推演做完一遍后已超过它，就不再做依赖收敛的后几遍、
-                         # 能接别处的任务（offers 沿用上一次的），先把这一轮的状态写出去（看板 3 分钟不见新状态就当 worker 不在）
-
-
-MOVE_MAX = 20            # 能接别处的任务（offers）：每个项目一次至多挑几行（从排得最晚的清单队尾往前取；挪来的几行比原处剩下的晚跑完就不再往下挑，
-
-
-                         # Worker.moved_past）。以前在原处跑得了的只挑 5 行：行短、晚得多时（40 行串行排在同卡别的车道后面，#110）挪满 5 行也不到门槛，一直不建议
-MOVE_LEAD_S = 600        # 原处预计这么久内就开跑的不挑：会话剪行时它可能正好放行，两边都跑
+                         # 先把这一轮的状态写出去（看板 3 分钟不见新状态就当 worker 不在）
 
 
 PEAK_WIN = 60            # 任务的核数、读写峰值按这么长的窗口算（1 分钟峰值；窗口满了结一次，沿用每轮的采样）
@@ -597,7 +591,7 @@ class Paths:
         self.kills = os.path.join(self.dir, "kills.json")          # 受控单任务终止请求队列（#340，经 flock 互斥读写）
         self.eta = os.path.join(self.dir, "eta.json")              # 看板写来的运行中任务预计结束（按日志进度算的），推演用
         self.sched = os.path.join(self.dir, "sched.json")          # 看板写来的调度设置（用户级主机清单的 [sched]）：policy 读
-        self.returned = os.path.join(self.dir, "returned.json")    # 看板写来的已归还主机（含平台上关了机的自用主机）：peers 读，offers 不让它们挡
+        self.returned = os.path.join(self.dir, "returned.json")    # 看板写来的已归还主机（含平台上关了机的自用主机）：peers 读，它们认领、放行的行由别的主机代收
         self.stopped = os.path.join(self.dir, "stopped")          # 手动停的标记：本机看板见到它就不自动拉起
         self.stop_req = os.path.join(self.dir, "stop.req")        # Windows 后台 worker 优雅退出请求（含目标 PID，#403）
         self.frozen = os.path.join(self.dir, "frozen.json")        # 借来的主机上暂停着的保活看门狗（还卡时 thaw 恢复）与可能的看门狗
@@ -1065,7 +1059,7 @@ def deadline_name(o):
 def sched_ovr(path, now=None):
     """看板写来的 sched.json 里项目级的暂停、优先（主机清单的 [sched.pause]、[sched.focus]，所有主机生效，#96）与
     外租短租主机的租期截止（lease_deadline，#421）→ 同名的临时指令；
-    到期的跳过（看板没开、没来得及重写时照样到期）。准入、推演、offers 与状态的 overrides 都按 self.ovr 认，和这台单独下的一样。"""
+    到期的跳过（看板没开、没来得及重写时照样到期）。准入、推演与状态的 overrides 都按 self.ovr 认，和这台单独下的一样。"""
     try:
         d = json.loads(read(path, "{}") or "{}")
     except ValueError:

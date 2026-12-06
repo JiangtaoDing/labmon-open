@@ -403,7 +403,7 @@ html { scroll-behavior: smooth; }
     <div class="dim"><span class="no">13</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#13-实验会话侧">实验会话侧</a><p>SKILL 要不要改；wait 消息会不会漏；实验会话会不会误判、想绕开。</p></div></div>
     <div class="dim"><span class="no">14</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#14-硬约束">硬约束</a><p>逐条对照「只守真会出事的规则」与主备服务租约，见<a href="#hard">下面</a>。</p></div></div>
     <div class="dim"><span class="no">15</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#15-多用户权限与隔离">多用户、权限与隔离</a><p>4 种身份与 3 类视图边界、跨机聚合裁剪与防撞名、<code>serve.ROUTES</code> 鉴权、<code>(who.name, who.role)</code> 防串缓存与双序断言。</p></div></div>
-    <div class="dim"><span class="no">16</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#16-共有算力池与多主机形态">共有算力池与多主机形态</a><p>独占/开放池、<code>pool.tick</code> 与 <code>rebalance</code> 分工、权重份额与纯池闭环；独立机、出站 Agent、临时主机的适用边界。</p></div></div>
+    <div class="dim"><span class="no">16</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#16-共有算力池与多主机形态">共有算力池与多主机形态</a><p>独占/开放池、<code>pool.tick</code> 与共享清单认领分工、权重份额与纯池闭环；独立机、出站 Agent、临时主机的适用边界。</p></div></div>
     <div class="dim"><span class="no">17</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#17-性能">性能</a><p>最坏规模下的复杂度与单轮耗时，对状态过期、采集周期、HTTP 响应的余量；不嵌套重推、缓存键不被打穿；时间预算只兜底；算法先参考成熟实现（CFS/EEVDF、Slurm backfill、事件堆）；上线前按真实规模测基准，PR 写改前改后耗时，不达标不合并；前端看首屏与轮询渲染耗时、载荷、局部更新与 <code>ETag</code>/<code>visPoll</code>；补性能回归用例。</p></div></div>
   </div>
 </section>

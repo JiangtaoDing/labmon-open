@@ -680,6 +680,120 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(len(evs), 2)
         self.assertEqual((evs[0]["old_par"], evs[0]["par"]), (3, 2))
 
+    def test_new_queue_and_par_on_domain(self):
+        """#671 B4：queue new domain 把新清单登记到项目所在共享盘的域（worker add domain，带 --env-from 复用 .env），
+        之后 queue par domain 按 (domain, 这块盘) 找到同一条登记；项目可用算力里没有共享盘主机的拒绝（409）。"""
+        amy = self._ident("amy", "user")
+        reg_calls = []
+
+        def ok_worker(sub, hid, rest, **kw):
+            reg_calls.append((sub, hid, rest))
+            return {"rc": 0, "out": "added\n", "err": ""}
+        r = QCTL.new_queue(amy, "pa", "domain", "dom.txt", env_from="q1.txt", par=2, snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual((r["host"], r["jobs"], r["par"]), ("domain", "dom.txt", 2))
+        self.assertEqual(reg_calls, [("add", "domain", [str(self.pa_root), "dom.txt"])])
+        self.assertEqual((self.pa_root / "dom.txt").read_text(), "# labmon: par=2\n")
+        dom = next(x for x in self.snap["regs"] if x["host"] == "domain")
+        self.assertEqual((dom["home"].rstrip("/"), dom["queues"][0]["project"], dom["queues"][0].get("shared")),
+                         (str(self.work_home), "pa", "domain"))
+        r2 = QCTL.set_par(amy, "pa", "domain", "dom.txt", 3, snap=self.snap)
+        self.assertEqual((r2["host"], r2["par"]), ("domain", 3))
+        self.assertEqual((self.pa_root / "dom.txt").read_text(), "# labmon: par=3\n")
+        with mock.patch.object(PJ, "compute_scope", return_value={"static_hosts": [], "borrowed_hosts": [], "hosts": set(), "pools": [],
+                                                                   "pool_host_ids": set(), "pool_hosts": [], "restricted": True}):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.new_queue(amy, "pa", "domain", "dom2.txt", snap=self.snap, worker_fn=ok_worker)
+            # Codex 审查：可用算力变了、定不出一块盘（没有或分在几块盘上）时，已有的域清单照样能看、能调：按看板核到的那条登记所在的盘
+            r3 = QCTL.set_par(amy, "pa", "domain", "dom.txt", 4, snap=self.snap)
+            self.assertEqual((r3["host"], r3["par"]), ("domain", 4))
+            ls = QCTL.ls_queues(amy, "pa", host="domain", jobs="dom.txt", snap=self.snap)
+            self.assertEqual([(q["host"], q["jobs"]) for q in ls["queues"]], [("domain", "dom.txt")])
+        self.assertEqual(cm.exception.code, 409)
+
+    def test_domain_project_stays_on_one_disk(self):
+        """#699 方向 A：一个项目的域登记只在一块盘上。已有清单只走它那块盘（可用算力换盘、跨盘都一样）；换盘后新建 409；
+        可用算力跨两块盘、其中一块是登记所在的盘时新建落在那块；登记分在两块盘上、同一路径两块都有时不串、不猜（409，文件不动）。"""
+        amy = self._ident("amy", "user")
+        disk2 = self.base / "disk2" / "labmon"
+        disk2.mkdir(parents=True)
+        self.hosts_path.write_text(self.hosts_path.read_text() + (
+            f'\n[[hosts]]\nid = "h4"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\n'
+            f'worker_home = "{disk2}"\ndata_root = "{self.base / "shared"}"\nusers = ["amy"]\n'))
+
+        def scope(*hs):
+            return {"static_hosts": list(hs), "borrowed_hosts": [], "hosts": set(hs), "pools": [], "pool_host_ids": set(), "pool_hosts": [], "restricted": True}
+        calls = []
+
+        def ok_worker(sub, hid, rest, **kw):
+            calls.append((sub, hid, rest[1]))
+            return {"rc": 0, "out": "added\n", "err": ""}
+        with mock.patch.object(PJ, "compute_scope", return_value=scope("h1")):
+            QCTL.new_queue(amy, "pa", "domain", "dom.txt", env_from="q1.txt", snap=self.snap, worker_fn=ok_worker)
+        dom_rows = lambda: [(x["home"].rstrip("/"), sorted(q["jobs"] for q in x["queues"])) for x in self.snap["regs"] if x["host"] == "domain"]  # noqa: E731
+        self.assertEqual(dom_rows(), [(str(self.work_home), ["dom.txt"])])
+        with mock.patch.object(PJ, "compute_scope", return_value=scope("h1", "h4")):    # 跨两块盘：新建落在登记所在的那块
+            QCTL.new_queue(amy, "pa", "domain", "dom3.txt", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(dom_rows(), [(str(self.work_home), ["dom.txt", "dom3.txt"])])
+        with mock.patch.object(PJ, "compute_scope", return_value=scope("h4")):          # 换到另一块盘：已有的照样调，新建被拒
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.new_queue(amy, "pa", "domain", "dom4.txt", snap=self.snap, worker_fn=ok_worker)
+            self.assertEqual(cm.exception.code, 409)
+            self.assertIn("已登记在", cm.exception.msg)
+            self.assertFalse((self.pa_root / "dom4.txt").exists())
+            r = QCTL.set_par(amy, "pa", "domain", "dom.txt", 2, snap=self.snap)
+            self.assertEqual((r["host"], r["par"]), ("domain", 2))
+            ls = QCTL.ls_queues(amy, "pa", host="domain", snap=self.snap)
+            self.assertEqual(sorted(q["jobs"] for q in ls["queues"]), ["dom.txt", "dom3.txt"])
+            # 快照没跟上时两次新建撞在一起：同一路径在两块盘上都登记了。不按快照顺序挑一块（换个顺序就改到另一块盘上的清单），一律 409
+            self.snap["regs"].insert(0, {"host": "domain", "home": str(disk2), "queues": [
+                {"root": str(self.pa_root), "jobs": "dom.txt", "project": "pa", "shared": "domain"}]})
+            before = (self.pa_root / "dom.txt").read_text()
+            for fn in (lambda: QCTL.set_par(amy, "pa", "domain", "dom.txt", 3, snap=self.snap),
+                       lambda: QCTL.set_par(amy, "pa", "domain", "dom.txt", 3, root=str(self.pa_root), snap=self.snap),
+                       lambda: QCTL.ls_queues(amy, "pa", host="domain", snap=self.snap)):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    fn()
+                self.assertEqual(cm.exception.code, 409)
+                self.assertIn("分在几块共享盘上", cm.exception.msg)
+            self.assertEqual((self.pa_root / "dom.txt").read_text(), before)
+            r = QCTL.set_par(amy, "pa", "domain", "dom3.txt", 2, snap=self.snap)        # 只在一块盘上的那条照样能调（好把多出来的撤掉）
+            self.assertEqual(r["par"], 2)
+
+    def test_recent_domain_regs_keyed_by_disk(self):
+        """#699 扫查：刚登记的短期保护（record_reg → merge_recent_regs）按 config.reg_key 认项：两块盘上同路径的域登记各是一条，
+        A 盘那项已读到不会把 B 盘刚登记的那条当成“已读到”消掉。"""
+        a, b, r = str(self.work_home), str(self.base / "disk2" / "labmon"), str(self.pa_root)
+        for home in (a, b):
+            QCTL.record_reg(None, host="domain", root=r, jobs="d.txt", project="pa", home=home, is_pool=True, pool_id="domain")
+        regs = QCTL.merge_recent_regs([{"host": "domain", "home": a, "stale": False, "queues": [{"root": r, "jobs": "d.txt", "project": "pa", "shared": "domain"}]}])
+        self.assertEqual([x["home"].rstrip("/") for x in regs if x["host"] == "domain"], [a, b])
+        QCTL.forget_reg("domain", r, "d.txt", home=b)
+        self.assertEqual([x["home"] for x in QCTL.merge_recent_regs([]) if x["host"] == "domain"], [])
+
+    def test_kill_domain_reaches_draining_host(self):
+        """#699（Codex 审查）：kill domain 不只在眼下能领新行的主机里找：已从可用算力里去掉、还在收尾的主机上的域行同样找得到（快照里在跑本项目域行的、在域盘上的主机）；
+        可用算力一台都不剩也一样。只认域清单的行（shared 为 domain），同名的单机清单行不算。"""
+        amy = self._ident("amy", "user")
+
+        def scope(*hs):
+            return {"static_hosts": list(hs), "borrowed_hosts": [], "hosts": set(hs), "pools": [], "pool_host_ids": set(), "pool_hosts": [], "restricted": True}
+
+        def row(name, pid, queue, shared=None):
+            return {"project": "pa", "name": name, "pid": pid, "t0": 1730000000.0, "root": str(self.pa_root), "queue": queue, **({"shared": shared} if shared else {})}
+        snap = {"hosts": [{"id": "h1", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d1", 4001, "dom.txt", "domain")], "waiting": []}},
+                          {"id": "h2", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d2", 4002, "q2.txt")], "waiting": []}}],
+                "regs": [{"host": "domain", "home": str(self.work_home), "queues": [
+                    {"root": str(self.pa_root), "jobs": "dom.txt", "project": "pa", "shared": "domain"}]}]}
+        with mock.patch.object(PJ, "compute_scope", return_value=scope("h2")):          # h1 已不在可用算力里、还在收尾
+            r = QCTL.kill_job(amy, "pa", "domain", "d1", snap=snap)
+            self.assertEqual((r["host"], r["pid"]), ("h1", 4001))
+            with self.assertRaises(QCTL.QueueError) as cm:                              # h2 上同名的是单机清单的行，不是域任务
+                QCTL.kill_job(amy, "pa", "domain", "d2", snap=snap)
+            self.assertEqual(cm.exception.code, 404)
+        with mock.patch.object(PJ, "compute_scope", return_value=scope()):
+            r = QCTL.kill_job(amy, "pa", "domain", "d1", snap=snap)
+            self.assertEqual(r["host"], "h1")
+
     def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):
         """#336：new_queue 新建空清单、--env-from 独立 QUEUE_STATE/QUEUE_LOGS、防覆盖 409 与登记失败回滚。"""
         amy = self._ident("amy", "user")

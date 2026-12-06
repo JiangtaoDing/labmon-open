@@ -95,10 +95,9 @@ class DepsMixin:
         """本机各清单此刻的状态（依赖按它认，也写进状态的 todo 给别的主机）：标完的 self.marks {(项目, 任务): done|failed}
         （几条清单说法不一的记 "?"，dep_state 看用量记录的最后一次）；还会跑的 self.todo，每条清单一项
         {project, root, queue, jobs [在跑的在前、其余按清单顺序], deps {任务: [[项目, 任务]…]}（只列写了依赖的）, gang {任务: [组名, 人数]}（只列成组的，
-        在跑的也列）, held, par（并行清单才有，#147：依赖图里窗口内的行不算互相排队）}，在跑、在等的单元与登记已撤的在跑任务各一项（root、queue 为 null）。别的主机按它认谁还会跑（dep_state）、组里有谁（gang_sync），
-        offers 按它取别的主机上各清单还没跑的行。本机的成组成员另记进 self.gang_local（gang_sync、gang_publish 用）。
-        暂停、drain 的清单照样列（任务还会跑），held 写 paused（状态目录有 paused）、pause 或 drain（项目暂停优先于主机 drain：用户有意停的，
-        offers 不当成可挪的活，#25），等它的任务的等待原因据此写清。"""
+        在跑的也列）, held, par（并行清单才有，#147：依赖图里窗口内的行不算互相排队）}，在跑、在等的单元与登记已撤的在跑任务各一项（root、queue 为 null）。别的主机按它认谁还会跑（dep_state）、组里有谁（gang_sync）。本机的成组成员另记进 self.gang_local（gang_sync、gang_publish 用）。
+        暂停、drain 的清单照样列（任务还会跑），held 写 paused（状态目录有 paused）、pause 或 drain（项目暂停优先于主机 drain，#25），
+        等它的任务的等待原因据此写清。"""
         marks, todo, seen, gl = {}, [], set(), {}
         smarks = getattr(self, "sleep_marks", None) or {}
         for q in queues:
@@ -113,14 +112,14 @@ class DepsMixin:
             run = self.lane(q["key"])             # 在跑的（并行清单有几行，#147）
             cur = [j["name"] for j in run]
             # 共享清单别的主机认领着的行在那台的 todo 里（#581）；所在主机失联（状态过期或 worker stop 过、看板没说归还）的冻结着，那台的 todo 可能已读不到，
-            # 这里照样列（frozen，依赖按还会跑认、不报找不到；offers 不挪）
+            # 这里照样列（frozen，依赖按还会跑认、不报找不到）
             cl = _Q.claims(q, cur)
             frozen = [x[0] for x in cl if x[3] and x[3] != self.host and x[3] not in self.peer_st and x[3] not in self.gone]
             ms, left = _Q.rows_left(q["state"], c[1], cur + [x[0] for x in cl if x[0] not in frozen])
             ms = ms or set()
-            # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来，offers 不挪、不算进整批
+            # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
-            ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {}, **({"pool": q["pool"]} if q.get("pool") else {}),
+            ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
@@ -176,7 +175,7 @@ class DepsMixin:
         哪里都没有的不在表里（dep_block 满 DEP_MISS_S 才报找不到，起算时刻 self.dep_miss 只留这一轮还有人等、仍找不到的）。被等的任务按 项目 + 任务名 认，不看它在哪条清单、哪台主机。
         还会跑的在哪记进 self.dep_where（等待原因写清所在清单暂停、那台 worker 不在），各清单项记进 self.dep_lanes（dep_cycle 找环）。
         本机清单的状态每轮都算（list_state，写进状态给别的主机）；本机与别的主机都没有任务写依赖、也没有成组的任务时其余不算
-        （别的主机上写了依赖的行可能被挪到这台，offers 的假设推演按这里的状态判它的依赖；成组的找环也要 dep_lanes，见 gang_block）。"""
+        （成组的找环也要 dep_lanes，见 gang_block）。"""
         self.list_state(queues, reqs)
         self.peers(now)
         if (not any(ln["deps"] or ln["gang"] for ln in self.todo) and not any(dep_keys(j) for j in self.running.values())
@@ -257,7 +256,7 @@ class DepsMixin:
         return out
 
     def dep_waiting(self, project, h):
-        """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：offers 判并行窗口是否被等依赖的行占满用（#166）。"""
+        """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：调 par 提示挑窗口外能放的行用（forecast.par_rows）。"""
         return bool(h) and any(not self.dep_met(k) for k in dep_keys(dict(h, project=project)))
 
     def dep_met(self, k):
@@ -305,7 +304,7 @@ class DepsMixin:
     def dep_next(self):
         """依赖图里一个任务 (项目, 任务) 在等谁：返回 nxt(k) → [(等的任务, "等" 写的依赖里还会跑的 | "排" 串行清单里排在它前面的 |
         "窗" 并行清单窗口全被依赖占满时窗口外任务等窗口内任务腾位（par_window_blocks） | "组" 与它成组的)]。
-        清单项取 dep_lanes（本机的与别的主机 todo 里的）。dep_cycle（成环）与 dep_reaches（offers 插行防成环）共用。"""
+        清单项取 dep_lanes（本机的与别的主机 todo 里的）。dep_cycle（成环）用。"""
         pos, grp, lanes_in = {}, {}, []
         for i, (_, _, _, ln) in enumerate(self.dep_lanes):
             lanes_in.append((ln["project"], ln["jobs"], ln.get("deps") or {}, ln.get("par") or 1))
@@ -327,35 +326,15 @@ class DepsMixin:
             yield from ((x, "组") for x in sorted(mate.get(k, ())) if x != k)
         return nxt
 
-    def dep_waiters(self, sim=False):
-        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机与别的主机还会跑的（todo、peer_todo：peer_st 的，
-        另有 worker 不在、已归还的：接收方空着时跳过说不出何时放行的清单，那边的行可能正等着这里的候选，#62）。
-        有人等着的行不挪、不分到新车道：挪走后等它的何时开始会变（offers 的 cant_move、fit --list 共用，#144）。
-        sim（offers 用）：本机清单里等同一个项目的任务的行不算（暂停的、迁移窗口里池整条放过来的清单除外）：try_move 把它们连同挪来的行一起重推，
-        它们何时跑完进 own，看板按整批比（#167：本机的汇总行 after= 等别处的训练行时，那几行照样能挪过来）。"""
+    def dep_waiters(self):
+        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机与别的主机还会跑的（todo、peer_todo）。
+        有人等着的行不分到新车道：挪走后等它的何时开始会变（fit --list，#144）。"""
         out = {}
         for ln in self.todo + [x[3] for x in self.peer_todo]:
-            here = sim and any(ln is x for x in self.todo) and ln.get("held") not in ("paused", "pause") and not ln.get("pool")
             for n, ds in (ln.get("deps") or {}).items():
                 for k in ds:
-                    if not (here and k[0] == ln.get("project")):
-                        out.setdefault(tuple(k[:2]), set()).add((ln.get("project"), n))
+                    out.setdefault(tuple(k[:2]), set()).add((ln.get("project"), n))
         return out
-
-    def dep_reaches(self, starts, goal):
-        """从 starts 里的任务沿“等”“排”“组”走（dep_next），能不能走到 goal 里的任务：offers 把挪来的行插在 goal 那几行前面之前问它，
-        走得到就是挪来的行（间接）在等它们，插在前面会成环（#43，Codex 审 #63）。"""
-        nxt, todo = self.dep_next(), list(starts)
-        seen = set(todo)
-        while todo:
-            k = todo.pop()
-            if k in goal:
-                return True
-            for x, _ in nxt(k):
-                if x not in seen:
-                    seen.add(x)
-                    todo.append(x)
-        return False
 
     def dep_cycle(self, r, pend, mates=()):
         """依赖成环（清单顺序也算依赖：串行清单一行要等它前面的都跑完；并行清单窗口里的行不算，#147）：从 r 等的还会跑的任务 pend（与 r 成组的 mates）出发，沿“等谁”（写的依赖）、

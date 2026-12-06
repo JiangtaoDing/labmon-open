@@ -183,8 +183,8 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             w.apply_cpu_quota(info3, {"cpu_quota": 16.0})
             self.assertEqual(info3["cpu_quota"], 10.0)
 
-    def test_mps_single_card_exclusivity_place_sim_fit_offers(self):
-        """MPS 逻辑卡默认单卡互斥：真放行、推演、fit 与 offers 全部一致，纯 CPU 任务可并发放行。"""
+    def test_mps_single_card_exclusivity_place_sim_fit(self):
+        """MPS 逻辑卡默认单卡互斥：真放行、推演与 fit 全部一致，纯 CPU 任务可并发放行。"""
         with tempfile.TemporaryDirectory() as td, _iso_worker(td):
             w = W.Worker("mac", standalone=True)
             g = W.mps_gpu(mem={"limit": 24.0, "anon": 4.0}, chip="Apple M4 Pro")

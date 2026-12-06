@@ -220,10 +220,10 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   - 切为「仅监控」：先停该台 worker 并记 `auto:monitor` 标记（运行中任务继续跑完，不再放新任务）再写 `manage = false` 撤出受管列表，保留只读监控；
   - 切回「接入调度」或「恢复拉起」：删掉 `manage` 键、清 `relaunch` 冷却并经 `workerctl.clear_stopped` 清理远端/共享盘 `stopped` 停用标记，由主服务下一轮采集按共享盘已部署 worker 自动拉起。
 - **安全护栏与归属隔离（#224、#236）**：
-  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、项目抽屉「可用算力」勾选、`adoptCard`、`reg_move` / `projects.set_compute`、`labmon host list` / `fit --list` / `worker status` 及非归属人项目的 `rebalance` 挪法建议中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
+  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、项目抽屉「可用算力」勾选、`adoptCard`、`reg_move` / `projects.set_compute`、`labmon host list` / `fit --list` / `worker status` 中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
   - **未开账号严格只读**：未开通或未无误绑定账号的组员服务器绝不自动部署 worker，也拒绝手动开启接入；
   - **不动已有实验与自开保活**：拉起时 `workerctl.worker_env` 下发 `LABMON_NO_KA=1`（不传 `KA_BIN` 与 `--shared`），worker 禁用 `ka.sh` 启停与看门狗冻结，容器内所有非 labmon GPU 进程（含已有实验与用户自开 `keep_alive` 保活）统一按 `owner = "other"` 真实扣减显存/内存/CPU 并在独占检查中避让，绝不抢卡；
-  - **借用归还 / 换人队列隔离与项目白名单硬护栏**：借用归还与换人时先清理 `hosts/<id>/queues` 中不属于当前持有人的遗留登记与旧 `sched.json`；普通账号名下的 `member_auto` 主机另带 `LABMON_RESTRICT_PROJECTS=1` 并由看板经 `sched.json` 下发 `allowed_projects`，worker 在 `registry()`、`override_hit()` 与 `offers()` 强制按白名单拦截（收到 `allowed_projects` 前 fail-closed），绝不偷跑或推荐借用方/前任遗留任务；
+  - **借用归还 / 换人队列隔离与项目白名单硬护栏**：借用归还与换人时先清理 `hosts/<id>/queues` 中不属于当前持有人的遗留登记与旧 `sched.json`；普通账号名下的 `member_auto` 主机另带 `LABMON_RESTRICT_PROJECTS=1` 并由看板经 `sched.json` 下发 `allowed_projects`，worker 在 `registry()`与 `override_hit()` 强制按白名单拦截（收到 `allowed_projects` 前 fail-closed），绝不偷跑或推荐借用方/前任遗留任务；
   - **默认仅本人可用**：仅开放给持有人本人（`users = [本人]`），不自动向他人开放、不自动进入共有型算力池（`[pools.*]` 仍只认 `[[hosts]]`）。
 
 工作台左侧“组内”一组（管理员）：
@@ -577,7 +577,7 @@ auto_recover_cool_min = 30   # 平台核对作业仍在运行/排队中时的冷
   对方有了新的 GPU 进程（连着两轮；说好不用开始时已有的不算）、或我们没有任务进程在跑时内核杀了 labmon 之外的进程，就当对方回来了：worker 立刻按普通规则（借来时对方在轻用的重新预留），状态里写 `guest.away.end`；
   看板清掉 `borrow_away`、重下不带 `away` 的指令，按 `borrow_back` 提醒一次（wait 报 `borrow_back:<主机>:<借来的时刻>:away:<作废时刻>`；正在跑的照常跑完，借用照旧到约定时间再还；我们在这台既没有任务在跑也没在排时只进记录、不推给用户，wait 照报）；要再开得在改约定里重新勾。
   借用中的探测样本带 `bw`，说好不用的时段不进 `reserve_for` 的历史。命令行 `labmon borrow <id> --until … --away`。
-- **对方用得比预留多**：worker 的规则（见 [worker.md「借来的主机给对方留余量」](worker.md#借来的主机给对方留余量)）：那张卡（内存、CPU 超出时整台）不放新任务，回到预留以内 10 分钟后恢复；持续受阻满 `GUEST_STUCK_S`（10 分钟）后纳入推演受阻与跨主机挪法建议（豁免反向冷却），若滞留上游挡住其他主机上的下游 `after=` 依赖链且集群有空位，看板经全局 `wake`（`dep_blocked:<项目>:<上游主机>:<上游任务>`）主动唤醒受影响项目的 `labmon wait`（#333）；
+- **对方用得比预留多**：worker 的规则（见 [worker.md「借来的主机给对方留余量」](worker.md#借来的主机给对方留余量)）：那张卡（内存、CPU 超出时整台）不放新任务，回到预留以内 10 分钟后恢复；持续受阻满 `GUEST_STUCK_S`（10 分钟）后纳入推演受阻，若滞留上游挡住其他主机上的下游 `after=` 依赖链且集群有空位，看板经全局 `wake`（`dep_blocked:<项目>:<上游主机>:<上游任务>`）主动唤醒受影响项目的 `labmon wait`（#333）；
   正在跑的照常跑完（停了白跑），借用照旧到约定时间按 `borrow_due` 归还，不提示提前还（#646），快撞上限时再提醒一次，要不要停由用户线下和对方商量；我们的任务真撞上容器内存上限时先被杀、重新排队。看板推送按原因类别（`gpu` / `tight` / `cpu_ram`）+ 4 小时冷却窗口去重（新借用重置）并分级处理：仅对方新启 GPU 进程/卡超显存预留、触发 `tight` 或 `owner_oom` 时高优推送用户；纯 CPU/内存波动仅在看板状态与记录展示、不向用户刷屏推送（#331）；我们在这台既没有任务在跑也没在排时 `borrow_back` 同样只进记录、不推（#646）。独占任务等对方用完才放行（不留卡、不堵别的任务），被打扰就作废重排（所有主机一样）。
 - **归还**（`borrow.finish`，不重启容器）：一条 ssh 停 worker、停掉还挂着的占位任务、清掉 `/tmp/labmon` 与这台的临时指令；
   借用期间 `/tmp/labmon` 之外新写的（worker 从借来时算起，见「本地盘」）不动，留在对方那边、我们拿不到：“跑完就还”“现在停”的确认与归还的结果里列出来，要留的先挪到共享盘；对方原有的不在这里列（续租对方的服务器时才列）。块里写 `borrow_returned`。
@@ -637,13 +637,10 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
 - **命令入口**：支持 `labmon worker add|rm|status|fit --list <pool|pool:<id>> ...`；`labmon host list` 一并列出各主机所属池及所有可用共有池。
 - **独占保护（`exclusive = true`）**：默认禁止任何人（含管理员）绕过池入口向池内单台主机直接 `worker add`、页面「换到其他主机」或「给项目用」通知；如需允许单台直投，显式设置 `exclusive = false`。
 - **入池清单限制**：仅拒绝 `--gpus`（具体卡号由目标机决定）与成组起跑 `gang=`；默认停法 `boundary` 与占位任务 `hold_*` 均可入池（#87），不再强改 `--stop term`。
-- **逐行认领，看板不落机、不搬**：`worker add pool[:<id>]` 在登记锁里直接写共享目录（同一条清单在池待放目录或某台上的旧登记一并搬走）；池内各台空出资源就在清单短锁里认领下一行，`par=N` 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 `after=`。项目主人已不是池成员的清单（交了以后才被移出、或迁移前就被移出）池内各台不领（`pool.claim_sources` 只列成员的项目），车道写「项目主人已不是这个算力池的成员」（`pool.member_block`），在跑的行照常跑完；以前整条调度时 `pool.tick` 同样不给非成员落机。
+- **逐行认领，看板不落机、不搬**：`worker add pool[:<id>]` 在登记锁里直接写共享目录（同一条清单在某台上的旧登记一并搬走）；池内各台空出资源就在清单短锁里认领下一行，`par=N` 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 `after=`。项目主人已不是池成员的清单（交了以后才被移出）池内各台不领（`pool.claim_sources` 只列成员的项目），车道写「项目主人已不是这个算力池的成员」（`pool.member_block`），在跑的行照常跑完；以前整条调度时 `pool.tick` 同样不给非成员落机。
   清单还有行在跑、跑它的主机不能按共享的规矩收尾（状态里没有 `caps: ["shq1"]` 的旧版 worker，或不领这个池的这个项目，`pure.consumes`；已归还的不算）时 `worker add` 到池不收，等这几行跑完或先 `labmon queue kill`。
-  看板每轮（`pool.tick`，受服务租约 `lease.primary` 门控）只做三件事：记池内与借来主机的连续失联（`down_state`，冻结失联主机的认领行用）、把还没迁的整条登记迁成共享（下一条）、出池卡统计。池内主机 drain、续租、失联或移出池时，它只是不再认领新行，别的成员接着认领；按人公平份额由各台认领时按 `person_weight` 排。
-- **部署那次的一次迁移（#671 PR4a，可删 2026-12-19）**：以前整条调度留下的登记（池待放目录 `hosts/<池>/queues/` 里的，与各台目录下登记里 `pool` 是本池的）由看板迁成共享：只在持主租约、在内网时（`lease.primary`、`lan.check`）经一条 ssh 在池内一台在用主机上跑 `labmon_worker.py pool-migrate --host <池>`（幂等，在登记锁里原地搬登记文件，同一个文件名，车道与状态目录不变）；调过还没迁完的至少隔 5 分钟（`pool.MIGRATE_COOL_S`）再调，出错不重试。
-  原主机手上在跑的行原样跑完，下一轮按共享的规矩认作认领行收尾。登记着它的主机或 `current` 里出现的主机（已归还的除外）有一台还不能按共享规矩收尾，这条先不搬，下一次再试；先不搬的按类别（`skipped[].kind`：登记读不了、清单的状态目录读不了、有主机还不能按共享规矩收尾、目标目录已有同名登记，`pool.MIGRATE_SKIP_TEXT`）写进池卡 `migrate {left, why}`，原因原文与调用异常只记进服务日志：池卡对池成员可见，不带别人的清单路径与系统报错。
-  迁动了经 `records.tell` 告诉这几条清单的项目会话：行序只作领取先后，`par=N` 是全池合计，严格先后写 `after=`。还没迁的整条清单在项目页顶栏写「还有 N 条清单等迁进共享队列」，车道等待原因「等看板迁进算力池的共享队列」，不报队列进程不在。
-- **池卡统计**：快照 `pool.pools[].queue` 写 `{lists 共享清单几条（没空、没休眠的）, claims 池内各台认领着几行, aid 同共享盘借来的主机认领着的 {n 台, rows 行}（没有不写，#671）, backlog 还没认领的积压（各台 todo 列的同一份只算一次，冻结、待核验的不算）}`，还没迁完的另有 `migrate`；池卡与 `labmon worker status pool:<id>` 同一说法（`pool.queue_text` / 页面 `poolQueueText`）。
+  看板每轮（`pool.tick`，受服务租约 `lease.primary` 门控）只做两件事：记可能认领共享清单的主机（池内、借来的、领同盘域 `domain` 的自用主机，`pool.may_claim`；没配池也记）的连续失联（`down_state`，冻结失联主机的认领行用）、出池卡统计。池内主机 drain、续租、失联或移出池时，它只是不再认领新行，别的成员接着认领；按人公平份额由各台认领时按 `person_weight` 排。
+- **池卡统计**：快照 `pool.pools[].queue` 写 `{lists 共享清单几条（没空、没休眠的）, claims 池内各台认领着几行, aid 同共享盘借来的主机认领着的 {n 台, rows 行}（没有不写，#671）, backlog 还没认领的积压（各台 todo 列的同一份只算一次，冻结、待核验的不算）}`；池卡与 `labmon worker status pool:<id>` 同一说法（`pool.queue_text` / 页面 `poolQueueText`）。
 - **权限与视图**：管理员在侧栏「算力池」（`#/pool`）与总览卡片看到所有池、成员列表、成员调度份额条、主机与共享队列统计，并可在内网新建/编辑抽屉中经彩色分段条、步进器、滑块、快捷档与一键「恢复均分」直观调权；本池普通成员在 `#/pool` 可只读查看所属池聚合概况、池内主机只读摘要、本池成员调度份额分布（含 `member_weights`/`shares`，不可修改）与共享队列统计（只有数，剥离 `members`）；非池成员不可见池入口与池概况。
 
 ## 平台会话

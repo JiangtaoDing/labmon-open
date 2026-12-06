@@ -82,7 +82,7 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 labmon update                           # 从看板下载当前版本并更新命令行
 labmon login                            # 命令行经看板接口做事（#162）：输口令换一个 project 令牌（--admin：1 小时的 admin 令牌）；连哪个看板写在 ~/.config/labmon/client.toml（docs/api.md「命令行」）
 labmon check   -c monitor.toml [--probe]   # 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）
-labmon status | disk | records          # 只读（#52，项目缺省取当前目录的 monitor.toml）：项目现状（车道、运行中、排队的预计开始、失败、挪法、告警）/ 项目的磁盘（共享盘各目录与增量、几天满、本地盘缓存）/ 项目的记录；--json 打原始数据
+labmon status | disk | records          # 只读（#52，项目缺省取当前目录的 monitor.toml）：项目现状（车道、运行中、排队的预计开始、失败、告警）/ 项目的磁盘（共享盘各目录与增量、几天满、本地盘缓存）/ 项目的记录；--json 打原始数据
 labmon collect -c monitor.toml          # 让看板立即采集这个项目一次，打出结果与链接
 labmon render  -c monitor.toml          # 看板那台机器上：只用上次的 snapshot.json 重新渲染页面（改页面时用）
 labmon project push -c monitor.toml     # 登记到看板上（第一次推就是登记）/ 推上改动；看板上改过的先 labmon project pull；改了 [[hosts]]、[[queues]] 的加 --admin（docs/workbench.md「项目登记与配置」）
@@ -152,12 +152,12 @@ labmon/lease.py         服务租约：每个 worker_home 下一份，只有主�
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
 labmon/labmon_worker.py 服务器端队列执行器的入口脚本（调用同目录的 worker/ 包，见 docs/worker.md）
-labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ common / queue / disk / measure / keepalive / deps / sched / forecast / offers / core / fit / cli
+labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
 labmon/renew.py         自用主机的预备续租，以及续租后拉起 worker、放行；运行中任务的预计结束 eta_of（续租与借用的截止判断共用）
-labmon/rebalance.py     多主机负载均衡的提示：把各主机 worker 算的 offers 汇成每个项目一条挪法建议（rebalance: 告警），不改清单与放行
+labmon/depchain.py      下游依赖链空等的提醒（dep_blocked:）：上游滞留在受阻车道、项目能用的别的主机空着时，建议拆进共享清单（池或同盘域 domain）
 labmon/borrow.py        借用组内服务器：借来拉起 worker、按对方历史用量推荐给这人留的量、约定时间准入、跑完自动归还；给 labmon wait 的全局消息
-labmon/pool.py          共有型算力池：多池配置与权限隔离、共享队列统计与失联冻结（池内各台逐行认领）、部署那次的整条登记迁移、池状态摘要与命令行排版（docs/fleet.md「算力池」）
+labmon/pool.py          共有型算力池：多池配置与权限隔离、共享队列统计与失联冻结（池内各台逐行认领）、池状态摘要与命令行排版（docs/fleet.md「算力池」）
 labmon/fleet.py         组内服务器的探测、归类、保活守护（fleet_guard.sh）与状态文件
 labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线、按人）与命令行 labmon fleet status
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用的后台执行与进度

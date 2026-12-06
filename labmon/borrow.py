@@ -577,7 +577,8 @@ def late_do(why: str | None, user: bool = False) -> str:
     if user:
         return ("可在主机页「改约定」延长，或让实验会话换主机" if why == "约定"
                 else f"截止按 {why}（无法延长），让实验会话换主机")
-    return "换主机（labmon worker add）" + ("，或请用户延长约定" if why == "约定" else f"；截止按 {why}，无法延长")
+    return ("换主机（labmon worker add），或拆进同盘共享清单由别的台认领（labmon queue move --to domain:<清单>）"
+            + ("，或请用户延长约定" if why == "约定" else f"；截止按 {why}，无法延长"))
 
 
 def _late_text(late: list[dict], why: str | None, user: bool = False) -> str:

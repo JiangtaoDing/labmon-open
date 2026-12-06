@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, ovSrc, ovHtml, OV, OVE, OVS, RR, RRE, OVU, NOW, H, mkCtx, run, fire, ovCtx, el, side, drw, page, OWNER_ME, accCtx, O, P} = ctx;
+  const {path, J, R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, ovSrc, ovHtml, OV, OVE, OVS, RR, RRE, OVU, NOW, H, mkCtx, run, fire, ovCtx, el, side, drw, page, OWNER_ME, accCtx, O, P} = ctx;
 
   /* ---------- 项目的「管理」抽屉（#93） ---------- */
   // 只取抽屉（项目页的正文是 iframe，#view 里留着上一个路由的内容）
@@ -356,6 +356,24 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(run(O, "SF[0]")) === JSON.stringify(["reg/rm", {host: "srv-old3", home: "/data/me/labmon", project: "proj-b", items: [{root: "/data/me/proj-b/q8", jobs: "jobs/b8.txt"}]}]),
       "移除该成批发这台这项目的登记：" + JSON.stringify(run(O, "SF")));
     run(O, "POP = null");
+  });
+  t("reg", "#699 同盘域：两个项目各在一块盘上有域登记（登记视图里两项都叫 domain），各自的「撤回共享清单」都按自己项目那一项发，不取第一项", () => {
+    const S = ovCtx(J("overview_shared.json"), RR);
+    for (const [pid, home, jobs] of [["proj-a", "/data/me/labmon", "jobs/d.txt"], ["proj-b", "/data/other/labmon", "jobs/e.txt"]]) {
+      const b = drw(S, `#/p/${pid}/manage`);
+      has(b, `data-reg="rm" data-h="domain" data-p="${pid}"`); has(b, ">撤回共享清单</button>");
+      run(S, `POP = null; SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }`);
+      run(S, `regAct("rm", {h: "domain", p: "${pid}"})`);
+      ok(run(S, "POP && POP.id") === `domain\n${pid}`, `${pid}：点「撤回共享清单」该打开确认：` + JSON.stringify(run(S, "POP")));
+      has(drw(S, `#/p/${pid}/manage`), "条同盘共享清单撤回");
+      run(S, `regAct("rmgo", {h: "domain", p: "${pid}"})`);
+      const sent = run(S, "SF[0]");
+      ok(sent && sent[0] === "reg/rm" && sent[1].host === "domain" && sent[1].project === pid && sent[1].home === home && sent[1].items.map(i => i.jobs).join() === jobs,
+        `${pid}：撤回该发自己项目那一项的清单：` + JSON.stringify(sent));
+      run(S, "POP = null");
+    }
+    ok(run(S, `regTo(regOf("domain", "proj-b"), "proj-b").length`) === 0, "proj-b 的域在另一块盘上，那块盘上没有在用主机：没有能换去的");
+    ok(run(S, `regOf("domain", "proj-b").home`) === "/data/other/labmon" && run(S, `regOf("srv-a", "proj-b").host`) === "srv-a", "regOf 域按项目取、别的按主机取");
   });
   t("reg", "接上原来的项目：这台没有登记时出现，上一台排第一、别的折叠，按项目分组，有没跑完的默认勾上，借来的只能勾给它用的项目", () => {
     const SV = run(O, "JSON.stringify([0, 1].map(i => [D.regs[i].queues, D.hosts[i].status.queues]))");

@@ -240,7 +240,7 @@ function poolSummaryCard() {
       <td class="r">${p.online} / ${p.total}</td>
       <td class="r">${p.free_gpus} / ${p.gpus}</td>
       <td class="r">${p.running} / ${p.queued}</td>
-      <td class="r">${q.lists || 0}${p.migrate ? ` <span class="badge b-warn" ${tip(poolQueueText(p))}>${p.migrate.left} 条待迁</span>` : ""}</td>
+      <td class="r">${q.lists || 0}</td>
       <td class="r">${q.backlog || 0}</td></tr>`;
   }).join("");
   return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("向算力池提交的清单登记在池的共享队列里，池内各台按人公平份额逐行认领")}>池内各台按人公平份额逐行认领</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
@@ -997,13 +997,12 @@ function poolCandBar(admin) {
     </div></details>`;
 }
 
-// 池的共享队列一句话（#581、#671，pool.queue_text 同一说法）：共享清单几条、认领中几行、借来的卡、积压几行、还没迁成共享的整条清单
+// 池的共享队列一句话（#581、#671，pool.queue_text 同一说法）：共享清单几条、认领中几行、借来的卡、积压几行
 function poolQueueText(p) {
-  const q = p.queue || {}, mg = p.migrate;
+  const q = p.queue || {};
   const cl = Object.entries(q.claims || {}).sort(([a], [b]) => a < b ? -1 : 1);
   return [`共享清单 ${q.lists || 0} 条`, cl.length ? "认领中 " + cl.map(([h, n]) => `${h} ${n} 行`).join("、") : "",
-    q.aid ? `借来的卡 ${q.aid.n} 台认领 ${q.aid.rows} 行` : "", q.backlog ? `积压 ${q.backlog} 行` : "",
-    mg ? `还有 ${mg.left} 条整条清单没迁成共享${mg.why ? `（${mg.why}）` : ""}` : ""].filter(Boolean).join("；");
+    q.aid ? `借来的卡 ${q.aid.n} 台认领 ${q.aid.rows} 行` : "", q.backlog ? `积压 ${q.backlog} 行` : ""].filter(Boolean).join("；");
 }
 function poolPage() {
   const P = D.pool, admin = LIVE && !!ME?.admin, msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
@@ -1022,12 +1021,11 @@ function poolPage() {
   const totFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + (p.queued || 0), 0);
   const totLists = ps.reduce((a, p) => a + (p.queue?.lists || 0), 0), totBacklog = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0);
-  const migN = ps.reduce((a, p) => a + (p.migrate?.left || 0), 0);
   let s = msg + `<div class="kpis">
     <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
     <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
     <div class="kpi"><div class="k">空闲 GPU</div><div class="v">${totFree}<small> / ${totGpus} 张</small></div><div class="s">池内各台空出卡就认领下一行</div></div>
-    <div class="kpi"><div class="k">共享清单</div><div class="v">${totLists}<small> 条</small></div><div class="s">${migN ? `另有 ${migN} 条整条清单待迁` : `积压 ${totBacklog} 行`}</div></div></div>`;
+    <div class="kpi"><div class="k">共享清单</div><div class="v">${totLists}<small> 条</small></div><div class="s">积压 ${totBacklog} 行</div></div></div>`;
   for (const p of ps) {
     const memTag = Array.isArray(p.members)
       ? `<span class="sm mut">成员：${p.members.includes("*") ? "全部用户（*）" : esc(p.members.join("、") || "仅管理员")}</span>` : "";
@@ -1049,10 +1047,9 @@ function poolPage() {
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), showFull, now)).join("")}</div>`
       : `<div class="empty">这个池里还没有配置主机。</div>`;
     const q = p.queue || {};
-    const migHtml = p.migrate ? `<div class="pq-empty sm" style="color:var(--warn)">${esc(`还有 ${p.migrate.left} 条整条清单没迁成共享${p.migrate.why ? `（${p.migrate.why}）` : "，看板下一轮接着迁"}；在跑的行原样跑完`)}</div>` : "";
     const queueHtml = (q.lists || q.backlog)
-      ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">共享队列</span></div><div class="pq-empty sm mut">${esc(poolQueueText({queue: q}))}</div>${migHtml}</div>`
-      : `<div class="pq-empty sm mut">当前没有共享清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，池内各台按公平份额逐行认领</div>${migHtml}`;
+      ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">共享队列</span></div><div class="pq-empty sm mut">${esc(poolQueueText({queue: q}))}</div></div>`
+      : `<div class="pq-empty sm mut">当前没有共享清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，池内各台按公平份额逐行认领</div>`;
     const metaParts = [memTag, `<span class="sm mut">${esc(poolQueueText(p))}</span>`].filter(Boolean);
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
@@ -1263,8 +1260,8 @@ function poolDrawer(id) {
 
   // 池内主机复选列表：按已选主机自动约束同域 worker_home，异域或已归属他池主机自动标灰说明原因；
   // 编辑已有池且仍有未完成清单时，保持锁定原池共享域（与后端 save_pool 一致，防误切域丢共享清单）
-  // 没跑完的清单数：管理接口（pool.manage_data 的 lists，同 pool_activity：共享队列里的加还没迁的整条登记）；没取到时按池卡统计
-  const listsN = curPool?.lists ?? ((curPool?.queue?.lists || 0) + (curPool?.migrate?.left || 0)), hasAct = listsN > 0;
+  // 没跑完的清单数：管理接口（pool.manage_data 的 lists，同 pool_activity：共享队列里没跑完的）；没取到时按池卡统计
+  const listsN = curPool?.lists ?? (curPool?.queue?.lists || 0), hasAct = listsN > 0;
   const lockedHome = !isNew && hasAct && curPool?.worker_home ? curPool.worker_home : null;
   const allHosts = st.opts?.hosts || [];
   const fleetSrvs = st.opts?.fleet_servers || [];

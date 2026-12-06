@@ -1440,13 +1440,12 @@ module.exports = function register(ctx) {
     ok(wbarM && !wbarM[0].includes("<span>"),
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
-    // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行；还没迁成共享的整条清单写条数与原因（pool.queue_text 同一说法）
+    // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行（pool.queue_text 同一说法）
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
-    has(smPool, "共享清单 1 条；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行；还有 1 条整条清单没迁成共享（这次先不搬：有在跑行的主机还不能按共享规矩收尾");
-    has(smPool, "另有 1 条整条清单待迁", "KPI 写还有几条待迁");
-    has(page(SM, "#/"), "1 条待迁</span>", "总览池表的共享清单列带待迁徽标");
-    ok(!admPool.includes("待迁") && !admPool.includes("调度方式"), "迁完的池卡不写待迁，也没有调度方式");
+    has(smPool, "共享清单 1 条；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行");
+    ok(!smPool.includes("待迁") && !page(SM, "#/").includes("待迁"), "部署那次的迁移删了：池卡与总览不再写待迁");
+    ok(!admPool.includes("调度方式"), "池卡没有调度方式");
 
     // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});

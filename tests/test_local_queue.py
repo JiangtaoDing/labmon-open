@@ -599,61 +599,6 @@ class LocalQueueTest(unittest.TestCase):
             snap = C.collect(cfg)
             self.assertEqual(self.woke(sf, snap, t0 + 600 * i, "lock_dead:"), ["lock_dead"] if want else [], i)
 
-    def test_rebalance_alert(self):
-        """挪法建议（全局快照的 rebalance，rebalance.suggest 算的）：项目看板出 rebalance:<项目> 告警（叫醒 labmon wait，
-        建议一直在时只叫醒一次），快照带上建议给页面；挪的是借用约定挡住的清单（cut）时这句写进那条 borrow_cut（key 加 :rebalance：
-        先报过不带建议的，有了挪法再叫醒一次），不再报 rebalance；被挡的清单没配进项目车道（borrow_cut 不出）时照报 rebalance；
-        挪不了的（只有 why）不报。"""
-        from labmon.waits import wait_check
-        root, out = self.d / "proj", PJ.out_dir("out")
-        make_queue(root, dead_pid(), self.cur.pid)
-        cfg = write_config(self.d, root, out)
-        cfg.write_text(cfg.read_text().replace('label = "本机"', f'label = "本机（借 EVA）"\nworker_home = "{self.d}/wh"'))
-        sf = self.d / "wh" / "hosts" / "here" / "status.json"
-        sf.parent.mkdir(parents=True)
-        (root / "state" / "current").unlink()
-        why = "约定归还 11-08 18:00 前跑不完（估 183 分钟）"
-        late = [{"project": "out", "root": str(root), "queue": "jobs/q.txt", "name": "b_next", "why": why, "n": 3}]
-        text = "把 本机（借 EVA） 上 jobs/q.txt 的 b_next、b_noest 挪到 t2（这台还没有本项目同一种环境的清单：新建一条并 labmon worker add）：整批预计 11-09 02:00 跑完"
-        rb = {"key": "rebalance:out", "target": "t2", "jobs": [], "from": None, "to": 0, "cut": [], "text": text}
-
-        def status(r, held=None, borrow=None):
-            sf.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
-                                      "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why, "held": held}]}))
-            glob = {"hosts": [{"id": "here", "borrow": borrow}] if borrow else [], "rebalance": {"out": r} if r else {}}
-            with mock.patch.object(C, "snapshot", lambda: glob):
-                return C.collect(load(cfg))
-        snap = status(rb)
-        al = {a["key"]: a["msg"] for a in snap["alerts"]}
-        self.assertEqual(al.get("rebalance:out"), text)
-        self.assertEqual(snap["rebalance"], rb)
-        self.assertEqual(C.user_alerts(snap["alerts"]), [])                   # 整句只给实验会话：页面上不列、不算告警数（#40）
-        self.assertEqual([a["to"] for a in snap["alerts"]], ["agent"])
-        w = lambda: wait_check(load(cfg), out, self.d / "w.json", self.d / "none.json")
-        self.assertIn("rebalance:out", w())
-        status(rb)
-        self.assertNotIn("rebalance:out", w())                                 # 同一建议：不再叫醒
-        # 约定挡住了、别的主机的 offers 还没到：borrow_cut 不带建议；有了挪法后写进 borrow_cut（换 key 再叫醒一次），rebalance 不报
-        do, say = "换到别的在用主机（labmon worker add），或请用户延长约定", "可在主机页「改约定」延长，或由实验会话换到别的在用主机"
-        bw = {"holder": "EVA", "late": late, "late_do": do, "late_say": say}
-        snap = status(None, "deadline", bw)
-        self.assertTrue({a["key"]: a["msg"] for a in snap["alerts"]}["borrow_cut:q:here"].endswith("；" + do))
-        self.assertIn("borrow_cut:q:here", w())
-        snap = status(dict(rb, cut=[f"here|{root}|jobs/q.txt"]), "deadline", bw)
-        al = {a["key"]: a["msg"] for a in snap["alerts"]}
-        self.assertNotIn("rebalance:out", al)
-        self.assertTrue(al["borrow_cut:q:here:rebalance"].endswith("；" + do + "。可以这样挪：" + text))
-        self.assertEqual([m[-len(say) - 1:] for m in C.user_alerts(snap["alerts"])], ["；" + say])   # 页面上的那条不带挪法，写给用户的那句
-        self.assertEqual(sorted(w()), ["borrow_cut:q:here:rebalance"])
-        # 被挡的清单没配进本项目的车道（borrow_cut 不出）：照报 rebalance
-        snap = status(dict(rb, cut=[f"here|{root}/other|jobs/q.txt"]), "deadline", bw)
-        al = {a["key"]: a["msg"] for a in snap["alerts"]}
-        self.assertEqual(al.get("rebalance:out"), text)
-        # 只有原因（挪不了）：页面上写，不告警
-        snap = status({"why": ["t2 上本项目没活，接不了 x：一直排不上，放不下（要的比卡的显存还大）"], "from": None})
-        self.assertFalse([a for a in snap["alerts"] if a["key"].startswith("rebalance:")])
-        self.assertEqual(snap["rebalance"]["why"][0][:2], "t2")
-
     def test_hold_insert_and_killed(self):
         """插在运行中任务之前的暂停任务：不计入计划项；被 kill 的任务标被终止并提示删 .failed。"""
         root, out = self.d / "proj", PJ.out_dir("out")

@@ -36,8 +36,8 @@ from stat import S_ISDIR
 from . import lan as L
 from . import store as DB
 from . import workerctl as W
-from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_owner, host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
+from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
+                     host_owner, host_users, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
@@ -248,7 +248,7 @@ def _is_direct_borrow(h: dict | None) -> bool:
 
 
 def _is_pool_ref(item: str) -> bool:
-    return is_pool_id(item) or item.startswith(POOL_PREFIX)
+    return is_entry(item)
 
 
 def _scope_actor(pid: str, who=None):
@@ -418,9 +418,10 @@ def compute_view(pid: str, *, who=None, hosts: list[dict] | None = None, pool_ma
     }
 
 
-def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> str | None:
-    """登记/搬移目标（物理主机 id 或 pool / pool:<id>）是否满足项目可用算力硬约束（唯一判定，#357）：
-    允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。"""
+def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+                         snap: dict | None = None) -> str | None:
+    """登记/搬移目标（物理主机 id、pool / pool:<id> 或域 domain）是否满足项目可用算力硬约束（唯一判定，#357）：
+    允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。snap：全局快照（域按它看项目已有的域登记在哪块盘，缺省现读）。"""
     if not pid or not target:
         return None
     if hosts is None:
@@ -439,6 +440,13 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
         items = list(sc["static_hosts"]) + [f"{POOL_PREFIX}{x}" for x in sc["pools"]] + [f"{x}（借用）" for x in sc["borrowed_hosts"]]
         return "、".join(items) if items else "暂未勾选任何主机或算力池"
 
+    if t == DOMAIN:                     # 域（#671 B4）：新登记要落在项目的域盘上（pool.domain_home new 一处判：已有登记就是那块盘，没有时可用算力要在一块盘上）
+        from . import pool as PO
+        try:
+            PO.domain_home(pid, new=True, scope=sc, snap=snap)
+        except ConfigError as e:
+            return str(e)
+        return None
     if _is_pool_ref(t):
         try:
             pcfg = resolve_pool(t, pm, who=who)

@@ -18,6 +18,9 @@ IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只�
 POOL = "pool"                  # 算力池的保留主机 id：默认池的共享清单登记在 hosts/pool/shared/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
 POOL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+DOMAIN = "domain"              # 域的伪主机 id，也是认领来源 id（#671 B4）：不在算力池里、同一共享盘（worker_home）上多台一起跑的项目把清单登记在
+                               # hosts/domain/shared/（每个 worker_home 一份），这个项目能用的主机（可用算力里的自用主机、借给它的主机）逐行认领；
+                               # 与池的共享清单同一套协议（认领、收尾、积压推演），只是认领者按项目定（pool.claim_sources）。池 id 与主机 id 不许叫这个名字
 SHARED_SUB = "shared"          # 共享队列（#581）：池开了共享模式后清单登记在 hosts/<池伪主机 id>/shared/，池内各台逐行认领；
                                # 旧代码只扫 hosts/*/queues/，看不到这个目录（协议边界：旧 worker 与旧 pool.tick 不会把它当普通队列放行或整条搬）
 VERIFY_EXT = ".verify"         # 共享行待核验标记（#581）：接管时进程已不在、没有本次退出码，不自动重跑，等项目方 labmon queue retry
@@ -48,19 +51,41 @@ def pool_id_of(hid):
     return POOL if hid == POOL else hid[len(POOL_PREFIX):]
 
 
+def is_shared_host(hid):
+    """主机 id 是不是共享清单的登记入口（唯一实现，#671 B4）：算力池伪主机（is_pool_id）或域 DOMAIN。登记在它下面的清单只进 hosts/<入口>/shared，
+    由几台逐行认领；worker add/rm、看板的登记视图、共享车道、queue 各命令都按它分“共享清单”与“登记在某一台”。"""
+    return hid == DOMAIN or is_pool_id(hid)
+
+
+def is_source(sid):
+    """认领来源 id 合不合法（sched.json 的 claim[].pool、状态 shared_pools、行的 shared）：池 id（POOL_ID_RE）或域 DOMAIN（#671 B4）。"""
+    return isinstance(sid, str) and (sid == DOMAIN or bool(POOL_ID_RE.fullmatch(sid)))
+
+
+def source_host(sid):
+    """认领来源 id → 登记入口（伪主机 id）：域是 DOMAIN 本身，池走 pool_host_id（唯一实现，#671 B4）。"""
+    return DOMAIN if sid == DOMAIN else pool_host_id(sid)
+
+
+def source_of(hid):
+    """登记入口（伪主机 id）→ 认领来源 id：域是 DOMAIN，池走 pool_id_of；都不是为 None（唯一实现，#671 B4）。"""
+    return DOMAIN if hid == DOMAIN else pool_id_of(hid)
+
+
 def shared_key(phid):
-    """池伪主机 id → 它的共享登记目录（hosts/<phid>/shared）在各主机登记目录表（worker reg_dirs、看板 regs）里的键："pool:a100/shared"（唯一实现，#581）。"""
-    if not is_pool_id(phid):
-        raise ValueError("不是算力池伪主机 id：%r" % (phid,))
+    """共享清单入口（池伪主机 id 或域 DOMAIN）→ 它的共享登记目录（hosts/<phid>/shared）在各主机登记目录表（worker reg_dirs、看板 regs）里的键：
+    "pool:a100/shared"、"domain/shared"（唯一实现，#581、#671 B4）。"""
+    if not is_shared_host(phid):
+        raise ValueError("不是共享清单入口：%r" % (phid,))
     return "%s/%s" % (phid, SHARED_SUB)
 
 
 def shared_host_of(key):
-    """登记目录表的键是共享登记目录（shared_key 的写法）时返回池伪主机 id，否则 None（#581）。"""
+    """登记目录表的键是共享登记目录（shared_key 的写法）时返回入口（池伪主机 id 或 DOMAIN），否则 None（#581、#671 B4）。"""
     if not isinstance(key, str) or not key.endswith("/" + SHARED_SUB):
         return None
     base = key[:-len(SHARED_SUB) - 1]
-    return base if is_pool_id(base) else None
+    return base if is_shared_host(base) else None
 
 
 def attempt_tok(n):
@@ -400,7 +425,7 @@ def pool_backlog(ln, run=False):
 
 def consumes(st, pid, project=None, whole=False):
     """一台 worker 的状态 st 里报的是不是在按共享协议领、收尾算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
-    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-migrate 与 add 到池的核对、看板池卡与共享车道都按它认。
+    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、add 到共享清单入口的核对、看板池卡与共享车道都按它认。
     给了 project 时另问这台会不会读这个项目在这个池里的共享登记（Worker.shared_regs 的口径）：状态 shared_scope {池: 项目名单或 None 不限}
     是认领来源（shared_sources）与这台允许的项目（allowed_projects）的交集；来源已撤、只剩手上的认领行在收尾的池不在里面。
     借来的主机只领借用项目的，领着同一个池的别的项目不算（迁共享、add 到池、共享车道有没有人管、孤儿认领代收都按清单的项目问）。
@@ -693,7 +718,7 @@ def pick_share(sts, scope=None):
     池外主机算的含同一 worker_home 下所有主机（不带 pool），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
     scope：池 id 取这个池的；None 取池外口径的；"*" 有池口径的取报的主机最多的那个池（相同按池 id），没有再取池外口径。
     同口径里取 t 最新的一份；没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。
-    调度卡（overview.sched_view）与全局挪法排序（rebalance._rank_ctx）共用。"""
+    调度卡（overview.sched_view）用。"""
     sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
     if not sts:
         return {}
