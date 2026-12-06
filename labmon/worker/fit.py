@@ -231,7 +231,8 @@ class FitHost:
         if "" in self.solo:
             return None, "这次已把没有实测的 %s 分到这台（只在这台没有别的 labmon 任务时开） → 不再与它同开" % self.solo[""]
         S, gpu = self.S, x["ngpu"] > 0
-        hint = e["src" if gpu else "ram_src"] == "提示值"
+        src_s = e["src" if gpu else "ram_src"]
+        hint = _S.is_hint_src(src_s)
         free = _S.card_free(S)
         scratch = lambda: dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]))   # place 会在留卡、成组留资源里记这一行：判断用副本，不改快照
         S0 = scratch()
@@ -263,6 +264,10 @@ class FitHost:
                     c["i"], next(x_["util"] for x_ in self.cards if x_["uuid"] == c["uuid"]),
                     "、".join("%s（近 10 分钟平均 %.1f 核，给了 %d 核）" % y for y in b_show),
                     "；这台还能给 %.0f 核" % left if left is not None and left >= 1 else "；这台已没有余核，瓶颈在 CPU")
+            if hint and src_s != "提示值":
+                return None, "%s → 不开新车道（%s），排在已有车道后面" % (
+                    src_s,
+                    "没有自身实测的只放空卡、不与别的任务同卡：卡上都有任务在跑" if gpu else "没有自身实测的只在这台没有 labmon 任务在跑时开")
             k, v = ("vram", r["vram"]) if gpu else ("ram", r["ram"])
             return None, "%s，%s → 不开新车道（%s），排在已有车道后面%s" % (
                 ("没有同 tag、同名任务的实测" if row else "没有同类任务的历史") if v else

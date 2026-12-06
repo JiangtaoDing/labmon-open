@@ -1182,6 +1182,215 @@ class AdmissionUnitTest(UnitBase):
         self.assertEqual(w.cpu_hist_peak({"project": "p", "name": "exp_light_s1", "tag": "batch_a"}), 1.5)
         self.assertEqual(w.cpu_hist_peak({"project": "p", "name": "exp_new_s0", "tag": "batch_a"}), 12.0)
 
+    def test_estimate_coarse_hint_guard_vram_and_ram(self):
+        # #785：跨模型复用同 tag（或换新 tag 复用常见任务名）时，无自身 tag_name 精确历史且显式 vram=/ram= 显著高于粗粒度旧历史
+        # （vram >= 2×hist 且差值 >= 4 GiB；ram >= 2×hist 且差值 >= 8 GiB）时按显式提示值保守估算；跑出首条自身实测即自动切回 tag_name
+        q = dict(root="/r", queue="jobs/q.txt", tag="shared_tag", gpus=["GPU-a"])
+        hist = [usage_row("light_s0", "p", 100, 700, ram_peak=1.5, vram_peak=600.0, gpu_util=42, **q)]  # hv=0.64, hr=1.65
+        mk = lambda name="heavy_s0", **kw: dict({"project": "p", "name": name, "tag": "shared_tag",
+                                                 "ram": 0.0, "vram": 0.0, "root": "/r", "queue": "jobs/q.txt"}, **kw)  # noqa: E731
+        # 1. 同 tag 粗粒度回退：vram=11 触发保守保护（util 置空，ram 未达门槛仍按同 tag 历史 1.65）
+        e_v = self.m.estimate(hist, mk(vram=11.0, ram=8.0))
+        self.assertEqual(e_v["vram"], 11.0)
+        self.assertTrue(self.m.is_hint_src(e_v["src"]))
+        self.assertIn("显著高于同 tag 历史", e_v["src"])
+        self.assertIsNone(e_v["util"])
+        self.assertEqual((e_v["ram"], e_v["ram_src"]), (1.65, "同 tag 近 1 次峰值 ×1.1"))  # 8.0 - 1.65 = 6.35 < 8.0 不误伤
+        # 2. 显存阈值边界：差值不足 4 GiB 不触发，刚好 4 GiB 且 >= 2× 触发
+        e_below_diff = self.m.estimate(hist, mk(vram=4.5))   # 4.5 - 0.64 = 3.86 < 4.0
+        self.assertEqual((e_below_diff["vram"], e_below_diff["src"], e_below_diff["util"]), (0.64, "同 tag 近 1 次峰值 ×1.1", 42))
+        e_exact_diff = self.m.estimate(hist, mk(vram=4.64))  # 4.64 - 0.64 = 4.0 且 >= 1.28
+        self.assertEqual(e_exact_diff["vram"], 4.64)
+        self.assertTrue(self.m.is_hint_src(e_exact_diff["src"]))
+        # 倍率不足 2×（旧估 6.0 GiB，vram=11.9 < 12.0）不触发；刚好 12.0 触发
+        h_mid = [usage_row("mid_s0", "p", 100, 700, ram_peak=10.0, vram_peak=5585.45, **q)]  # hv=6.0, hr=11.0
+        self.assertEqual(self.m.estimate(h_mid, mk(vram=11.9))["vram"], 6.0)
+        self.assertEqual(self.m.estimate(h_mid, mk(vram=12.0))["vram"], 12.0)
+        self.assertTrue(self.m.is_hint_src(self.m.estimate(h_mid, mk(vram=12.0))["src"]))
+        # 3. 内存对称保护阈值边界（倍率 2× 且差值 8 GiB）：ram=16 触发，21.9 < 2×11 不触发，22.0 触发
+        e_r = self.m.estimate(hist, mk(ram=16.0))
+        self.assertEqual(e_r["ram"], 16.0)
+        self.assertTrue(self.m.is_hint_src(e_r["ram_src"]))
+        self.assertEqual(e_r["vram"], 0.64)                  # 逐项独立：未写 vram= 照用同 tag 历史
+        self.assertEqual(self.m.estimate(h_mid, mk(ram=21.9))["ram"], 11.0)
+        self.assertEqual(self.m.estimate(h_mid, mk(ram=22.0))["ram"], 22.0)
+        self.assertTrue(self.m.is_hint_src(self.m.estimate(h_mid, mk(ram=22.0))["ram_src"]))
+        # 4. 换新 tag 复用常见任务名（有 tag 但 tag_name/tag 均空，回退 name 档）：触发保守保护
+        e_name_with_tag = self.m.estimate(hist, mk(name="light_s9", tag="new_heavy_tag", vram=11.0, ram=16.0))
+        self.assertEqual((e_name_with_tag["vram"], e_name_with_tag["ram"]), (11.0, 16.0))
+        self.assertIn("显著高于同名历史", e_name_with_tag["src"])
+        self.assertIn("显著高于同名历史", e_name_with_tag["ram_src"])
+        # 5. 无 tag 任务以 name 档为最细粒度自身历史：绝不触发保守保护（防老清单永不收敛）
+        e_notag = self.m.estimate(hist, mk(name="light_s9", tag=None, vram=11.0, ram=16.0))
+        self.assertEqual((e_notag["vram"], e_notag["src"]), (0.64, "同名 近 1 次峰值 ×1.1"))
+        self.assertEqual((e_notag["ram"], e_notag["ram_src"]), (1.65, "同名 近 1 次峰值 ×1.1"))
+        # 6. 自动收敛：一旦该 tag_name 跑出首条自身实测（即便实测远小于 vram=/ram=），立刻切回 tag_name 实测历史
+        hist_conv = hist + [usage_row("heavy_s0", "p", 800, 1400, ram_peak=2.0, vram_peak=1024.0, gpu_util=77, **q)]
+        e_conv = self.m.estimate(hist_conv, mk(name="heavy_s1", vram=11.0, ram=16.0))
+        self.assertEqual((e_conv["vram"], e_conv["src"], e_conv["util"]), (1.1, "同 tag 同名 近 1 次峰值 ×1.1", 77))
+        self.assertEqual((e_conv["ram"], e_conv["ram_src"]), (2.2, "同 tag 同名 近 1 次峰值 ×1.1"))
+        # 7. OOM 下限优先级：高于保守提示值的 OOM 下限仍兜底生效，低于的取保守提示值
+        hist_oom_hi = hist + [usage_row("other_s0", "p", 800, 860, rc="1", oom="vram",
+                                        est={"vram": 10.0, "ram": 2.0}, **q)]   # floor=20.0 > 11.0
+        e_oom_hi = self.m.estimate(hist_oom_hi, mk(vram=11.0))
+        self.assertEqual(e_oom_hi["vram"], 20.0)
+        self.assertIn("上次 OOM", e_oom_hi["src"])
+        hist_oom_lo = hist + [usage_row("other_s0", "p", 800, 860, rc="1", oom="vram",
+                                        est={"vram": 2.5, "ram": 2.0}, **q)]    # floor=5.0 < 11.0
+        e_oom_lo = self.m.estimate(hist_oom_lo, mk(vram=11.0))
+        self.assertEqual(e_oom_lo["vram"], 11.0)
+        self.assertTrue(self.m.is_hint_src(e_oom_lo["src"]))
+        # 8. 特殊旧记录边界：vram_peak=0 触发保守保护；无 vram_peak 旧记录且仅 ram= 触发时 out["src"] 不为 None
+        hist_zero = [usage_row("cpu_s0", "p", 100, 700, ram_peak=1.0, vram_peak=0.0, gpus=[], tag="shared_tag", root="/r", queue="jobs/q.txt")]
+        self.assertEqual(self.m.estimate(hist_zero, mk(vram=4.0))["vram"], 4.0)
+        hist_no_vram = [usage_row("legacy_s0", "p", 100, 700, ram_peak=1.0, vram_peak=None, **q)]
+        e_nv = self.m.estimate(hist_no_vram, mk(vram=0.0, ram=16.0))
+        self.assertEqual((e_nv["ram"], e_nv["vram"]), (16.0, 0.0))
+        self.assertEqual(e_nv["src"], "同 tag 近 1 次峰值 ×1.1")
+        # 9. 与 reset-hist 交互：局部清掉重变体自身历史后回退同 tag 轻变体时，保守保护接住；整 tag 清掉则回纯“提示值”
+        resets_local = [{"project": "p", "tag": "shared_tag", "name": "heavy", "t": 1500.0}]
+        e_rl = self.m.estimate(hist_conv, mk(name="heavy_s2", vram=11.0, ram=16.0), resets=resets_local)
+        self.assertEqual((e_rl["vram"], e_rl["ram"]), (11.0, 16.0))
+        self.assertIn("显著高于同 tag 历史", e_rl["src"])
+        resets_tag = [{"project": "p", "tag": "shared_tag", "name": None, "t": 1500.0}]
+        e_rt = self.m.estimate(hist_conv, mk(name="heavy_s2", vram=11.0, ram=16.0), resets=resets_tag)
+        self.assertEqual((e_rt["vram"], e_rt["src"], e_rt["ram"], e_rt["ram_src"]), (11.0, "提示值", 16.0, "提示值"))
+
+    def test_coarse_hint_guard_fit_admit_forecast_par_more_and_convergence(self):
+        # #785 真实上游多主机集成：fit / fit_list / place / forecast / par_more / status.json 全部共用唯一 estimate()，零分叉
+        now = self.hosts.now()
+        self.hosts.usage("u", [
+            usage_row("light_s0", "p", now - 2000, now - 1400, tag="exp", gpus=["GPU-a"],
+                      ram_peak=1.2, vram_peak=600.0, cores_peak=2.0, min=10.0),
+        ])
+        self.hosts.queues({
+            "q1": [
+                "# labmon: par=3",
+                "heavy_s0|true   # tag=exp vram=13 ram=16 est_min=20",
+                "heavy_s1|true   # tag=exp vram=13 ram=16 est_min=20",
+                "heavy_s2|true   # tag=exp vram=13 ram=16 est_min=20",
+            ],
+            "q_huge": [
+                "huge_v|true   # tag=exp vram=30 ram=4 est_min=10",
+                "huge_r|true   # tag=exp vram=2 ram=100 est_min=10",
+            ],
+        }, project="p")
+        self.hosts.register("t", "q1", "p")
+        self.hosts.register("t", "q_huge", "p")
+        w = self.w
+        # 主机 t 有 2 张 24 GiB 卡（卡 0 已在跑 1 个 1 GiB 轻任务，卡 1 空着），64 GiB 内存，16 核
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "RTX4090", "total": 24576.0, "free": 23500.0},
+                           {"i": 1, "uuid": "GPU-1", "name": "RTX4090", "total": 24576.0, "free": 24500.0}],
+                  "mem": {"limit": 64.0, "anon": 1.0}, "cpu_quota": 16.0}
+        w.running = {"run:light": {"key": "run:light", "lane": "other", "kind": "queue", "pid": 12345, "name": "light_s1", "project": "p",
+                                   "t0": now - 300, "gpus": ["GPU-0"], "ngpu": 1, "excl": None, "tag": "exp",
+                                   "est": {"vram": 0.64, "src": "同 tag 同名 近 1 次峰值 ×1.1", "ram": 1.32, "ram_src": "同 tag 同名 近 1 次峰值 ×1.1",
+                                           "cpus": 2, "cpu_src": "提示值"},
+                                   "use": {"vram": {"GPU-0": 600.0}, "ram": 1.2, "cores": 1.0}}}
+        w.reload_hist()
+        qs = w.registry()
+        q1 = next(q for q in qs if os.path.basename(q["root"]) == "q1")
+        w.queue_durs(qs)
+        # 1. 真放行 prep、qest、fit 三处估算 100% 一致
+        reqs = [w.prep(r, now, {}) for r in w.requests(qs, False)[1]]
+        heavy_reqs = [r for r in reqs if r["name"].startswith("heavy_")]
+        self.assertEqual([r["name"] for r in heavy_reqs], ["heavy_s0", "heavy_s1", "heavy_s2"])
+        for r in heavy_reqs:
+            self.assertEqual((r["est"]["vram"], r["est"]["ram"]), (13.0, 16.0))
+            self.assertTrue(self.m.is_hint_src(r["est"]["src"]))
+            self.assertEqual(r["est"], w.qest[q1["key"]][r["name"]])
+        # 2. card_need / ram_need 对超整卡/超容器的保守提示值不封顶，直接判 nofit
+        snap = w.snapshot({})
+        for r in reqs:
+            if r["name"] == "huge_v":
+                self.assertIn("放不下", self.m.nofit(w.as_job(r), snap) or "")
+            elif r["name"] == "huge_r":
+                self.assertIn("放不下", self.m.nofit(w.as_job(r), snap) or "")
+        # 3. 真放行 place：24 GiB 卡按 13+1=14 GiB 占位，卡 0 剩 22.9 GiB 放 1 条、卡 1 空放 1 条，第 3 条必须等（绝不按 0.64 GiB 连放 3 条）
+        placed = []
+        for r in heavy_reqs:
+            x = w.as_job(r)
+            cs, _, _ = self.m.place(x, snap, now)
+            if cs is not None:
+                placed.append((r["name"], cs[0]["i"]))
+                snap["jobs"].append(self.m.acct_job(x, cs, now, now + 1200, snap["cpu_cap"], self.m.snap_ngpus(snap)))
+        self.assertEqual(len(placed), 2)
+        # 4. forecast 推演与真放行零分叉：heavy_s0/s1 在 now 并发，heavy_s2 排到之后
+        w.forecast([q1], heavy_reqs, {}, now, self.m.POLICY)
+        lane = next(ln for ln in w.plan["lanes"] if ln.get("root") == q1["root"])
+        t0s = {j["name"]: j["t0"] for j in lane["jobs"]}
+        self.assertEqual(t0s["heavy_s0"], round(now))
+        self.assertEqual(t0s["heavy_s1"], round(now))
+        self.assertGreater(t0s["heavy_s2"], round(now))
+        # 5. par_more 调 par 提示经 is_hint_src 走 solo_cards：卡 0 非空不叠跑，仅空卡 1 能多放 1 条（不放 2 条）
+        q_full = {"key": q1["key"], "kind": "queue", "project": "p", "allowed": None, "par": 1, "since": now,
+                  "jobs": [w.as_job(r) for r in heavy_reqs]}
+        more = w.par_more({q1["key"]: q_full}, w.snapshot({}), now, [0, 1], False)
+        self.assertEqual(more[q1["key"]], 1)
+        # 6. worker fit（通过真实 write_status → fit_snapshot 上游契约）：卡 0 非空跳过，heavy_s0 放空卡 1，heavy_s1 因无自身实测拒放且写明保守原因
+        w.write_status(qs, [dict(r, why="vram") for r in heavy_reqs], {}, self.m.POLICY, {}, now)
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertEqual(st["waiting"][0]["est"]["vram"], 13.0)
+        self.assertTrue(self.m.is_hint_src(st["waiting"][0]["est"]["src"]))
+        fh = self.m.FitHost("t", st, w.hist, {}, resets=getattr(w, "hist_resets", None))
+        r0, e0, x0 = fh.req(dict(q1, _host="t"), "heavy_s0", "true   # tag=exp vram=13 ram=16 est_min=20", None)
+        say0, why0 = fh.open(r0, e0, x0, now)
+        self.assertIsNotNone(say0)
+        self.assertIsNone(why0)
+        self.assertEqual(fh.lanes, [("heavy_s0", [1])])       # 跳过在跑轻任务的卡 0，只放空卡 1
+        r1, e1, x1 = fh.req(dict(q1, _host="t"), "heavy_s1", "true   # tag=exp vram=13 ram=16 est_min=20", None)
+        say1, why1 = fh.open(r1, e1, x1, now)
+        self.assertIsNone(say1)
+        self.assertIn("显著高于同 tag 历史", why1)
+        self.assertIn("没有自身实测的只放空卡", why1)
+        # 7. 跨机跑出首条自身实测后自动收敛：主机 u 写入 heavy_s0 实测 5 GiB / 6 GiB，主机 t 立刻切回 tag_name 实测并恢复同卡并发
+        self.hosts.usage("u", [
+            usage_row("light_s0", "p", now - 2000, now - 1400, tag="exp", gpus=["GPU-a"],
+                      ram_peak=1.2, vram_peak=600.0, cores_peak=2.0, min=10.0),
+            usage_row("heavy_s0", "p", now - 1300, now - 700, tag="exp", gpus=["GPU-a"],
+                      ram_peak=6.0, vram_peak=5120.0, cores_peak=2.0, min=10.0),
+        ])
+        w.reload_hist()
+        w.queue_durs(qs)
+        reqs2 = [w.prep(r, now, {}) for r in w.requests(qs, False)[1] if r["name"].startswith("heavy_")]
+        for r in reqs2:
+            self.assertEqual((r["est"]["vram"], r["est"]["ram"]), (5.5, 6.6))
+            self.assertFalse(self.m.is_hint_src(r["est"]["src"]))
+            self.assertEqual(r["est"]["src"], "同 tag 同名 近 1 次峰值 ×1.1")
+        w.forecast([q1], reqs2, {}, now, self.m.POLICY)
+        lane2 = next(ln for ln in w.plan["lanes"] if ln.get("root") == q1["root"])
+        t0s2 = {j["name"]: j["t0"] for j in lane2["jobs"]}
+        self.assertEqual(t0s2, {"heavy_s0": round(now), "heavy_s1": round(now), "heavy_s2": round(now)})
+
+    def test_estimate_coarse_hint_guard_perf_regression(self):
+        # #785 性能回归断言：5000 行多 tag 历史 × 100 条混合请求，冷算后 1000 次热调用 100% 命中 HistIndex.est 缓存（0 次额外 peak_rows）
+        hist = [usage_row("light_%d_s%d" % (i % 30, i % 5), "p%d" % (i % 6), 1000 + i * 10, 1500 + i * 10,
+                          tag="t%d" % (i % 15), root="/r%d" % (i % 6), queue="jobs/q%d.txt" % (i % 3),
+                          gpus=["GPU-0"], vram_peak=600.0 + (i % 4) * 50, ram_peak=1.5 + (i % 3) * 0.2)
+                for i in range(5000)]
+        reqs = [{"project": "p%d" % (i % 6), "name": "heavy_new_%d_s0" % i, "tag": "t%d" % (i % 15),
+                 "root": "/r%d" % (i % 6), "queue": "jobs/q%d.txt" % (i % 3),
+                 "vram": 11.0 if i % 2 == 0 else 2.0, "ram": 16.0 if i % 3 == 0 else 4.0}
+                for i in range(100)]
+        calls = [0]
+        real_pr = self.m.sched.peak_rows
+        def counted(*a, **kw):
+            calls[0] += 1
+            return real_pr(*a, **kw)
+        with mock.patch.object(self.m.sched, "peak_rows", counted):
+            for r in reqs:
+                e = self.m.estimate(hist, r)
+                self.assertEqual(e["vram"], 11.0 if r["vram"] == 11.0 else round(1.1 * 750.0 / 1024.0, 2))
+            cold_calls = calls[0]
+            self.assertGreater(cold_calls, 0)
+            t0 = time.monotonic()
+            for _ in range(10):
+                for r in reqs:
+                    self.m.estimate(hist, r)
+            hot_dt = time.monotonic() - t0
+            self.assertEqual(calls[0], cold_calls)     # 热缓存 100% 命中，零重复扫描
+            self.assertLess(hot_dt, 0.5)               # 1000 次热调用充足余量上限（实测约 4ms）
+
     def test_estimate_outlier_drop_and_boundaries(self):
         # #294：内存/显存连续 3 次跑成功且非 OOM 峰值均严格低于窗口最大值 50%（且期间及之后无同资源 OOM）时淘汰旧离群高点；
         # 覆盖：56→14 连续 3 次滑出、仅 1-2 次不滑出、刚好 50% 不滑出、中间穿插高点重置、非 OOM 失败高点兜底、

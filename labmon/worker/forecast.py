@@ -707,7 +707,7 @@ class ForecastMixin:
             k, q = item["k"], item["q"]
             while item["left"]:
                 x = item["left"].pop(0)
-                hint = x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值"
+                hint = _S.is_hint_src(x["src" if x["ngpu"] > 0 else "ram_src"])
                 al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
                 if (x["ngpu"] <= 0 and hot) or al == []:
                     continue

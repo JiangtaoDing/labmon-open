@@ -81,7 +81,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 ## 估计：会话自行设定
 
 - `est_min`：按独占单卡耗时评估（worker 参考同类实测自动折算）；调整直接改清单，不改任务名或 tag。
-- `vram=` / `ram=`：初次给估值，有历史后优先按实测；OOM 时 worker 自动抬高同类估计封顶，确认非程序 bug 后直接 `labmon queue retry` 重跑，无需改名或换 tag。
+- `vram=` / `ram=`：初次给估值，有自身历史后优先按实测；跨模型复用旧 `tag` 且尚无自身实测前，如实填大 `vram=` / `ram=`（显著高于旧历史时 worker 自动按提示值保守保护，跑出首条自身实测后自动切回，无需换 `tag` 绕开）；OOM 时 worker 自动抬高同类估计封顶，确认非程序 bug 后直接 `labmon queue retry` 重跑，无需改名或换 tag。
 - `cpus=`：
   - 配额以 `labmon worker status <主机>` 为准，不看宿主机 `nproc`；多线程/DataLoader 首次务必声明 `cpus=`（建议配额 ÷ 计划并发数），缺省无历史仅按 1 核记账。
   - 代码务必读取 `$LABMON_CPUS` 限制线程与多进程池（`multiprocessing`/`joblib` 等），防容器 CFS 限流；macOS 默认留 2 核给桌面。

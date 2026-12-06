@@ -129,13 +129,28 @@ def _card_cap(c):
     return vcap or c["total"]
 
 
+def is_hint_src(src):
+    """资源估计来源是否属于清单提示值（含无自身 tag_name 精确历史时触发粗粒度保守保护的提示值，#785）。
+    card_need、ram_need、cpu_need、FitHost.open、par_more 与 cpu_fit 共用这一唯一判定入口。"""
+    return bool(src) and (src == "提示值" or src.startswith("提示值（"))
+
+
+def _hint_guard_hit(r, kind, hist_val, hint_val, min_diff):
+    """是否触发跨模型粗粒度历史保守保护（#785）：仅当任务声明了 tag、无自身 tag_name 精确历史而回退到粗粒度历史档（tag / name），
+    且清单显式申报的提示值显著高于旧历史估算值（hint >= HINT_GUARD_MULT * hist 且 hint - hist >= min_diff）时生效。
+    无 tag 任务以 name 档为最细粒度自身历史，不触发（避免无法收敛）；跑出首条自身实测即命中 tag_name 档，自动切回实测。"""
+    return (bool(r.get("tag")) and kind in ("tag", "name") and hint_val > 0
+            and hint_val >= hist_val * _C.HINT_GUARD_MULT - 1e-9
+            and hint_val - hist_val >= min_diff - 1e-9)
+
+
 def card_need(x, c):
     """请求 x 在卡 c 上要有多少空闲显存（MB）才放（place、nofit 用）：need_mb；按历史估的（不是清单写的提示值）超过这张卡腾空后能给的
     （总显存 − 给对方留的 − 1 GiB，1 GiB 盖过驱动保留的几百 MB；配了 vram_quota_gb 时以配额为上限），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
     n = need_mb(x["vram"])
     cap_tot = _card_cap(c)
-    return n if x["src"] == "提示值" or not cap_tot else min(n, cap_tot - c["keep"] - 1024)
+    return n if is_hint_src(x["src"]) or not cap_tot else min(n, cap_tot - c["keep"] - 1024)
 
 
 def ram_need(x, S):
@@ -143,7 +158,7 @@ def ram_need(x, S):
     按历史估的（不是清单写的 ram=，含 OOM 后的下限）超过 labmon 全停时能给的减去余量（room − margin）时按这整份算：labmon 别的任务都没在跑就放，
     不因为翻倍后比容器还大永远“放不下”（#62）；来源里写明估计与封顶后的量。运行中的记账照估计值，跑着时不再放别的。读不到上限、整份不到 0 时不封顶。"""
     n, src = x["ram"], x["ram_src"]
-    if src == "提示值" or S["room"] is None:
+    if is_hint_src(src) or S["room"] is None:
         return n, src
     m = S["room"] - S["margin"]
     return (n, src) if n <= m or m <= 0 else (m, "%s；估计 %.1f GiB，封顶为 %.1f GiB（labmon 全停时能给的减去余量）" % (src, n, m))
@@ -382,7 +397,7 @@ def cpu_need(x, S):
     ngpu, cap, ngpus = job_ngpu(x), S["cpu_cap"], snap_ngpus(S)
     rsv = 0 if ngpu > 0 else gpu_cpu_reserve(ngpus, cap)
     lim = cpu_limit(cap, ngpu, ngpus)
-    if src == "提示值":
+    if is_hint_src(src):
         if rsv > 0 and lim is not None and cap is not None and lim < n <= cap:
             return lim, "%s；声明 %d 核，为 GPU 保底留 %d 核，封顶为 %d 核" % (src, n, rsv, lim)
         return n, src
@@ -1013,9 +1028,11 @@ def hist_after_reset(rows, resets):
 
 def estimate(hist, r, live=None, resets=None, deps=None):
     """资源估计：显存、内存取同类任务最近几次峰值的最大值 × 1.1，及单跑（同卡没有别的任务）时的平均 GPU 利用率。只看量到了用量的记录。worker 准入、推演与 fit 都用它。
-    显存、内存逐项依次看（#61、#282）：同 tag 下去种子同名（tag_name）› 同 tag › 去掉种子编号后同名的历史 › 清单写的提示值（vram=、ram=，> 0 才算写了）
+    显存、内存逐项依次看（#61、#282、#785）：同 tag 下去种子同名（tag_name）› 同 tag › 去掉种子编号后同名的历史 › 清单写的提示值（vram=、ram=，> 0 才算写了）
     › 同一条队列的历史（同一份清单里可以是完全不同的任务，最弱，不盖过明写的提示值）› 0。这样同一批次 tag 下的轻量变体已有自身历史时不被重变体污染，
-    尚无自身历史的新变体仍可回退到同 tag。“近几次”按跑成功的数，跑满 5 分钟后失败的（非 OOM）
+    尚无自身历史的新变体仍可回退到同 tag；但若带 tag 的新变体尚无自身 tag_name 精确历史而回退到粗粒度历史档（tag / name），且清单显式申报的 vram= / ram=
+    显著高于该旧历史估算值（vram >= 2×hist 且差值 >= 4 GiB；ram >= 2×hist 且差值 >= 8 GiB，_hint_guard_hit），则改按清单提示值保守估算（util 置空，
+    fit / par_more 经 is_hint_src 按无实测提示值隔离），跑出首条自身实测后自动命中 tag_name 切回实测历史。“近几次”按跑成功的数，跑满 5 分钟后失败的（非 OOM）
     只在比这几次里最旧的新时参与取最大值：没跑完的峰值只是下限，只能抬高、不占名额（peak_rows，#134）。
     连续瘦身离群淘汰（#294）：内存/显存窗口内若最近连续 OUTLIER_DROP_N（3）次跑成功且非 OOM 的记录（及期间/之后非 OOM 记录）峰值均严格低于窗口全量最大值的 OUTLIER_DROP_FRAC（50%），
     且这批记录之间及之后没有同资源 OOM，认定负载已稳定瘦身，截断旧离群高点、仅按瘦身后的连续低峰计算 max × 1.1。来源：显存 src、内存 ram_src；util 跟着显存的来源走
@@ -1084,7 +1101,7 @@ def estimate(hist, r, live=None, resets=None, deps=None):
                     floor[f] = (round(v, 2), "%s 上次 OOM：%s" % (label[kind], s))
     cpu = cpu or (_C.CPU_DEFAULT, "缺省 %d 核" % _C.CPU_DEFAULT)
     set_ = None
-    if cpu[1] == "提示值":
+    if is_hint_src(cpu[1]):
         live_kind = "tag_name" if r.get("tag") else "name"
         live_k = _C.hist_key(r, live_kind) if live else None
         live_rows = [h for h in (live or ()) if _C.hist_key(h, live_kind) == live_k and h.get("cores_peak") is not None] if live_k else []
@@ -1107,16 +1124,26 @@ def estimate(hist, r, live=None, resets=None, deps=None):
     if rpeak and (rpeak[0] != "queue" or not rr):
         rkind, rhs = rpeak
         rsrc = "%s 近 %d 次峰值 ×1.1" % (label[rkind], len(rhs))
-        out["ram"], out["ram_src"] = round(1.1 * max(h["ram_peak"] or 0 for h in rhs), 2), rsrc
+        hr = round(1.1 * max(h["ram_peak"] or 0 for h in rhs), 2)
+        if _hint_guard_hit(r, rkind, hr, rr, _C.HINT_GUARD_RAM_GB):
+            out["ram"] = rr
+            out["ram_src"] = "提示值（清单 ram=%g GiB 显著高于%s %.1f GiB，无自身实测前保守估算）" % (rr, "同 tag 历史" if rkind == "tag" else "同名历史", hr)
+        else:
+            out["ram"], out["ram_src"] = hr, rsrc
     else:
         out["ram"], out["ram_src"], rsrc = rr, "提示值", None
     if vpeak and (vpeak[0] != "queue" or not rv):
         vkind, vhs = vpeak
         vsrc = "%s 近 %d 次峰值 ×1.1" % (label[vkind], len(vhs))
-        solo = [h["gpu_util"] for h in vhs if h.get("gpu_util") is not None and not [x for x in h.get("with_gpu") or [] if x != "GPU 保活"]]
-        out["vram"] = round(1.1 * max(_peak_val(h, "vram_peak") for h in vhs), 2)
-        out["src"] = vsrc
-        v_util = round(sum(solo) / len(solo)) if solo else None
+        hv = round(1.1 * max(_peak_val(h, "vram_peak") for h in vhs), 2)
+        if _hint_guard_hit(r, vkind, hv, rv, _C.HINT_GUARD_VRAM_GB):
+            out["vram"] = rv
+            out["src"] = "提示值（清单 vram=%g GiB 显著高于%s %.1f GiB，无自身实测前保守估算）" % (rv, "同 tag 历史" if vkind == "tag" else "同名历史", hv)
+            vsrc, v_util = None, None
+        else:
+            solo = [h["gpu_util"] for h in vhs if h.get("gpu_util") is not None and not [x for x in h.get("with_gpu") or [] if x != "GPU 保活"]]
+            out["vram"], out["src"] = hv, vsrc
+            v_util = round(sum(solo) / len(solo)) if solo else None
     elif rpeak and (rpeak[0] != "queue" or not rv) and not rv and not any(str(u).startswith("mps-") for h in rpeak[1] for u in (h.get("gpus") or ())):
         # 兼容未记 vram_peak 的旧记录（非 MPS 且未写 vram= 提示值）
         out["vram"], out["src"], vsrc, v_util = 0.0, rsrc, None, None
@@ -1531,7 +1558,7 @@ def cpu_fit(j, cap, util, room=None, cards=(), hist_peak=None, thread_cap=None, 
         lim = room["per"] if room else cap
         return dict(out, how="low", sug=2 * give if lim is None else min(2 * give, lim) if lim > give else None, room=room)
     eff_peak = max(peak, hist_peak) if hist_peak is not None else peak
-    if e.get("cpu_src") == "提示值" and e.get("cpus") and eff_peak <= give * _C.CPU_SPARE_FRAC and give - eff_peak >= _C.CPU_SPARE_MIN:
+    if is_hint_src(e.get("cpu_src")) and e.get("cpus") and eff_peak <= give * _C.CPU_SPARE_FRAC and give - eff_peak >= _C.CPU_SPARE_MIN:
         return dict(out, how="high", sug=cpu_from_peak(peak))
     return None
 

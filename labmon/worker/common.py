@@ -254,6 +254,15 @@ OUTLIER_DROP_N = 3       # 内存/显存连续至少这么多次跑成功（ran_
 OUTLIER_DROP_FRAC = 0.5  # 连续瘦身离群淘汰的比例门槛（严格低于窗口全量最大值的 50%，#294）
 
 
+HINT_GUARD_MULT = 2.0    # 跨模型复用同 tag 且无自身 tag_name 精确历史时，显式 vram=/ram= 显著高于粗粒度旧历史估算值的倍率门槛（#785）
+
+
+HINT_GUARD_VRAM_GB = 4.0 # 跨模型粗粒度历史显存保守保护的绝对差值门槛（GiB，#785）：vram >= 2×hist 且 vram − hist >= 4 GiB 时按显式 vram= 保守估算
+
+
+HINT_GUARD_RAM_GB = 8.0  # 跨模型粗粒度历史内存保守保护的绝对差值门槛（GiB，#785）：ram >= 2×hist 且 ram − hist >= 8 GiB 时按显式 ram= 保守估算
+
+
 RATIO_N = 20             # 借来的 实际/估时 比值（同 tag、同前缀、同一清单、本项目）各看最近这么多个跑成功的任务
 
 
