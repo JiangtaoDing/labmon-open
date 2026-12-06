@@ -60,6 +60,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 写清单要点
 
 细则与命令见 [lists.md](lists.md)；进度行与队列命令的硬要求在「红线」。
+- 统一环境变量：所有执行端（共享盘主机、独立 SSH / Agent 主机与 Colab 临时实例）启动任务时统一注入只读变量 `$LABMON_PROJ`（当前任务在本机上的项目工作目录绝对路径）与 `$LABMON_SHARED`（当前主机可访问的共享盘或 Colab `--drive-root` 根绝对路径；独立本机盘主机或未挂 Drive 的 Colab 为空字符串 `""`）。清单与脚本优先用 `$LABMON_PROJ` / `$LABMON_SHARED`（按 `[ -n "$LABMON_SHARED" ]` 判断有无共享盘），不要按主机类别硬编码绝对路径。
 - 缓存：可重算缓存放 `$LABMON_CACHE`，下游用 `needs=` 声明（只写 `after=` 会在换容器后秒挂）；中间产物及时清理。
 - 清单与并行：每台按资源类建固定的长期清单，新任务追加到末尾。同一台多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调并行数，不拆清单；窗口占满、卡还有空时看板发 `par:` 提示，照它给的 N 调（[alerts.md「并行与多台一起跑」](alerts.md#并行与多台一起跑)）。同一共享盘上几台一起跑一条清单交给同盘域：`labmon queue new domain <新清单> --env-from <原清单> --project <id>`，行用 `labmon queue move --to domain:<新清单>` 挪进去，项目可用算力里的几台（含借给本项目的）逐行认领，`par` 是合计；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>`。多机同步开跑写 `gang=组名:人数`。
 - 依赖：前后关系写 `after=` / `afterany=`，不在 GPU 命令里 sleep 轮询。

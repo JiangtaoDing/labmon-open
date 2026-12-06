@@ -19,7 +19,7 @@ from labmon import projects as PJ
 
 T0 = 1765000000.0
 
-# 显式能力矩阵期望：CAP_PROFILES 的 10 个档案 × FEATURE_NEEDS 全部 22 项功能。
+# 显式能力矩阵期望：CAP_PROFILES 的 10 个档案 × FEATURE_NEEDS 全部 24 项功能。
 # 元测试强制要求：新增 FEATURE_NEEDS 项或新增 CAP_PROFILES 档案都必须在此表补全期望，防遗漏。
 EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     "queue": {
@@ -136,6 +136,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": False, "personal_agent_win": False,
         "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+    },
+    "task_env": {
+        "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
+        "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": True,
     },
 }
 

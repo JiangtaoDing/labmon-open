@@ -571,11 +571,14 @@ def expand(s, env):
     return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), s)
 
 
-def env_of(q):
-    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录加同名 .env。
+def env_of(q, shared_root=None):
+    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录、$LABMON_PROJ / $LABMON_SHARED 加同名 .env。
     POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv，
     Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
     env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
+    if shared_root is None:
+        shared_root = "" if os.environ.get("LABMON_STANDALONE") == "1" else _C.DATA_ROOT
+    _P.apply_task_env(env, q["root"], shared_root, case_insensitive=_OS.is_windows())
     if _OS.is_windows():
         env = _OS.merge_env(env, case_insensitive=True)
     if q["env"]:

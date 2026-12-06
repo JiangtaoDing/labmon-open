@@ -43,6 +43,9 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 | 共用环境、数据集、权重 | 共享盘 `envs/`、`datasets/`、`weights/` | `<data_root>/{envs,datasets,weights}` | `<data_root>/{envs,datasets,weights}`（所有用户只读共用） | Drive 共享层 `{datasets,weights,envs}` |
 | 跨任务可重算中间缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，须写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，持久） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，持久） | `/content/work/` 本地盘（随 VM 销毁） |
 | 单任务运行中临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随 VM 销毁） |
+| 只读路径环境变量（统一注入） | `$LABMON_PROJ` = 共享盘项目目录，`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录，`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 围栏内项目目录，`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录（或显式 `LABMON_PROJ`），`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
+
+- **一套脚本跨主机（优先用 `$LABMON_PROJ` / `$LABMON_SHARED`）**：所有执行端（worker 清单/单元、Colab `run`/`batch`）启动子进程时统一注入只读环境变量 `$LABMON_PROJ` 与 `$LABMON_SHARED`（无共享盘时为空字符串 `""`，兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）。实验脚本与清单优先写 `--out "$LABMON_PROJ/runs/exp1"`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 定位只读数据集/权重，不按主机类别硬编码 `/root/data1/...` 或本机盘绝对路径。
 
 - **独立机边界**：私有/外租机与公共固定独立机均严禁直接指向正在编辑的源码开发仓；`labmon project init <主机> <项目>` 会按主机类型与账号自动建好对应隔离目录（Mac 用 `git worktree add --detach` / `cp -cR`，产物落 `runs/`）。
 - **多项目环境速装**：优先复用 `envs/` 下已有环境；确需新建时首选 `uv venv` + `uv pip install`，并把 `UV_CACHE_DIR` / `PIP_CACHE_DIR` 指向 `$LABMON_CACHE` 或 `<data_root>/.tmp/cache`（有公共 wheelhouse 时加 `--find-links`），避免重复下载与膨胀共享盘。
@@ -58,8 +61,8 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 
 ## 清单行
 
-- 格式为 `名称|命令`，`#` 开头为注释；资源提示必须写在行尾 ` # ` 之后：
-  `x4_s20|{ [ -f $W/w0.pt ] || $PY cap.py --out $W/w0.pt; } && $PY e4.py --w0 $W/w0.pt   # est_min=216 vram=20 ram=30 tag=x4 needs=$W/w0.pt`
+- 格式为 `名称|命令`，`#` 开头为注释；资源提示必须写在行尾 ` # ` 之后（路径优先用 `$LABMON_PROJ` / `$LABMON_SHARED` / `$LABMON_CACHE`）：
+  `x4_s20|{ [ -f $LABMON_CACHE/w0.pt ] || $PY $LABMON_PROJ/cap.py --out $LABMON_CACHE/w0.pt; } && $PY $LABMON_PROJ/e4.py --w0 $LABMON_CACHE/w0.pt --out $LABMON_PROJ/runs/x4_s20   # est_min=216 vram=20 ram=30 tag=x4 needs=$LABMON_CACHE/w0.pt`
 - 提示键：
   - `gpus=`：显卡数（默认 1，`gpus=0` 不用卡；纯 CPU 任务推荐写 `gpus=0`，未写 `gpus=` 但显式写 `vram=0` 也会自动按不用卡处理）。
   - `vram=`：每张卡显存（GiB）。

@@ -1100,3 +1100,49 @@ def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_pro
     if expected_probe_sha is not None and probe_sha != expected_probe_sha:
         return None, None, None, "合并后 probe 整份哈希失配"
     return merged, probe_sha, merged_shas, None
+
+
+# ---------- 统一任务只读环境变量（#690 E1 / #721，唯一实现，Python 3.8 纯函数） ----------
+TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED")
+
+
+def _abs_task_path(path):
+    """将任务环境变量路径规整为绝对路径（兼容 POSIX / macOS / Windows 盘符与 UNC 路径）：
+    - None 或全空白返回 ""；
+    - Windows 盘符（C:/...、C:\\...）或 UNC（\\\\srv\\share）在非 Windows 宿主上直接按跨平台规则规整，
+      避免在 POSIX 宿主离线测试或仿真路径时被 os.path.abspath 错拼 cwd；
+    - 其余走 os.path.abspath(os.path.expanduser(...))。"""
+    if path is None:
+        return ""
+    s = str(path).strip()
+    if not s:
+        return ""
+    if os.name != "nt" and (WIN_DRIVE_RE.match(s) or s.startswith("\\\\")):
+        return norm_path(s)
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def task_env(proj_root, shared_root=None):
+    """构造任务子进程只读环境变量（#690 E1 / #721，唯一实现，worker 与 labmon_ephemeral 共用）：
+    - LABMON_PROJ：当前任务所属项目在本机上的项目工作目录绝对路径；
+    - LABMON_SHARED：当前主机可访问的共享盘根路径（共享盘主机为共享盘根；独立本机盘主机为空字符串 ""；
+      Colab 挂 --drive-root 时为挂载的 Drive 根绝对路径，否则为 ""）。绝不虚构不存在的共享路径。"""
+    return {
+        "LABMON_PROJ": _abs_task_path(proj_root),
+        "LABMON_SHARED": _abs_task_path(shared_root),
+    }
+
+
+def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False):
+    """向任务子进程环境字典原地写入只读变量 LABMON_PROJ 与 LABMON_SHARED（唯一实现，#721）。
+    - case_insensitive=True（Windows）时先清除大小写变体再写规范大写键，避免双键冲突；
+    - 无共享盘时显式设为 ""，既覆盖外层残留脏值又兼容 bash `set -u` 下 `[ -n "$LABMON_SHARED" ]`。"""
+    vals = task_env(proj_root, shared_root)
+    if case_insensitive:
+        want = {k.lower() for k in vals}
+        for existing in list(env.keys()):
+            if isinstance(existing, str) and existing.lower() in want:
+                env.pop(existing, None)
+    env.update(vals)
+    return env
+

@@ -161,6 +161,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """当前 worker 是否运行在独立主机模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
         return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
 
+    def shared_root(self):
+        """当前主机对任务可见的共享盘根路径（唯一口径，#721）：独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
+        return "" if (getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False)) else _C.DATA_ROOT
+
     def allow_shared_gpu(self):
         """是否允许外部活跃占卡时按剩余显存共享放行（缺省 False：默认整卡暂停放新任务，#114）。"""
         return bool(getattr(self, "_allow_shared_gpu", False))
@@ -653,6 +657,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             job = dict(job, attempt=att) if att else job
             sd, cd = _Q.scratch_dir(q["project"], job["name"]), _Q.cache_dir(q["project"])
             env = dict(os.environ, PYTHONUNBUFFERED="1", QUEUE_ROOT=q["root"], LABMON_SCRATCH=sd, LABMON_CACHE=cd)
+            _P.apply_task_env(
+                env,
+                q["root"],
+                self.shared_root(),
+                case_insensitive=_OS.is_windows(),
+            )
             env.pop("PYTHONPATH", None)
             _M.accel_env(env, gpus if job["ngpu"] > 0 else ())
             _M.cpu_env(env, self.cpus_for(job))     # 给它记账的核数：项目拿它设线程数、DataLoader 进程数（nproc 是宿主机的）；没设的 BLAS/OpenMP 线程数缺省同它
@@ -822,6 +832,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
             _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in gpus], "accel": _M.accel_kind(gpus), "t": _C.time.time(), "cpus": self.cpus_for(r),
+                                            "shared": self.shared_root(),
                                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
                                             **({"nice": nice_inc} if nice_inc else {})}))
         if os.path.exists(base + ".why"):
@@ -2415,14 +2426,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         for w in waiting]}, ensure_ascii=False, indent=1))
 
     def qenv(self, q):
-        """队列的变量（读 .env 要起 bash，按修改时间缓存）。"""
+        """队列的变量（读 .env 要起 bash，按修改时间与共享盘口径缓存）。"""
         try:
             mt = _C.fsig(q["env"]) if q["env"] else None
         except OSError:
             mt = None
+        sr = self.shared_root()
+        ck = (mt, sr)
         c = self.envc.get(q["key"])
-        if not c or c[0] != mt:
-            c = self.envc[q["key"]] = (mt, _Q.env_of(q))
+        if not c or c[0] != ck:
+            c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr))
         return c[1]
 
     def job_view(self, j):

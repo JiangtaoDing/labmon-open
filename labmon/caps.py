@@ -839,6 +839,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "按小时采样记录整机与按人实验占比进组内使用记录（仅公共固定机与 SCM 自用机，严格排除个人机与临时实例）",
         _check_fleet_usage,
     ),
+    "task_env": FeatureSpec(
+        "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED）",
+        "执行端为任务统一注入只读项目目录与共享盘根路径环境变量",
+        lambda _c, _rt: (True, ""),
+    ),
 }
 
 

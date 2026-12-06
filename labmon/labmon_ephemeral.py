@@ -2360,9 +2360,18 @@ def _exec_one_subproc(
     log_fh = None
     try:
         log_fh = open(log_file, "a", encoding="utf-8") if log_file else None
+        sub_env = dict(os.environ)
+        proj_root = (sub_env.get("LABMON_PROJ") or "").strip() or os.getcwd()
+        _load_worker_pure().apply_task_env(
+            sub_env,
+            proj_root,
+            tracker.drive_root,
+            case_insensitive=(os.name == "nt"),
+        )
         try:
             proc = subprocess.Popen(
                 cmd,
+                env=sub_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
