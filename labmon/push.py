@@ -23,6 +23,13 @@ TIMEOUT_S = 10
 KINDS = {"bark": "Bark", "ntfy": "ntfy"}
 _SERVERS = {"bark": "https://api.day.app", "ntfy": "https://ntfy.sh"}
 _CIPHERS = {16: "aes-128-cbc", 24: "aes-192-cbc", 32: "aes-256-cbc"}
+# 正文上限（#702）：转成 JSON 后的 UTF-8 字节数。APNs 一条负载最多 4096 字节，Bark 加密时正文连同标题（会话推送最长 80 字）
+# 经 JSON、AES 填充、base64（×4/3）后再加 bark-server 的外层（约 200 字节），2400 还在上限以内；不加密的 Bark 与 ntfy（4 KB）同样够。
+BODY_MAX = 2400
+MORE = "…（详见看板）"
+# 加密推送的外层正文（#702）：只有手机上 Bark 的通知扩展没解开（被系统杀掉、崩溃、超时）时才显示，不含内容；
+# 不带它时 bark-server 填的是 Empty Message，看着像空推送
+SEALED = "有新通知，手机没解开加密内容，详见看板"
 # 推送事件类别唯一实现（#352、#370）：按真实存在的 service.notify / 主动推送调用点归类，(id, 名称, 说明, 仅管理员可见)
 EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
     ("project_alert", "项目异常与告警", "项目任务、磁盘、等待会话等给用户的告警", False),
@@ -508,15 +515,36 @@ def personal(conf: dict, trusted: Iterable[str] | None = None) -> dict:
     return {**conf, "personal": True}
 
 
+def _json_len(s: str) -> int:
+    return len(json.dumps(s, ensure_ascii=False).encode(errors="replace")) - 2
+
+
+def body(msg) -> str:
+    """推出去的正文（#702，唯一实现）：去掉首尾空白，空的回空串（不发）；转成 JSON 超过 BODY_MAX 字节的截短，末尾注明 MORE。截过的再过一遍不变。"""
+    s = msg.strip() if isinstance(msg, str) else ""
+    if _json_len(s) <= BODY_MAX:
+        return s
+    room, n, cut = BODY_MAX - _json_len(MORE), 0, 0
+    for cut, ch in enumerate(s):
+        n += _json_len(ch)
+        if n > room:
+            break
+    return s[:cut].rstrip() + MORE
+
+
 def one(conf: dict, msg: str, title: str = "labmon") -> None:
-    """推一条（同步，超时 TIMEOUT_S）；失败抛 OSError、ValueError 或 subprocess.SubprocessError，由调用方记下（err 给一句短的）。"""
+    """推一条（同步，超时 TIMEOUT_S）；正文经 body 处理，空的抛 ValueError、不发。
+    失败抛 OSError、ValueError 或 subprocess.SubprocessError，由调用方记下（err 给一句短的）。"""
+    msg = body(msg)
+    if not msg:
+        raise ValueError("正文是空的，没推")
     if conf["push"] == "bark":
         fields = {"title": title, "body": msg, "group": "labmon"}
         if conf.get("encrypt_key"):           # 推送加密：参数 JSON 用 AES-CBC 加密、base64，以表单 ciphertext + iv 发到 /<设备 key>（Bark 文档）
             iv = secrets.token_hex(8)         # 16 位，每条随机，随请求带上
             ct = _aes_cbc(conf["encrypt_key"], iv, json.dumps(fields, ensure_ascii=False).encode())
             req = urllib.request.Request(f"{conf['server']}/{urllib.parse.quote(conf['key'], safe='')}",
-                                         urllib.parse.urlencode({"ciphertext": ct, "iv": iv}).encode(),
+                                         urllib.parse.urlencode({"ciphertext": ct, "iv": iv, "title": "labmon", "body": SEALED}).encode(),
                                          {"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
         else:
             req = urllib.request.Request(f"{conf['server']}/push", json.dumps({"device_key": conf["key"], **fields}, ensure_ascii=False).encode(),
@@ -527,10 +555,10 @@ def one(conf: dict, msg: str, title: str = "labmon") -> None:
                                      hd, method="POST")
     open_url = urllib.request.build_opener(_NoRedirect).open if conf.get("personal") else urllib.request.urlopen
     with open_url(req, timeout=TIMEOUT_S) as r:
-        body = r.read()
+        reply = r.read()
     if conf["push"] == "bark":                # Bark 出错时 HTTP 也可能是 200，看回话里的 code
         try:
-            code, why = (lambda j: (j.get("code"), j.get("message")))(json.loads(body))
+            code, why = (lambda j: (j.get("code"), j.get("message")))(json.loads(reply))
         except (ValueError, AttributeError):
             return
         if code not in (None, 200):

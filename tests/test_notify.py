@@ -142,7 +142,10 @@ class NotifyTest(NotifyBase):
         body = json.loads(req.data)
         self.assertEqual(body, {"device_key": "DEVKEY", "title": "labmon", "body": "a 掉线", "group": "labmon"})
         self.assertEqual(json.loads(self.reqs[1][0].data)["body"], "b 恢复")
-        self.assertEqual(self.logs, [])
+        self.assertEqual(len(self.logs), 2)                              # 推成功也记一行：账号与正文开头，不带设备 key（#702）
+        self.assertIn("boss", self.logs[0])
+        self.assertIn("a 掉线", self.logs[0])
+        self.assertNotIn("DEVKEY", "".join(self.logs))
 
     def test_bark_server_override(self):
         # 宿主机上管理员个人配置文件可写自建 Bark 地址
@@ -157,7 +160,8 @@ class NotifyTest(NotifyBase):
         req = self.reqs[0][0]
         self.assertEqual(req.full_url, "https://api.day.app/DEVKEY")
         form = urllib.parse.parse_qs(req.data.decode())
-        self.assertEqual(set(form), {"ciphertext", "iv"})
+        self.assertEqual(set(form), {"ciphertext", "iv", "title", "body"})
+        self.assertEqual((form["title"], form["body"]), (["labmon"], [P.SEALED]))   # 外层只有不含内容的说明：扩展没解开时显示它，不是 Empty Message（#702）
         iv = form["iv"][0]
         self.assertEqual(len(iv), 16)
         self.assertNotIn("租期", req.data.decode())
@@ -166,6 +170,52 @@ class NotifyTest(NotifyBase):
         self.assertEqual(json.loads(plain), {"title": "labmon", "body": "租期剩 6 小时", "group": "labmon"})
         self.send(["再一条"])                                             # iv 每条随机
         self.assertNotEqual(urllib.parse.parse_qs(self.reqs[1][0].data.decode())["iv"][0], iv)
+
+    def test_blank_messages_not_sent(self):
+        # 空串、纯空白不弹窗、不推，记一行说是哪个类别、哪里来的（#702）；同一批里有内容的照推
+        self.write(f'push = "bark"\n[bark]\nkey = "DEVKEY"\nencrypt_key = "{ENC_KEY}"\n')
+        self.assertIsNone(S.notify(["", "  \n "], cat="fleet_ops"))
+        self.assertEqual((self.popups, self.reqs), ([], []))
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("空推送", self.logs[0])
+        self.assertIn("fleet_ops", self.logs[0])
+        self.logs.clear()
+        self.send(["", "a 掉线\n"])
+        self.assertEqual(self.popups, ["a 掉线"])
+        self.assertEqual(len(self.reqs), 1)
+        conf = P.parse({"push": "bark", "bark": {"key": "K"}})
+        with self.assertRaises(ValueError):                              # 推送的汇合处同样不发空的（看门狗、会话推送也走它）
+            P.one(conf, " \t")
+        self.assertEqual(len(self.reqs), 1)
+
+    def test_long_message_cut_to_fit_apns(self):
+        # 太长的截短并注明“详见看板”：加密后连同 bark-server 的外层仍在 APNs 4096 字节以内（#702）；
+        # 标题取会话推送允许的最长 80 字，正文全是汉字和换行（JSON 里最占地方）
+        long = ("共享盘净增很多，大头在运行目录\n" * 400).strip()
+        title = "标" * 80
+        for enc in (ENC_KEY, None):
+            with self.subTest(encrypted=bool(enc)):
+                self.reqs.clear()
+                conf = P.parse({"push": "bark", "bark": {"key": "DEVKEY", **({"encrypt_key": enc} if enc else {})}})
+                P.one(conf, long, title)
+                req = self.reqs[0][0]
+                if enc:
+                    form = urllib.parse.parse_qs(req.data.decode())
+                    iv, ct = form["iv"][0], form["ciphertext"][0]
+                    plain = subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", ENC_KEY.encode().hex(), "-iv", iv.encode().hex()],
+                                           input=base64.b64decode(ct), capture_output=True, check=True).stdout
+                    fields = json.loads(plain)
+                    aps = {"aps": {"alert": {"title": form["title"][0], "body": form["body"][0]}, "sound": "1107.caf",
+                                   "category": "myNotificationCategory", "mutable-content": 1}, "ciphertext": ct, "iv": iv}
+                else:
+                    fields = json.loads(req.data)
+                    aps = {"aps": {"alert": {"title": fields["title"], "body": fields["body"]}, "sound": "1107.caf",
+                                   "category": "myNotificationCategory", "mutable-content": 1, "thread-id": "labmon"}, "group": "labmon"}
+                self.assertTrue(fields["body"].endswith("…（详见看板）"))
+                self.assertTrue(long.startswith(fields["body"][:-len("…（详见看板）")]))
+                self.assertLessEqual(len(json.dumps(aps, ensure_ascii=False, separators=(",", ":")).encode()), 4096)
+        self.assertEqual(P.body("短的 \n"), "短的")                      # 不长的原样（只去首尾空白）
+        self.assertEqual(P.body(P.body(long)), P.body(long))             # 截过的再过一遍不变
 
     def test_ntfy(self):
         self.write('push = "ntfy"\n[ntfy]\ntopic = "labmon-abc"\ntoken = "tk_test"\n')

@@ -74,13 +74,21 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
     cat 为推送事件类别（push.EVENT_CATS，#352）：按各配置的 mute 偏好过滤，关闭的类别静默不发；测试推送不经本函数不受过滤影响。
     推送另起一个线程逐条推，不等它：失败只记服务日志、不重试，不挡采集。返回推送线程（没推就是 None）。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做，配置也不读。
-    这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。"""
+    这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
+    正文经 push.body：空的、纯空白的不弹也不推，记一行类别与调用位置；太长的截短（#702）。推成功、失败各记一行（类别、账号、正文开头）。"""
     if not msgs:
         return None
     from . import lease                                 # lease 在 decide 里延迟 import 本模块，这里同样延迟
     if not force and not lease.primary():
         return None
     if os.environ.get("LABMON_NO_NOTIFY"):
+        return None
+    kept = [b for b in map(P.body, msgs) if b]
+    if len(kept) < len(msgs):
+        f = sys._getframe(1)
+        log(f"空推送没发（{cat or '未分类'}，{len(msgs) - len(kept)} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
+    msgs = kept
+    if not msgs:
         return None
     confs = []
     if to is None:
@@ -91,20 +99,20 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
         names = list(to)
     for n in dict.fromkeys(x.strip().lower() for x in names if isinstance(x, str) and x.strip()):
         try:
-            confs.append(user_push(n))
+            confs.append((n, user_push(n)))
         except ConfigError as e:
             log(f"推送没发给 {n}：{e}")
     seen, uniq = set(), []
-    for c in confs:
+    for n, c in confs:
         if not c or not P.enabled(c, cat):
             continue
         k = P.identity(c)
         if k not in seen:
             seen.add(k)
-            uniq.append(c)
+            uniq.append((n, c))
     if not uniq:
         return None
-    th = threading.Thread(target=_push_all, args=(uniq, list(msgs)), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
+    th = threading.Thread(target=_push_all, args=(uniq, msgs, cat), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
     th.start()
     return th
 
@@ -136,15 +144,18 @@ def cn_holidays_file() -> Path:
     return _notify_root() / "cn_holidays.toml"
 
 
-def _push_all(confs: list[dict], msgs: list[str]) -> None:
-    """推送线程：逐个目标逐条推，一条失败记一行服务日志、不重试，接着推下一条。"""
-    for conf in confs:
+def _push_all(targets: list[tuple[str, dict]], msgs: list[str], cat: str | None = None) -> None:
+    """推送线程：逐个目标（账号, 配置）逐条推，不重试；成功、失败各记一行服务日志（类别、账号、正文开头，不带密钥，#702）。"""
+    for name, conf in targets:
         for m in msgs:
+            what = f"{P.KINDS[conf['push']]}，{cat or '未分类'}，{name}"
             try:
                 P.one(conf, m)
             except P.ERRORS as e:
                 error = P.personal_error(e) if conf.get("personal") else P.err(e)
-                log(f"推送失败（{P.KINDS[conf['push']]}）：{error}；消息：{m[:80]}")
+                log(f"推送失败（{what}）：{error}；消息：{m[:80]}")
+            else:
+                log(f"推送了（{what}）：{m[:40]}")
 
 
 # 每人自己的推送（#167、#405）：「我的账号」里填，存在 ~/.config/labmon/notify.d/<账号>.toml（600，不进仓库与备份）
@@ -304,6 +315,7 @@ def send_session_push(who, project: str, message: str, *, title: str | None = No
     except BaseException:
         RC.release_session_notify(tok)
         raise
+    log(f"会话推送了（{target_user} / {project}）：{P.body(message)[:40]}")
     RC.commit_session_notify(project, who.name, target_user, sent=True, suppressed=False,
                              code="ok", title=push_title, text=message, token=tok, now=now)
     return {"rc": 0, "sent": True, "suppressed": False, "code": "ok",
