@@ -505,7 +505,7 @@ def event_clock(now, tick, ev=(), end=None):
 
 def event_sched(now, lists, step, ev=(), end=None):
     """“最早空出的领下一行”按离散事件推进（Graham 列表调度）的唯一实现（复用 event_clock）：
-    算力池/域共享清单的积压推演（forecast.backlog_sched，#671）、临时实例 batch --par 的排队时刻（collect.ephemeral_plans，#684）
+    算力池/域共享清单的积压推演（forecast.backlog_sched，#671）与常规 worker 离散事件调度共用。
     与调 par 提示的单时刻轮流放行（forecast.par_more，end=now）共用；worker 本机的推演（forecast.simulate）直接复用 event_clock。
     时钟从 now 起只停在事件时刻（堆里，同一时刻只停一次）：每个时刻按 lists 的顺序轮流让各条领一行（step(L, t, push) 领到返回 True），
     直到这一时刻谁都领不到，再跳到下一个事件；push(时刻) 登记以后要再看的时刻（领到的那行跑完、依赖满足、资源空出）。
@@ -649,7 +649,7 @@ NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 def list_par(text, max_par=PAR_MAX):
     """清单声明的并行数（唯一实现，#147、#706）：清单里一行 `# labmon: par=N`（位置不限，取第一处），
-    限制在 1..max_par；没写或写错返回 1。worker 与 Colab batch --jobs 共用。"""
+    限制在 1..max_par；没写或写错返回 1。worker 与队列工具共用唯一实现。"""
     m = PAR_RE.search(text or "")
     return min(int(max_par), max(1, int(m.group(1)))) if m else 1
 
@@ -667,12 +667,12 @@ def parse_job_lines(text):
 
 def parse_jobs(text):
     """解析清单正文为 [(名称, 原始命令含行尾提示)]（唯一实现，#706）：直接委托 parse_job_lines。
-    worker 与 Colab batch --jobs 共用。"""
+    worker 与队列工具共用唯一实现。"""
     return [(nm, cmd) for _, nm, cmd, _ in parse_job_lines(text)]
 
 
 def job_body(cmd):
-    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706）：worker 与 Colab batch --jobs 共用。"""
+    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706）：worker 与队列工具共用。"""
     return re.split(r"\s#", cmd or "", 1)[0]
 
 
@@ -681,7 +681,7 @@ def job_hints(cmd):
     vram=（每张卡 GiB）ram=（GiB）tag= exclusive= est_min=，以及 needs=、after=/afterany=（记在 deps/deps_any）、
     cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
-    worker 与 Colab batch --jobs 共用。"""
+    worker 与队列工具共用唯一实现。"""
     s = cmd or ""
     f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, s)
     g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")

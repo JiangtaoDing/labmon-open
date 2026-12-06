@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fixtures as FX  # noqa: E402
 
 from labmon import __main__ as CLI  # noqa: E402
+from labmon import agent as AG  # noqa: E402
 from labmon import api as API  # noqa: E402
 from labmon import client  # noqa: E402
 from labmon import colab_launch as CL  # noqa: E402
@@ -35,24 +36,86 @@ from labmon.state import save_json  # noqa: E402
 T0 = 1_793_900_000.0
 
 
-def _payload(hid: str, now: float, *, jobs: list[dict], cu_rate: float | None = 4.8, accel: str = "L4", project: str = "proj-a") -> dict:
-    body = {
-        "host_id": hid, "label": f"Colab {hid}", "instance_id": f"i-{hid}", "project": project, "ttl_s": 600, "client_t": now,
-        "accel": accel, "gpus": [{"index": 0, "name": "NVIDIA L4", "mem_used": 6144.0, "mem_total": 23034.0, "util": 85.0}],
-        "cpu_pct": 40.0, "cpu_count": 8, "mem": {"used_gb": 4.0, "limit_gb": 50.0}, "storage": [], "jobs": jobs,
+def _register_agent_with_queue(
+    hid: str,
+    now: float,
+    *,
+    jobs_txt: str,
+    running: list[dict],
+    plan_jobs: list[dict],
+    par: int = 1,
+    cu_rate: float | None = 4.8,
+    accel: str = "L4",
+    project: str = "proj-a",
+) -> None:
+    """真实上游（#739/#740）：注册 C4 临时 Agent 并经 agent.sync 写入统一 worker 状态、探针与推演 plan。"""
+    reg_body: dict = {
+        "host_id": hid, "label": f"Colab {hid}", "instance_id": f"i-{hid}", "project": project,
+        "ttl_s": 600, "client_t": now, "accel": accel,
+        "gpus": [{"index": 0, "name": "NVIDIA L4", "mem_used": 6144.0, "mem_total": 23034.0, "util": 85.0}],
+        "mem": {"used_gb": 4.0, "limit_gb": 50.0},
     }
     if cu_rate is not None:
-        body["cu_rate"] = cu_rate
-    return body
+        reg_body["cu_rate"] = cu_rate
+    EP.register_agent(reg_body, who="alice", t=now)
+    qroot = f"/tmp/labmon/{hid}/work"
+    qname = "jobs.txt"
+    qid = f"q-{hid}"
+    status = {
+        "t": now, "pid": 1001, "host": hid,
+        "info": {
+            "gpus": [{"i": 0, "uuid": f"GPU-{hid}-0", "name": "NVIDIA L4", "total": 23034.0, "used": 6144.0, "free": 16890.0, "util": 85.0}],
+            "nproc": 8, "mem": {"used": 4.0, "limit": 50.0, "anon": 4.0}, "cpu_quota": 8.0, "cpu_used": 3.2,
+        },
+        "running": [
+            {"name": r["id"], "project": project, "root": qroot, "queue": qname, "t0": r["start_ts"], "gpus": [f"GPU-{hid}-0"], "est_min": r.get("est_min")}
+            for r in running
+        ],
+        "waiting": [], "external": [], "gpu_procs": [], "overrides": [],
+        "queues": [{"root": qroot, "jobs": qname, "project": project, "par": par, "empty": False}],
+        "plan": {"t": now, "lanes": [{"root": qroot, "queue": qname, "project": project, "jobs": plan_jobs}]},
+    }
+    from labmon.worker import pure as WP
+    parsed_jobs = [{"name": n, "cmd": cmd, "est_min": WP.job_hints(cmd)["est_min"]} for n, cmd in WP.parse_jobs(jobs_txt)]
+    plan_map = {
+        p["name"]: {"t0": p["t0"], "t1": p["t1"], "gpus": list(p.get("gpus") or [0])}
+        for p in plan_jobs if not p.get("run")
+    }
+    dur_map = {j["name"]: {"min": j["est_min"], "src": "est"} for j in parsed_jobs if j.get("est_min")}
+    probe = {
+        "t": now, "fs_skew": 0.0,
+        "gpu": [{"index": 0, "uuid": f"GPU-{hid}-0", "name": "NVIDIA L4", "mem_used": 6144.0, "mem_total": 23034.0, "util": 85.0}],
+        "gpu_procs": [], "cgroup": {"mem_rss": int(4.0 * GIB), "mem_used": int(4.0 * GIB), "mem_limit": int(50.0 * GIB)},
+        "mounts": {}, "checks": [],
+        "queues": {
+            qid: {
+                "root": qroot, "jobs": qname, "par": par, "jobs_txt": jobs_txt,
+                "jobs": parsed_jobs,
+                "current": [{"name": r["id"], "alive": True, "host": hid, "pid": 1001, "t0": r["start_ts"], "gpus": [0]} for r in running],
+                "worker": {"par": par, "dur": dur_map, "plan": plan_map},
+                "marks": {}, "log_tail": [],
+            }
+        },
+    }
+    AG.sync(hid, {
+        "clock": int(now), "status": status, "probe": probe,
+        "queues": {qid: probe["queues"][qid]},
+        "ephemeral_meta": {"accel": accel, "cu_rate": cu_rate, "storage": [], "closing": False},
+    }, t=now)
 
 
-def _jobs(now: float) -> list[dict]:
-    """在跑一条（估时 2 小时、已跑 30 分钟，约 90 分钟后结束），排队两条：一条估时 1 小时，一条没估时。"""
-    return [
-        {"id": "run1", "status": "running", "gpus": [0], "start_ts": now - 1800, "est_min": 120.0},
-        {"id": "q1", "status": "queued", "est_min": 60.0},
-        {"id": "q2", "status": "queued"},
-    ]
+def _seed_default_colab_agent(hid: str, now: float, *, cu_rate: float | None = 4.8) -> None:
+    """在跑一条（估时 2 小时、已跑 30 分钟，约 90 分钟后结束），排队两条：q1 估时 1 小时（推演排在 run1 后），q2 没估时（不在 plan）。"""
+    _register_agent_with_queue(
+        hid, now,
+        jobs_txt="run1 | echo r  # est_min=120\nq1 | echo q1  # est_min=60\nq2 | echo q2\n",
+        running=[{"id": "run1", "start_ts": now - 1800, "est_min": 120.0}],
+        plan_jobs=[
+            {"name": "run1", "t0": now - 1800, "t1": now + 5400, "gpus": [0], "run": True},
+            {"name": "q1", "t0": now + 5400, "t1": now + 9000, "gpus": [0], "run": False},
+        ],
+        cu_rate=cu_rate,
+    )
 
 
 class ColabBudgetTest(unittest.TestCase):
@@ -75,19 +138,34 @@ class ColabBudgetTest(unittest.TestCase):
             (self.root / pid).mkdir()
 
     def _snap(self, pid: str, now: float) -> dict:
-        """真实上游：project_hosts / as_probe → collect.build，与 ephemeral_unmonitored 的测试同一接法；快照写到项目目录给 api.status 读。"""
+        """真实上游：project_hosts / _agent_host_cfg + AG.probe_for_project → collect.build；快照写到项目目录给 api.status 读。"""
         cfg = PJ.load_cfg(pid)
+        probes: dict = {}
+        glob_hosts: list[dict] = []
         for rec in EP.project_hosts(pid, now):
             hid = rec["host_id"]
-            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
-            cfg["queues"].append({
-                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral",
-                "discover": False, "reg": True, "reg_live": True, "name": f"临时 · {hid}", "state_dir": None, "logs_dir": None,
-                "hide_done_hours": 24,
-            })
-        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+            if EP._is_agent_rec(rec) and rec.get("state") == "online":
+                hcfg = EP._agent_host_cfg(rec)
+                cfg["hosts"].append(hcfg)
+                qroot = f"/tmp/labmon/{hid}/work"
+                cfg["queues"].append({
+                    "id": f"q-{hid}", "host": hid, "read_via": None, "root": qroot, "jobs": "jobs.txt", "type": "gpu_queue",
+                    "discover": False, "reg": True, "reg_live": True, "name": f"队列 · {hid}", "state_dir": None, "logs_dir": None,
+                    "hide_done_hours": 24,
+                })
+                probes[hid] = AG.probe_for_project(cfg, hcfg, now)
+                st = (AG._load_state(hid) or {}).get("status")
+                glob_hosts.append({"id": hid, "ephemeral": True, "transport": "agent", "mode": "agent", "worker_up": True, "status": st})
+            else:
+                cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+                cfg["queues"].append({
+                    "id": f"ephemeral:{hid}", "host": hid, "read_via": None, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral",
+                    "discover": False, "reg": True, "reg_live": True, "name": f"临时 · {hid}", "state_dir": None, "logs_dir": None,
+                    "hide_done_hours": 24,
+                })
+                probes[hid] = EP.as_probe(hid, now)
         with mock.patch("labmon.collect.time.time", return_value=now):
-            snap = C.build(cfg, probes, self.root / pid / "out", glob_snap={"hosts": [], "projects": []})
+            snap = C.build(cfg, probes, self.root / pid / "out", glob_snap={"hosts": glob_hosts, "projects": []})
         PJ.out_dir(pid).mkdir(parents=True, exist_ok=True)
         save_json(PJ.out_dir(pid) / "snapshot.json", snap)
         return snap
@@ -99,7 +177,7 @@ class ColabBudgetTest(unittest.TestCase):
         return API.status(pid, None, now, viewer=viewer)["out"]
 
     def test_runway_queue_estimate_low_alert_and_owner_only_status(self):
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0)
         EP.save_colab("alice", {"balance": 10.0, "rate": 5.0}, t=T0)
         snap = self._snap("proj-a", T0 + 10)
         b = EP.colab_budget("proj-a", snap, T0 + 10)
@@ -131,7 +209,7 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertNotIn("Colab 额度：", self._status("proj-b", T0 + 10, "alice"))
 
     def test_short_when_runway_or_expiry_ends_before_running_job(self):
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0)
         EP.save_colab("alice", {"balance": 50.0, "rate": 50.0}, t=T0)          # 1 小时用完，在跑的还要约 1.5 小时
         snap = self._snap("proj-a", T0 + 10)
         self.assertEqual(list(self._budget_alerts(snap)), ["colab_budget:alice:short"])
@@ -139,7 +217,7 @@ class ColabBudgetTest(unittest.TestCase):
 
     def test_pre_ledger_balance_expires_before_used(self):
         """开始记账时的余额是一批“记账前余额”，到期日用手填的；按速率到期前用不完的部分作废，续航截在到期那一刻。"""
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0)
         today = time.strftime("%Y-%m-%d", time.localtime(T0))
         EP.save_colab("alice", {"balance": 500.0, "rate": 5.0, "expire_at": today}, t=T0)
         b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 30), T0 + 30)
@@ -156,7 +234,7 @@ class ColabBudgetTest(unittest.TestCase):
         同步时记账前 10 CU 5 分钟后到期、新发 100 CU，速率 60 CU/hr：同步后 5 分钟用掉 5 CU、作废 5 CU，再撑 100 分钟。"""
         today = time.strftime("%Y-%m-%d", time.localtime(T0))
         sync = EP._day_end(today) - 300
-        EP.push(_payload("colab-a1", sync, jobs=_jobs(sync)), who="alice", t=sync)
+        _seed_default_colab_agent("colab-a1", sync)
         EP.save_colab("alice", {"balance": 10.0, "rate": 0.0, "expire_at": today}, t=sync - 60)
         EP.save_colab("alice", {"balance": 110.0, "rate": 60.0}, t=sync)
         for now in (sync + 60, sync + 600):                          # 记账前那批到期前后各看一次，结果一样
@@ -166,7 +244,7 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertFalse(b["next_lot"]["pre"], "展示的最近一批按此刻滤：记账前那批已到期不再列")
 
     def test_no_alert_when_stale_rate_zero_or_offline(self):
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0)
         EP.save_colab("alice", {"balance": 5.0, "rate": 0.0}, t=T0)             # 同步早于开机：速率 0 不报
         self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
         EP.save_colab("alice", {"balance": 5.0, "rate": 5.0}, t=T0 - EP.COLAB_SYNC_STALE_S - 60)   # 满 30 分钟没同步：过时不报
@@ -174,18 +252,23 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertIn("这份数字过时了", self._status("proj-a", T0 + 10, "alice"))
 
     def test_parallel_queue_charged_once_per_instance(self):
-        """batch --par 2：两条各 60 分钟的排队任务被推演排成同时跑，整台计费只多花 1 小时，不按条累加。"""
-        body = _payload("colab-a1", T0, jobs=[{"id": "q1", "status": "queued", "est_min": 60.0},
-                                              {"id": "q2", "status": "queued", "est_min": 60.0}])
-        body["par"] = 2
-        EP.push(body, who="alice", t=T0)
+        """统一 worker 清单 par=2：两条各 60 分钟的排队任务被推演排成同时跑，整台计费只多花 1 小时，不按条累加。"""
+        _register_agent_with_queue(
+            "colab-a1", T0, par=2,
+            jobs_txt="# labmon: par=2\nq1 | echo q1  # est_min=60\nq2 | echo q2  # est_min=60\n",
+            running=[],
+            plan_jobs=[
+                {"name": "q1", "t0": T0 + 10, "t1": T0 + 3610, "gpus": [0], "run": False},
+                {"name": "q2", "t0": T0 + 10, "t1": T0 + 3610, "gpus": [0], "run": False},
+            ],
+        )
         EP.save_colab("alice", {"balance": 80.0, "rate": 4.8}, t=T0)
         b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 10), T0 + 10)
         self.assertEqual((b["queued_n"], b["queued_unknown"]), (2, []))
         self.assertAlmostEqual(b["queued_cu"], 4.8, delta=0.1)
 
     def test_spec_rate_fallback_from_usage_history(self):
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0), cu_rate=None), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0, cu_rate=None)
         DB.keep_usage("colab-old", [
             {"p": "proj-a", "queue": EP.EPHEMERAL_QUEUE, "n": "o1", "accel": "L4", "mem_gb": 50.0, "cu_rate": 4.0, "s": T0 - 9000, "t": T0 - 8000},
             {"p": "proj-a", "queue": EP.EPHEMERAL_QUEUE, "n": "o2", "accel": "L4", "mem_gb": 50.0, "cu_rate": 6.0, "s": T0 - 7000, "t": T0 - 6000},
@@ -197,7 +280,7 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertEqual(b2["queued_unknown"], ["q1", "q2"], "rates=False（采集热路径）不查用量历史")
 
     def test_drive_saved_and_shown(self):
-        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        _seed_default_colab_agent("colab-a1", T0)
         EP.save_colab("alice", {"balance": 80.0, "rate": 5.0}, t=T0)
         res = EP.save_colab("alice", {"drive": {"remote": "gdrive", "total_gb": 100.0, "used_gb": 92.0, "trash_gb": 12.5, "free_gb": 8.0}}, t=T0 + 5)
         self.assertEqual(res["drive"]["at"], T0 + 5)

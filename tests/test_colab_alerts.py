@@ -339,8 +339,8 @@ class ColabAlertsTest(unittest.TestCase):
              ]), \
              contextlib.redirect_stdout(buf):
             rc = CL.launch_cli(
-                ["run", "--project", "proj-colab", "--host-id", "colab-loc-launch",
-                 "--job", "j1", "--artifact-dir", "/content/work/runs/j1", "--", "echo", "hi"],
+                ["attach", "--project", "proj-colab", "--host-id", "colab-loc-launch",
+                 "--job", "j1", "--pid", "1234", "--artifact-dir", "/content/work/runs/j1"],
                 sleep=lambda _s: None,
             )
         self.assertEqual(rc, 0)
@@ -379,7 +379,7 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertEqual(v_loc["vol"], "local")
 
     def test_p2_par_mixed_staging_and_running_still_triggers_gpu_idle(self):
-        """P2-3：batch --par 2 一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
+        """P2-3：同一实例多路并行一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
         cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
         for dt in (0, 300):
             EP.push({
@@ -539,9 +539,8 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertIn("核实旧实例及任务确已停止", down_a["msg"])
         self.assertIn("确认旧实例已离线或无法恢复后再在新实例重跑", down_a["msg"])
 
-    def test_p2_queued_gpu_job_does_not_cancel_staging_exemption(self):
-        """复审 P2-1：batch --par 2 并行运行 CPU 任务 + staging GPU 任务 + queued GPU 任务时，
-        排队任务不得取消正在准备的 GPU 任务的准备期豁免。"""
+    def test_p2_staging_gpu_job_with_cpu_job_keeps_staging_exemption(self):
+        """复审 P2-1：运行 CPU 任务 + staging GPU 任务时，GPU 任务的准备期豁免不得被误取消。"""
         cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
         for dt in (0, 300):
             EP.push({
@@ -551,14 +550,12 @@ class ColabAlertsTest(unittest.TestCase):
                 "label": "Colab A100 QStage",
                 "accel": "A100",
                 "cu_rate": 11.8,
-                "par": 2,
                 "started_at": T0 - 600,
                 "phase": "running",
                 "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 0, "mem_total": 40960}],
                 "jobs": [
                     {"id": "cpu_lane", "status": "running", "gpus": [], "phase": "running", "start_ts": T0 - 600, "est_min": 60},
                     {"id": "gpu_staging", "status": "running", "gpus": [0], "phase": "staging", "start_ts": T0 - 600, "est_min": 60},
-                    {"id": "gpu_queued", "status": "queued", "gpus": [0], "est_min": 60},
                 ],
             }, who="alice", who_role="admin", t=T0 + dt)
             snap = _build_with_ephemeral(cfg, out_dir, "colab-q-stage", t=T0 + dt)

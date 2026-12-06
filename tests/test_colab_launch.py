@@ -123,8 +123,9 @@ class TestRemoteEntries(unittest.TestCase):
     def test_split_matches_parser_for_every_valued_option(self):
         """审查 P2：launch 自己的每个带值选项（含 --server、--session 别名）后面的值都不会被当成远端子命令。"""
         for opt in ("-s", "--session", "--server", "--colab-config", "--colab-bin", "--client", "--log", "--cwd", "--wait"):
-            self.assertEqual(CL.split_launch_argv([opt, "run", "run", "--project", "p"]), ([opt, "run"], "run", ["--project", "p"]), opt)
-        self.assertEqual(CL.split_launch_argv(["--server=run", "batch", "x"]), (["--server=run"], "batch", ["x"]))
+            self.assertEqual(CL.split_launch_argv([opt, "attach", "attach", "--project", "p"]), ([opt, "attach"], "attach", ["--project", "p"]), opt)
+            self.assertEqual(CL.split_launch_argv([opt, "worker", "worker", "--project", "p"]), ([opt, "worker"], "worker", ["--project", "p"]), opt)
+        self.assertEqual(CL.split_launch_argv(["--server=attach", "worker", "x"]), (["--server=attach"], "worker", ["x"]))
 
 
 class LaunchBoardBase(unittest.TestCase):
@@ -156,13 +157,17 @@ class LaunchBoardBase(unittest.TestCase):
 
 
 class TestLaunchEndToEnd(LaunchBoardBase):
-    def test_launch_run_goes_online_then_keepalive_stops_when_job_ends(self):
+    def test_launch_attach_goes_online_then_keepalive_stops_when_job_ends(self):
+        import threading
+        target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"])
+        reaper = threading.Thread(target=target.wait, daemon=True)
+        reaper.start()
+        self.addCleanup(lambda: (target.poll() is None and target.kill(), reaper.join(timeout=2)))
         calls: list = []
         run = _kernel(calls)
         with mock.patch.dict(os.environ, {"LABMON_URL": self.url}):
-            rc, out, err = self._launch(["-s", "s1", "--colab-config", "/tmp/c.json", "--wait", "20", "run", "--project", "proj-a",
-                                         "--host-id", "colab-l1", "--job", "j1", "--interval", "5",
-                                         "--", sys.executable, "-c", "import time; print('PROGRESS 1/2'); time.sleep(4)"], run)
+            rc, out, err = self._launch(["-s", "s1", "--colab-config", "/tmp/c.json", "--wait", "20", "attach", "--project", "proj-a",
+                                         "--host-id", "colab-l1", "--job", "j1", "--pid", str(target.pid), "--interval", "5"], run)
         self.assertEqual(rc, 0, err)
         self.assertIn("colab-l1 已在看板上线", out)
         self.assertIn("labmon colab keepalive --colab-config /tmp/c.json -s s1 --pid", out)
@@ -180,8 +185,11 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.assertEqual(entries[0], "launch_detached")
         self.assertTrue(all(e == "launch_check" for e in entries[1:]))
         self.assertIn('"client_z"', _args_part(calls[0][1]))
+        self.assertIn('"pure_z"', _args_part(calls[0][1]))
         self.assertTrue(all(self.token not in s for _, s in calls[1:]))
         self.assertTrue((self.td / "remote" / "labmon_ephemeral.py").read_bytes() == Path(LE.__file__).read_bytes())
+        remote_pure = self.td / "remote" / "worker" / "pure.py"
+        self.assertEqual(remote_pure.read_bytes(), (Path(LE.__file__).resolve().parent / "worker" / "pure.py").read_bytes())
         log = next(self.td.joinpath("remote").glob("colab-l1-*.log")).read_text(encoding="utf-8")
         self.assertEqual(log.count(LE.ONLINE_MARK), 1)
         self.assertNotIn(self.token, log)
@@ -199,9 +207,11 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.assertEqual(rec["jobs"][0]["status"], "done")
 
     def test_bad_token_never_online_reports_tail_and_stop_hint(self):
+        target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.addCleanup(lambda: (target.poll() is None and target.kill(), target.wait()))
         with mock.patch.dict(os.environ, {"LABMON_URL": self.url, "LABMON_TOKEN": "lmt_bad"}):
-            rc, out, err = self._launch(["-s", "s2", "--wait", "3", "run", "--project", "proj-a", "--host-id", "colab-bad",
-                                         "--job", "j1", "--", sys.executable, "-c", "import time; time.sleep(8)"], _kernel([]))
+            rc, out, err = self._launch(["-s", "s2", "--wait", "3", "attach", "--project", "proj-a", "--host-id", "colab-bad",
+                                         "--job", "j1", "--pid", str(target.pid)], _kernel([]))
         self.assertEqual(rc, 3)
         self.assertIn("还没在看板上线", err)
         self.assertIn("远端进程还在跑", err)
@@ -211,10 +221,11 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.sync.assert_not_called()
 
     def test_remote_exit_before_online_fails_fast(self):
+        # 补挂不存在的 PID：远端 attach 立即退 2，launch 快速失败并提示止损
         with mock.patch.dict(os.environ, {"LABMON_URL": "http://127.0.0.1:9"}):
             t0 = time.monotonic()
-            rc, _, err = self._launch(["--wait", "60", "run", "--project", "proj-a", "--host-id", "colab-x", "--job", "j1",
-                                       "--", sys.executable, "-c", "raise SystemExit(0)"], _kernel([]))
+            rc, _, err = self._launch(["--wait", "60", "attach", "--project", "proj-a", "--host-id", "colab-x", "--job", "j1",
+                                       "--pid", "99999999"], _kernel([]))
         self.assertEqual(rc, 3)
         self.assertIn("远端 labmon 进程已退出", err)
         self.assertIn("labmon colab stop", err)
@@ -223,7 +234,7 @@ class TestLaunchEndToEnd(LaunchBoardBase):
     def test_spawn_exec_failure_reports_stop_hint(self):
         calls: list = []
         with mock.patch.dict(os.environ, {"LABMON_URL": self.url}):
-            rc, _, err = self._launch(["-s", "s3", "run", "--project", "proj-a", "--host-id", "colab-y", "--job", "j1", "--", "true"],
+            rc, _, err = self._launch(["-s", "s3", "attach", "--project", "proj-a", "--host-id", "colab-y", "--job", "j1", "--pid", "12345"],
                                       _kernel(calls, fail=lambda a, s: True))
         self.assertEqual(rc, 3)
         self.assertIn("远端启动没成", err)
@@ -246,64 +257,42 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         calls: list = []
         run = _kernel(calls)
         with redirect_stderr(io.StringIO()):
-            for bad in (["run", "--project", "p", "--job", "j", "--", "true"],                 # 没写 --host-id
-                        ["run", "--project", "p", "--host-id", "h", "--job", "j"],              # run 没命令
-                        ["batch", "--project", "p", "--host-id", "h"],                          # batch 没写 --jobs
-                        ["batch", "--project", "p", "--host-id", "h", "--task", "a::true"],     # 已删除的旧 --task
-                        ["batch", "--project", "p", "--host-id", "h", "--tasks-file", "t.json"],  # 已删除的旧 --tasks-file
-                        ["batch", "--project", "p", "--host-id", "h", "--jobs", "j.txt", "--par", "0"],
-                        ["run", "--project", "p", "--host-id", "h", "--job", "j", "--bogus", "--", "true"],
+            for bad in (["attach", "--project", "p", "--job", "j", "--pid", "12"],            # 没写 --host-id
+                        ["attach", "--project", "p", "--host-id", "h", "--job", "j"],         # attach 没写 --pid
+                        ["run", "--project", "p", "--host-id", "h", "--job", "j", "--", "true"],     # C5 已删除 run
+                        ["batch", "--project", "p", "--host-id", "h", "--jobs", "j.txt"],            # C5 已删除 batch
+                        ["worker", "--project", "p", "--host-id", "h", "--par", "0"],                # par < 1
+                        ["worker", "--project", "p", "--host-id", "h", "--par", "33"],               # 超 WP.PAR_MAX=32
+                        ["attach", "--project", "p", "--host-id", "h", "--job", "j", "--pid", "1", "--bogus"],
                         []):
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(SystemExit, msg=str(bad)):
                     CL.launch_cli(bad, runner=run)
         with mock.patch.dict(os.environ, {"LABMON_TOKEN": "", "LABMON_URL": self.url}):
-            rc, _, err = self._launch(["run", "--project", "p", "--host-id", "h", "--job", "j", "--", "true"], run)
+            rc, _, err = self._launch(["attach", "--project", "p", "--host-id", "h", "--job", "j", "--pid", "123"], run)
         self.assertEqual(rc, 2)
         self.assertIn("LABMON_TOKEN", err)
         self.assertEqual(calls, [])
 
-    def test_launch_batch_jobs_pushes_worker_pure_and_runs_unified_list(self):
-        """#706：labmon colab launch ... batch --jobs 清单.txt 下发 worker/pure.py 并在远端复用同一套清单语法与 # labmon: par=2。"""
-        jf = self.td / "jobs.txt"
-        py = sys.executable.replace("\\", "/")
-        jf.write_text(
-            "# labmon: par=2\n"
-            f"j1 | {py} -c \"import time; print('PROGRESS 1/2', flush=True); time.sleep(2.5)\"  # est_min=10\n"
-            f"j2 | {py} -c \"import time; print('PROGRESS 1/1', flush=True); time.sleep(2.5)\"  # est_min=15\n",
-            encoding="utf-8",
-        )
-        calls: list = []
-        run = _kernel(calls)
-        with mock.patch.dict(os.environ, {"LABMON_URL": self.url}):
-            rc, out, err = self._launch(
-                ["-s", "sb", "--wait", "20", "batch", "--project", "proj-a", "--host-id", "colab-b1",
-                 "--jobs", str(jf), "--interval", "5"],
-                run,
-            )
-        self.assertEqual(rc, 0, err)
-        self.assertIn("colab-b1 已在看板上线", out)
-        self.assertIn('"pure_z"', _args_part(calls[0][1]))
-        remote_pure = self.td / "remote" / "worker" / "pure.py"
-        local_pure = Path(LE.__file__).resolve().parent / "worker" / "pure.py"
-        self.assertTrue(remote_pure.is_file(), "远端应同步写入 worker/pure.py")
-        self.assertEqual(remote_pure.read_bytes(), local_pure.read_bytes())
-        rec = EP.load_json(EP._file("colab-b1"), None)
-        self.assertEqual(rec["par"], 2)
-        self.assertEqual(sorted(j["id"] for j in rec["jobs"]), ["j1", "j2"])
-        pid = int(out.split("远端 PID ")[1].split("，")[0])
-        _wait_dead(pid)
+    def test_worker_par_uses_worker_pure_par_max_32(self):
+        """#740：launch worker --par 复走 worker.pure.PAR_MAX=32（不再受旧 LE.PAR_MAX=16 限制）。"""
+        with mock.patch.dict(os.environ, {"LABMON_URL": self.url}), \
+                mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("stop-before-exec")) as ex:
+            rc, _, _ = self._launch(["worker", "--project", "proj-a", "--host-id", "colab-w32", "--par", "32"], _kernel([]))
+        self.assertEqual(rc, 3)
+        ex.assert_called_once()
+        self.assertIn("zipapp_z", ex.call_args.args[3])
 
     def test_url_falls_back_to_labmon_url_info(self):
         calls: list = []
         with mock.patch.dict(os.environ, {"LABMON_URL": ""}), \
                 mock.patch.object(client, "url_info", return_value={"labmon_url": "https://edge.example.com"}) as m, \
                 mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("x")) as ex:
-            rc, _, _ = self._launch(["run", "--project", "proj-a", "--host-id", "h", "--job", "j", "--", "true"], _kernel(calls))
+            rc, _, _ = self._launch(["attach", "--project", "proj-a", "--host-id", "h", "--job", "j", "--pid", "12"], _kernel(calls))
         self.assertEqual(rc, 3)
         m.assert_called_once_with("proj-a")
         self.assertEqual(ex.call_args.args[3]["env"]["LABMON_URL"], "https://edge.example.com")
         with mock.patch.dict(os.environ, {"LABMON_URL": ""}), mock.patch.object(client, "url_info", return_value={"labmon_url": ""}):
-            rc, _, err = self._launch(["run", "--project", "proj-a", "--host-id", "h", "--job", "j", "--", "true"], _kernel(calls))
+            rc, _, err = self._launch(["attach", "--project", "proj-a", "--host-id", "h", "--job", "j", "--pid", "12"], _kernel(calls))
         self.assertEqual(rc, 2)
         self.assertIn("labmon colab relay", err)
 
@@ -382,9 +371,9 @@ class TestKeepaliveAndStop(unittest.TestCase):
             self.assertEqual(CLI.main(["colab", "stop", "--colab-config", "/c.json"]), 0)
         self.assertEqual(m.call_args.kwargs["colab_config"], "/c.json")
         with mock.patch.object(CL, "launch_cli", return_value=0) as m:
-            self.assertEqual(CLI.main(["colab", "launch", "-s", "run", "run", "--project", "p", "--help"]), 0)
-        self.assertEqual(m.call_args.args[0], ["-s", "run", "run", "--project", "p", "--help"])   # 子命令后的 --help 交给远端解析器
-        self.assertEqual(CL.split_launch_argv(["-s", "run", "run", "--project", "p"]), (["-s", "run"], "run", ["--project", "p"]))
+            self.assertEqual(CLI.main(["colab", "launch", "-s", "attach", "attach", "--project", "p", "--help"]), 0)
+        self.assertEqual(m.call_args.args[0], ["-s", "attach", "attach", "--project", "p", "--help"])   # 子命令后的 --help 交给远端解析器
+        self.assertEqual(CL.split_launch_argv(["-s", "worker", "worker", "--project", "p"]), (["-s", "worker"], "worker", ["--project", "p"]))
         self.assertEqual(CL.split_launch_argv(["--wait", "9", "--", "python", "run"]), (["--wait", "9"], None, ["python", "run"]))
 
 

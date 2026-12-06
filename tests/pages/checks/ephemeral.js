@@ -87,35 +87,26 @@ module.exports = function register(ctx) {
     clean(page(BC, "#/"), "ephemeral evil #/");
     clean(page(BC, "#/host/colab-t4-01"), "ephemeral evil #/host/colab-t4-01");
   });
-  t("overview", "#695 临时实例每路用量：独自跑的照常归它，几路同时跑写整台、整卡并画成一段合计，小值写 <0.1，基本没用 GPU 直说", () => {
-    // 独自在跑：用量口径写整台容器、整卡；GPU 活动写所用卡近 10 分钟、1 小时
+  t("overview", "#695/#740 推模式单任务临时实例用量口径：独占整台/整卡直报，小值写 <0.1，基本没用 GPU 直说并展示滑窗", () => {
+    // 1) 正常 GPU 训练任务：用量口径写整台容器、整卡；GPU 活动写所用卡近 10 分钟、1 小时
     const C0 = ovCtx(OVEPH, RR);
     const d0 = run(C0, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');
     has(d0, "这一路独自在这台实例上跑"); has(d0, "所用卡近 10 分钟平均 86.0%、近 1 小时 84.0%"); ok(!d0.includes("基本没用 GPU"), "运行期平均 85% 不该说没用 GPU");
-    // 两路同时在一张 T4 上跑、I/O 型（整卡 337 MiB、利用率 0.2%）：看板给的 use 里分不开的几项是 null、原值在 whole
-    const S = J("overview_ephemeral_par.json"), st = S.hosts.find(x => x.id === "colab-t4-01").status;
-    const C = ovCtx(S, RR), hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral par #/host/colab-t4-01");
-    has(hp, "整台 &lt;0.1", "两路同时跑：核数写整台，小于 0.1 写 <0.1"); has(hp, "整卡 0.3"); has(hp, "整台 3.0");
-    has(hp, "2 路合计：io_a、io_b", "CPU、内存、显存条画成一段合计");
-    has(hp, "看不到各路进程，分不开各路");
-    ok(!hp.includes("其他进程 0.0 核") && !hp.includes("其他进程 &lt;0.1 核"), "整台核数不再被算成其他进程");
-    const ms = run(C, 'memSegs(D.hosts.find(x => x.id === "colab-t4-01")).segs');
-    ok(Math.abs(ms.reduce((a, x) => a + x.w, 0) - 100 * 3.0 / st.info.mem.limit) < 0.01, "内存条只画一份整台，不按路叠两份：" + JSON.stringify(ms.map(x => x.w)));
+    // 2) 低 GPU 利用率 I/O 任务（平均 0.2%、0.02 核）：小值写 <0.1，GPU 活动直说「这一路基本没用 GPU」
+    const S = JSON.parse(JSON.stringify(OVEPH));
+    const h = S.hosts.find(x => x.id === "colab-t4-01"), st = h.status, g = st.info.gpus[0];
+    g.used = 337.0; g.free = g.total - 337.0; g.util = 0.0;
+    st.info.cpu_used = 0.02; st.info.mem.used = 3.0; st.info.mem.anon = 3.0;
+    st.gpu_busy[g.uuid] = {now: 0.0, m10: 0.3, h1: 0.2, cov: 1800};
+    st.running[0].use = {t: S.generated - 12, nproc: null, ram: 3.0, ram_peak: 3.1, vram: 337.0, vram_peak: 337.0, cores: 0.02, util_mean: 0.2};
+    const C = ovCtx(S, RR), hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral low-gpu #/host/colab-t4-01");
+    has(hp, "&lt;0.1", "小于 0.1 核应写 <0.1");
     const gs = run(C, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return gpuSegs(hh, hh.status.info.gpus[0]).segs; })()');
-    ok(gs.length === 1 && gs[0].label === "2 路", "显存条一段 2 路合计，不按路等分：" + JSON.stringify(gs));
+    ok(gs.length === 1 && gs[0].label === "colab_s1", "单任务显存条画单任务名：" + JSON.stringify(gs));
     const d = run(C, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...hh.status.running[0], h: hh}); })()');
-    has(d, "和 io_b 同时跑过"); has(d, "写「整台」的是整台的 CPU、内存，写「整卡」的是整张卡的显存"); has(d, "这几项峰值不记进按任务的历史");
-    has(d, "这一路基本没用 GPU：运行期平均 0.2%，峰值显存 0.3 GiB（整卡）");
+    has(d, "这一路独自在这台实例上跑");
+    has(d, "这一路基本没用 GPU：运行期平均 0.2%，峰值显存 0.3 GiB");
     has(d, "近 10 分钟内用过 GPU");
-    // 最近跑完的行写出同卡、同机
-    has(hp, "同卡 1 · 同机 1");
-    // 任务名里的恶意字符串在合计段、口径行里都转义
-    const B = JSON.parse(JSON.stringify(S));
-    const bst = B.hosts.find(x => x.id === "colab-t4-01").status;
-    bst.running[0].name = "a" + BAD; bst.running[1].use.with_host = bst.running[1].use.with_gpu = ["a" + BAD];
-    const BC = ovCtx(B, RR);
-    clean(page(BC, "#/host/colab-t4-01"), "ephemeral par evil host");
-    clean(run(BC, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...hh.status.running[1], h: hh}); })()'), "ephemeral par evil detail");
   });
   ta("overview", "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI", async () => {
     const S = JSON.parse(JSON.stringify(OVEPH));
@@ -774,69 +765,47 @@ module.exports = function register(ctx) {
     ok(!kHtml.includes("没有未完成的任务"), "准备期不应写“没有未完成的任务”");
   });
 
-  t("overview", "#578 推模式临时主机同 host_id 多任务连续进度与交棒待命渲染（工作台 + 主机页 + 项目页）", () => {
+  t("overview", "#578/#740 临时主机 --keep-vm 交棒待命渲染（工作台 + 主机页 + 项目页，已删退役 task_progress 分支）", () => {
     const snap578 = JSON.parse(JSON.stringify(OVEPH));
     const now = snap578.generated;
-    const hRun = snap578.hosts.find(h => h.id === "colab-t4-01");
     const hHo = snap578.hosts.find(h => h.id === "colab-t4-02");
     hHo.handover_until = now + 540;
-    hHo.task_total = 3;
-    hHo.task_progress = {done: 2, failed: 0, running: 0, queued: 1, total: 3, current: null};
     const C = ovCtx(snap578, RR);
 
-    // 1) common.js 唯一实现 ephemeralHandover / ephemeralTasksInfo / hostState 口径
-    const tpRun = run(C, 'ephemeralTasksInfo(D.hosts.find(h => h.id === "colab-t4-01"))');
-    ok(tpRun && tpRun.short === "1/3 完" && tpRun.text.includes("当前 colab_s1"), "运行中多任务进度格式化正确");
+    // 1) common.js 唯一实现 ephemeralHandover / hostState 口径（ephemeralTasksInfo 已在 #740 随第二执行器拆除）
+    ok(run(C, 'typeof ephemeralTasksInfo === "undefined" && typeof ephemeralTasksBadge === "undefined"'), "已退役的多任务徽标函数应已删除");
     const stHo = run(C, `hostState(D.hosts.find(h => h.id === "colab-t4-02"), ${now})`);
     ok(stHo.kind === "handover" && stHo.code === "idle" && stHo.label === "空闲" && stHo.cls === "b-info", "交棒待命应归入空闲蓝色态");
     ok(stHo.handover && stHo.handover.text.includes("交棒待命中") && stHo.handover.text.includes("9 分钟"), "交棒文案应展示剩余时长");
     ok(run(C, 'hostDot(D.hosts.find(h => h.id === "colab-t4-02"))') === "var(--ok)", "交棒待命期 hostDot 保持绿点不误告警");
     ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-02"))').length === 0, "交棒待命期不应产生任何掉线或异常告警");
     // 失败保修优先级高于交棒待命
-    ok(run(C, `ephemeralHandover({caps: {source: "ephemeral", link: "push"}, worker_up: true, grace_until: ${now + 300}, handover_until: ${now + 600}}, ${now})`) === null, "失败保修态优先级应高于交棒态");
+    ok(run(C, `ephemeralHandover({caps: {source: "ephemeral", link: "agent"}, worker_up: true, grace_until: ${now + 300}, handover_until: ${now + 600}}, ${now})`) === null, "失败保修态优先级应高于交棒态");
     ok(run(C, `ephemeralHandover(D.ephemeral_ended.find(e => e.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入交棒态");
 
-    // 2) 总览主机卡片连续展示多任务 k/N 进度与待交棒状态
+    // 2) 总览主机卡片展示待交棒状态
     const homeHtml = page(C, "#/");
     clean(homeHtml, "#578 home");
-    has(homeHtml, "1/3 完", "运行中多任务临时主机卡片应展示 1/3 完");
-    has(homeHtml, "2/3 完", "交棒中多任务临时主机卡片应展示 2/3 完");
     has(homeHtml, "待交棒", "交棒中临时主机卡片应展示待交棒提示");
 
-    // 3) 主机详情页顶部卡展示多任务进度与交棒状态，并保留停止实例按钮
-    const hostRunHtml = page(C, "#/host/colab-t4-01");
-    clean(hostRunHtml, "#578 host run");
-    has(hostRunHtml, "多任务 1/3 完成 · 当前 colab_s1", "运行中临时主机详情页应展示多任务连续进度与当前任务");
-
+    // 3) 主机详情页顶部卡展示交棒状态，并保留停止实例按钮
     const hostHoHtml = page(C, "#/host/colab-t4-02");
     clean(hostHoHtml, "#578 host handover");
-    has(hostHoHtml, "多任务 2/3 完成", "交棒中临时主机详情页应展示已完成任务数");
     has(hostHoHtml, "交棒待命中（剩余 9 分钟，等待下一条任务接入）", "交棒中临时主机详情页应温和展示交棒提示");
     has(hostHoHtml, "停止实例", "交棒期主机详情页仍应保留停止实例按钮以随时止损");
 
-    // 4) 项目页顶栏与资源卡联动展示多任务进度与待交棒
+    // 4) 项目页顶栏与资源卡联动展示待交棒
     const pj578 = JSON.parse(JSON.stringify(PJEPH));
     const pjHo = pj578.hosts.find(h => h.id === "colab-t4-02");
     pjHo.handover_until = pj578.generated + 480;
-    pjHo.task_total = 3;
-    pjHo.task_progress = {done: 2, failed: 0, running: 0, queued: 1, total: 3, current: null};
     const P = pjCtx(pj578, EVN);
     const pjBody = app(P);
     clean(pjBody, "#578 project");
     const top578 = run(P, "topline()");
-    ok(!top578.includes("2/3 完"), "项目页顶栏不再另写多任务进度（#674：各条任务画在时间线上）");
     has(top578, "交棒待命中（剩余 8 分钟", "项目页顶栏悬停应展示交棒待命倒计时");
     const rc578 = run(P, 'SS.set("resOpen", true); resourcesCard()');
     clean(rc578, "#578 project res");
-    has(rc578, "2/3 完", "项目页资源卡应展示多任务进度");
     has(rc578, "交棒待命中（剩余 8 分钟", "项目页资源卡悬停应展示交棒待命倒计时");
-
-    // 5) 恶意字符串在 current 任务名里必须完整转义
-    const bad578 = JSON.parse(JSON.stringify(snap578));
-    bad578.hosts.find(h => h.id === "colab-t4-01").task_progress.current = "job" + BAD;
-    const BC = ovCtx(bad578, RR);
-    clean(page(BC, "#/"), "#578 evil home");
-    clean(page(BC, "#/host/colab-t4-01"), "#578 evil host");
   });
 
   t("project", "#674 Colab 多任务进项目页时间线：同一实例同时跑的几条分道画、排队的接在后面，已关闭的实例按规格归一行，顶栏不再另列", () => {
@@ -846,23 +815,23 @@ module.exports = function register(ctx) {
     ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", spec: "L4 高内存", accel: "L4"})') === "L4 高内存", "spec 优先");
     ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "A100"})') === "A100", "没有 spec 退回 accel");
     ok(run(C, 'ephemeralSpec({ephemeral: true, id: "kg-1"})') === "未知规格", "缺规格的写未知规格");
-    // 顶栏：在线实例照常列，已关闭的不列；多任务进度、CU/hr 不再另写
+    // 顶栏：在线实例照常列，已关闭的不列；CU/hr 不再另写
     const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false)), "")');     // 告警框里照样写离线的那台，不算
     has(top, "Colab T4 #1");
-    for (const x of ["Colab L4 离线", "Colab L4 已释放", "1/5 完", ">约 1.96 CU/hr<"]) ok(!top.includes(x), "项目页顶栏不应再有：" + x);
-    // 时间线：同一实例同时跑 3 条分 3 道、车道名写「并行 3/3」（旧客户端没报 par 时写「同时 3 个」）；排队的那条画在后面
+    for (const x of ["Colab L4 离线", "Colab L4 已释放", ">约 1.96 CU/hr<"]) ok(!top.includes(x), "项目页顶栏不应再有：" + x);
+    // 时间线：同一实例同时跑 3 条分 3 道、车道名写「并行 3/3」（par=1 时写「同时 3 个」）；排队的那条画在后面
     run(C, 'TL.cfg.set("tl", "all"); tlFollow();');
     const tl = el(C, "tlbox").innerHTML; clean(tl, "#674 timeline");
     const lane = 'D.lanes.find(l => l.id === "ephemeral:colab-t4-01")';
     ok(run(C, `parPack(${lane}, rowJobs(${lane}, "colab-t4-01")).n`) === 3, "同时跑 3 条应分 3 道");
     const ks = run(C, `(() => { const pk = parPack(${lane}, rowJobs(${lane}, "colab-t4-01")); return ["colab_s1", "colab_s2", "colab_s3"].map(id => pk.k.get(parKey({lane: "ephemeral:colab-t4-01", id}))); })()`);
     ok(new Set(ks).size === 3, "同时跑的 3 条应各在一道：" + JSON.stringify(ks));
-    has(tl, "并行 3/3", "batch --par 3 的车道名写并行几路，与 worker 并行清单同一口径（#684）");
+    has(tl, "并行 3/3", "par=3 的车道名写并行几路，与 worker 并行清单同一口径");
     const noPar = JSON.parse(JSON.stringify(PJEPH));
     noPar.lanes.find(l => l.id === "ephemeral:colab-t4-01").par = 1;
     const NP = pjCtx(noPar, EVN); app(NP);
     run(NP, 'TL.cfg.set("tl", "all"); tlFollow();');
-    has(el(NP, "tlbox").innerHTML, "同时 3 个", "没报 par 的旧客户端照旧写同时几个");
+    has(el(NP, "tlbox").innerHTML, "同时 3 个", "par=1 时照旧写同时几个");
     for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl, `data-id="${id}"`, "时间线应画出 " + id);
     // 已关闭的两台 L4（离线、已释放）归成一行，不各占一个主机行；任务条悬停写原来的实例
     has(tl, "临时 L4 · 已关闭");
@@ -889,33 +858,6 @@ module.exports = function register(ctx) {
     bad.hosts.find(h => h.id === "colab-l4-down").label = "离" + BAD;
     const B = pjCtx(bad, EVN); clean(app(B), "#674 evil project");
     run(B, 'TL.cfg.set("tl", "all"); tlFollow();'); clean(el(B, "tlbox").innerHTML, "#674 evil timeline");
-  });
-
-  t("overview", "#684 batch --par：一台临时实例下 N 路同时跑，进度写并行几路与各是哪条（工作台主机页 + 项目页资源卡）", () => {
-    // 项目页快照里的 Colab T4 #1 是 --par 3 同时跑 3 条
-    const P = pjCtx(PJEPH, EVN);
-    app(P);
-    const tp = run(P, 'ephemeralTasksInfo(D.hosts.find(h => h.id === "colab-t4-01"))');
-    ok(tp && tp.par === 3 && tp.text.includes("并行 3/3：colab_s1、colab_s2、colab_s3"), "并行时列出全部在跑的任务：" + (tp && tp.text));
-    ok(tp.tip.includes("同实例 3 路并行"), "悬停写几路并行");
-    const rc = run(P, 'SS.set("resOpen", true); resourcesCard()');
-    clean(rc, "#684 project res");
-    // 工作台主机页：顶部信息条写并行几路
-    const snap = JSON.parse(JSON.stringify(OVEPH));
-    const h = snap.hosts.find(x => x.id === "colab-t4-01");
-    h.par = 2;
-    h.task_progress = {done: 1, failed: 0, running: 2, queued: 1, total: 4, current: "colab_s1", running_ids: ["colab_s1", "colab_s9"], par: 2};
-    const C = ovCtx(snap, RR);
-    const hp = page(C, "#/host/colab-t4-01");
-    clean(hp, "#684 host");
-    has(hp, "多任务 1/4 完成 · 并行 2/2：colab_s1、colab_s9");
-    ok(!hp.includes("当前 colab_s1"), "并行时不只写最早那一路");
-    // 顺序（par 1）照旧写「当前」
-    const seq = run(C, '({...D.hosts.find(x => x.id === "colab-t4-01"), task_progress: {done: 1, total: 3, running: 1, current: "s1", running_ids: ["s1"], par: 1}})');
-    ok(run(C, `ephemeralTasksInfo(${JSON.stringify(seq)}).text`).includes("当前 s1"), "顺序时照旧写当前任务");
-    // 恶意任务名转义
-    h.task_progress.running_ids = ["x" + BAD, "colab_s1"];
-    clean(page(ovCtx(snap, RR), "#/host/colab-t4-01"), "#684 evil host");
   });
 
   t("overview", "#736 U3b Q17：Colab 页与抽屉「Google Drive」存储块（full / labmon_only 口径、回收站提示、走势图、脱敏分布与共源组件）", () => {

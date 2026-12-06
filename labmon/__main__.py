@@ -996,7 +996,7 @@ def cmd_colab(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="labmon colab", description="个人 Google Colab 自助命令（绝不向看板上传 Google 凭据）")
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
-                   help="经短 colab exec 在远端脱离 kernel 启动 labmon_ephemeral run|batch|attach 并核对心跳上线（或 -- 裸启动给 relay 用）")
+                   help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
     kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活、每 15 分钟顺带同步 CU 余额，远端 labmon 进程退出或看板显示已释放就停")
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")

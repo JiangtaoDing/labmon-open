@@ -301,8 +301,8 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
             self.assertGreater(logp.stat().st_size, 2 * CR.MAX_LOG_CHUNK_BYTES - 32 * 1024)
             probe_round(False)
             self.assertEqual(tr.phase, "running")
-            self.assertEqual(tr.active_jobs()[0].progress, [5, 10])                    # 跳过段的行先喂，末尾的进度后到、仍以末尾为准
-            self.assertEqual(tr.active_jobs()[0].last_line, "step tail")
+            self.assertEqual(tr._job.progress, [5, 10])                    # 跳过段的行先喂，末尾的进度后到、仍以末尾为准
+            self.assertEqual(tr._job.last_line, "step tail")
 
     def test_first_round_tail_keeps_earlier_phase_and_progress(self):
         """attach 首轮只预读末尾 32 KiB：更早的 PHASE running 与最后一条进度照样恢复（同一个读取实现）。"""
@@ -314,7 +314,7 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
             tr = self._tracker("staging")
             LE._LogTailer(str(logp)).init_read(tr)
             self.assertEqual(tr.phase, "running")
-            self.assertEqual(tr.active_jobs()[0].progress, [2, 4])
+            self.assertEqual(tr._job.progress, [2, 4])
 
     def test_state_lines_bounded_and_ordered(self):
         lines = LE._state_lines(iter([b"PROGRESS 1/9\nPHASE staging\nPROGRESS 2/9 a\rPROGRESS 3/9 b\n", b"x" * (LE.ATTACH_LOG_PENDING_MAX + 10),
@@ -472,25 +472,12 @@ class TestHeartbeatEntry(unittest.TestCase):
         posted: list = []
         tr = self._blocking_tracker(self._slow_sampler(0.22), posted, fail_grace=0.3, finish_budget=0.2,
                                     degraded_budget=0.2, finish_lock_wait=0.2, degraded_lock_wait=0.2)
-        tr.begin_next_job("j1", push=False)
         t0 = time.monotonic()
         with mock.patch("sys.stderr"):
             tr.finish(ok=False, rc=1)
         closing_at = [t for t, c in posted if c]
         self.assertTrue(closing_at, "保修期满没发终态")
         self.assertLess(closing_at[0] - t0, 0.45, "保修期心跳越过了保修截止，实例晚放")
-
-    def test_push_until_acked_stays_within_finish_budget(self):
-        """交棒确认 / 同名重跑前的重发到确认：采样慢、看板慢时整段不越过收尾预算（7f10b99 首跳就补回采样耗时越界）。"""
-        tr = self._blocking_tracker(self._slow_sampler(0.3), push_timeout=0.4, finish_budget=0.5, degraded_budget=0.5)
-        with tr._lock:
-            tr._unacked["j1"] = 1
-        t0 = time.monotonic()
-        with mock.patch("sys.stderr"):
-            ok = tr._push_until_acked()
-        elapsed = time.monotonic() - t0
-        self.assertFalse(ok)
-        self.assertLess(elapsed, 0.62, "重发到确认越过了收尾预算")
 
 
     def test_slow_board_inflight_threads_bounded_by_entries(self):

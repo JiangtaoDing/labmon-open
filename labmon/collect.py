@@ -41,7 +41,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, event_sched, is_hold, job_hints, job_key, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -299,7 +299,7 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
 
 
 def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
-    """解析推模式临时主机上报的任务列表（ephemeral.as_probe，#213、#576）。"""
+    """解析推模式临时主机上报的任务列表（ephemeral.as_probe，#213、#576、#740）。"""
     online = bool(raw.get("online"))
     phase = raw.get("phase") if online else None
     jobs = []
@@ -316,7 +316,7 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
         elif j.get("gpus"):
             row["ngpu"] = len(j["gpus"])
         if j["status"] == "running" and phase:
-            row["phase"] = EP.job_phase(j, phase)     # 每路各自的阶段（#684），没报的随实例
+            row["phase"] = EP.job_phase(j, phase)
         if j.get("progress"):
             row["progress"] = j["progress"]
         if j.get("artifact_dir"):
@@ -330,40 +330,11 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
         "alive": online, "pid": None, "state_dir": None, "logs_dir": None,
         "paused": None, "managed": True, "waiting": None, "held": None, "held_t": None,
         "dep": None, "head": None, "bad": {}, "stuck": None, "cpu_wait": None,
-        "par": raw.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs),   # batch --par 并行路数（#684）
+        "par": 1, "running_n": sum(j["status"] == "running" for j in jobs),
         "ephemeral": True, "instance_id": raw.get("instance_id"),
         "phase": phase,
     }
     return lane, jobs
-
-
-def ephemeral_plans(jobs: list[dict], t: float, par: int = 1) -> dict:
-    """临时实例车道排队任务的推演输入（#674、#684）：临时实例没有 worker 推演，客户端 batch 按上报顺序补位，最多 par 路同时跑。
-    par 个槽位：在跑的各占一个、到它的预计结束空出，其余从现在起空着；排队的按顺序放进最早空出的槽位，按估时 dur_min 占用，
-    返回 {任务: {"t0", "t1"}} 交给 _queued_times（par=1 时对齐，par>1 时照搬）。按离散事件推进，与算力池积压推演同一个核心（worker.pure.event_sched）。
-    在跑的推演不出结束（准备阶段 eta_ts 为空；没估时也没进度时 _job_times 写 eta_source「无估时」、eta_ts 只是占位的现在）
-    或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
-    ends = [None if j.get("eta_source") == "无估时" else j.get("eta_ts") for j in jobs if j["status"] == "running"]
-    if None in ends:
-        return {}
-    par = max(1, par)
-    slots = sorted(ends)[:par] + [t] * (par - len(ends))     # 在跑的比 par 多（没报 par 的旧客户端）时只取最早结束的 par 路
-    out, L = {}, {"left": [j for j in jobs if j["status"] == "queued"]}
-
-    def step(L, now, push):
-        d = L["left"][0].get("dur_min")
-        if not d:                             # 没估时：从这条起都不排
-            L["left"] = []
-            return False
-        k = min(range(par), key=slots.__getitem__)
-        if slots[k] > now:
-            return False
-        out[L["left"].pop(0)["id"]] = {"t0": now, "t1": now + d * 60}
-        slots[k] = now + d * 60
-        push(slots[k])
-        return True
-    event_sched(min(slots), [L], step, slots)  # 时钟从最早空出的槽位起（在跑的超时没报完时可早于现在，同原来按槽位时刻排）
-    return out
 
 
 QUEUE_PARSERS = {"gpu_queue": parse_gpu_queue, "ephemeral": parse_ephemeral_queue}
@@ -757,9 +728,6 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "grace_until": grace_until,
                   "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
                   "handover_until": p.get("handover_until") if (p and online) else None,
-                  "task_total": p.get("task_total") if p else None,
-                  "par": (p.get("par") or 1) if p else 1,
-                  "task_progress": p.get("task_progress") if p else None,
                   "want_stop": bool(p.get("want_stop")) if (p and online) else False,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
@@ -1423,8 +1391,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
                                 f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
                                 f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
-    if q["type"] == "ephemeral" and host_ok:
-        plans = ephemeral_plans(jobs, t, lane.get("par") or 1)
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
@@ -1758,7 +1724,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 按时/按 CU 计费临时实例（#690 S7 / #726）：
         # 实例级非 running 阶段（provisioning/staging/grace）豁免；
         # 否则仅看当前正在执行的要卡任务：若存在在跑要卡任务且全部处于非 running 准备阶段则豁免
-        # （既避免 batch --par 2 混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
+        # （既避免多路并行混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
         if tight_idle:
             if not EP.is_running_phase(hd.get("phase")):
                 in_prep_phase = True

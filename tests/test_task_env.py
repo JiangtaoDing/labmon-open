@@ -319,104 +319,69 @@ class WorkerTaskEnvTest(unittest.TestCase):
 
 
 class EphemeralTaskEnvTest(unittest.TestCase):
-    def _make_tracker(self, *, drive_root: str | None = None, par: int = 1):
-        return LE.EphemeralTracker(
-            url="https://board.example.test",
-            token="tok_test",
-            project="demo",
-            job="j1",
-            host_id="colab-test-1",
-            drive_root=drive_root,
-            allow_unmounted=True,
-            par=par,
-            sampler=_FakeSampler(),
-            poster=lambda *a, **kw: (200, {"ok": True, "server_t": time.time(), "next_s": 30}),
-        )
+    """#690 C4+C5：Colab 经统一 worker 临时 Agent（labmon_agent.EphemeralAgent）透传 --drive-root → LABMON_SHARED_ROOT，
+    由 worker.core.Worker.shared_root() + worker.pure.apply_task_env 唯一入口注入 $LABMON_PROJ / $LABMON_SHARED；
+    薄推模式（Notebook track / attach）不再拉起子进程，caps.FEATURE_NEEDS['task_env'] 对推模式返回 False。"""
 
-    def test_ephemeral_run_with_and_without_drive_root(self):
+    def test_ephemeral_agent_worker_with_and_without_drive_root(self):
+        from labmon import caps as CP
+        from labmon import labmon_agent as LA
+        from labmon.worker import core as WCore
+        from labmon.worker import pure as WP
+
+        # 能力声明：临时 Agent 支持 task_env，最薄推模式不支持
+        ok_ag, _ = CP.supports(CP.caps_of_entry(CP.CAP_PROFILES["colab_agent"].cfg), "task_env")
+        ok_push, why_push = CP.supports(CP.caps_of_entry(CP.CAP_PROFILES["colab_ephemeral"].cfg), "task_env")
+        self.assertTrue(ok_ag)
+        self.assertFalse(ok_push)
+        self.assertIn("launch worker", why_push)
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             drive = tmp / "MyDrive" / "labmon"
             drive.mkdir(parents=True)
-            out_no = tmp / "no_drive.json"
-            out_yes = tmp / "with_drive.json"
-            out_explicit = tmp / "explicit_proj.json"
-            py = sys.executable
+            proj_dir = tmp / "work" / "demo"
+            proj_dir.mkdir(parents=True)
 
-            def dump_cmd(out_path: Path) -> list[str]:
-                return [
-                    py, "-c",
-                    f"import json, os; open({str(out_path)!r}, 'w').write(json.dumps("
-                    f"{{'LABMON_PROJ': os.environ.get('LABMON_PROJ'), 'LABMON_SHARED': os.environ.get('LABMON_SHARED')}}))",
-                ]
-
-            # 1) 不带 --drive-root：清掉外层残留 LABMON_SHARED，LABMON_PROJ 默认取 cwd
-            with mock.patch.dict(os.environ, {"LABMON_SHARED": "/stale/drive", "LABMON_PROJ": ""}):
-                tr_no = self._make_tracker(drive_root=None)
-                rc = LE.run_command_wrapped(dump_cmd(out_no), tr_no)
-            self.assertEqual(rc, 0)
-            d_no = json.loads(out_no.read_text(encoding="utf-8"))
-            self.assertEqual(d_no["LABMON_PROJ"], os.path.abspath(os.getcwd()))
-            self.assertEqual(d_no["LABMON_SHARED"], "")
-
-            # 2) 带 --drive-root：LABMON_SHARED 为 Drive 根绝对路径
-            with mock.patch.dict(os.environ, {"LABMON_PROJ": ""}):
-                tr_yes = self._make_tracker(drive_root=str(drive))
-                rc = LE.run_command_wrapped(dump_cmd(out_yes), tr_yes)
-            self.assertEqual(rc, 0)
-            d_yes = json.loads(out_yes.read_text(encoding="utf-8"))
-            self.assertEqual(d_yes["LABMON_PROJ"], os.path.abspath(os.getcwd()))
-            self.assertEqual(d_yes["LABMON_SHARED"], os.path.abspath(str(drive)))
-
-            # 3) 外层显式指定 LABMON_PROJ 时保留并绝对路径化
-            custom_proj = tmp / "proj_dir"
-            custom_proj.mkdir()
-            with mock.patch.dict(os.environ, {"LABMON_PROJ": str(custom_proj)}):
-                tr_exp = self._make_tracker(drive_root=str(drive))
-                rc = LE.run_command_wrapped(dump_cmd(out_explicit), tr_exp)
-            self.assertEqual(rc, 0)
-            d_exp = json.loads(out_explicit.read_text(encoding="utf-8"))
-            self.assertEqual(d_exp["LABMON_PROJ"], os.path.abspath(str(custom_proj)))
-            self.assertEqual(d_exp["LABMON_SHARED"], os.path.abspath(str(drive)))
-
-    def test_ephemeral_batch_serial_and_parallel_inject_task_env(self):
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            drive = tmp / "drive_root"
-            drive.mkdir()
-            jf = tmp / "jobs.txt"
-            out1, out2 = tmp / "b1.json", tmp / "b2.json"
-            py = sys.executable.replace("\\", "/")
-            jf.write_text(
-                "# labmon: par=2\n"
-                f"t1 | {py} -c \"import json, os; open({str(out1)!r}, 'w').write(json.dumps([os.environ.get('LABMON_PROJ'), os.environ.get('LABMON_SHARED')]))\"\n"
-                f"t2 | {py} -c \"import json, os; open({str(out2)!r}, 'w').write(json.dumps([os.environ.get('LABMON_PROJ'), os.environ.get('LABMON_SHARED')]))\"\n",
-                encoding="utf-8",
+            # 1) 带 --drive-root：EphemeralAgent._worker_env 透传 LABMON_SHARED_ROOT，Worker.shared_root 返回 Drive 绝对路径
+            ag_yes = LA.EphemeralAgent(
+                urls=["https://board.example.test"],
+                project="demo",
+                host_id="colab-env-1",
+                token="tok_test",
+                worker_dir=str(tmp / "wdir1"),
+                drive_root=str(drive),
+                root_dir=str(proj_dir),
             )
-            tasks, par = LE.parse_batch_jobs(str(jf))
-            self.assertEqual(par, 2)
+            wenv_yes = ag_yes._build_worker_env()
+            self.assertEqual(wenv_yes.get("LABMON_STANDALONE"), "1")
+            self.assertEqual(wenv_yes.get("LABMON_SHARED_ROOT"), os.path.abspath(str(drive)))
+            with mock.patch.dict(os.environ, wenv_yes, clear=True):
+                w = WCore.Worker(host="colab-env-1", standalone=True)
+                self.assertEqual(w.shared_root(), os.path.abspath(str(drive)))
+                env_task = WP.task_env(str(proj_dir), w.shared_root())
+                self.assertEqual(env_task["LABMON_PROJ"], os.path.abspath(str(proj_dir)))
+                self.assertEqual(env_task["LABMON_SHARED"], os.path.abspath(str(drive)))
 
-            # 并行带 --drive-root
-            with mock.patch.dict(os.environ, {"LABMON_PROJ": ""}):
-                tr_par = self._make_tracker(drive_root=str(drive), par=2)
-                rc = LE.run_batch_wrapped(tasks, tr_par)
-            self.assertEqual(rc, 0)
-            for p in (out1, out2):
-                proj_v, sh_v = json.loads(p.read_text(encoding="utf-8"))
-                self.assertEqual(proj_v, os.path.abspath(os.getcwd()))
-                self.assertEqual(sh_v, os.path.abspath(str(drive)))
-
-            # 串行不带 --drive-root（清外层残留）
-            out1.unlink()
-            out2.unlink()
-            with mock.patch.dict(os.environ, {"LABMON_SHARED": "/stale/x", "LABMON_PROJ": ""}):
-                tr_seq = self._make_tracker(drive_root=None, par=1)
-                rc = LE.run_batch_wrapped(tasks, tr_seq)
-            self.assertEqual(rc, 0)
-            for p in (out1, out2):
-                proj_v, sh_v = json.loads(p.read_text(encoding="utf-8"))
-                self.assertEqual(proj_v, os.path.abspath(os.getcwd()))
-                self.assertEqual(sh_v, "")
+            # 2) 不带 --drive-root：即使外层残留 LABMON_SHARED 也被 apply_task_env 显式清空为 ""
+            ag_no = LA.EphemeralAgent(
+                urls=["https://board.example.test"],
+                project="demo",
+                host_id="colab-env-2",
+                token="tok_test",
+                worker_dir=str(tmp / "wdir2"),
+                drive_root=None,
+                root_dir=str(proj_dir),
+            )
+            wenv_no = ag_no._build_worker_env()
+            self.assertNotIn("LABMON_SHARED_ROOT", wenv_no)
+            with mock.patch.dict(os.environ, {**wenv_no, "LABMON_SHARED": "/stale/drive"}, clear=True):
+                w2 = WCore.Worker(host="colab-env-2", standalone=True)
+                self.assertEqual(w2.shared_root(), "")
+                sub = dict(os.environ)
+                WP.apply_task_env(sub, str(proj_dir), w2.shared_root())
+                self.assertEqual(sub["LABMON_PROJ"], os.path.abspath(str(proj_dir)))
+                self.assertEqual(sub["LABMON_SHARED"], "")
 
 
 if __name__ == "__main__":

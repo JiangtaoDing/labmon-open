@@ -1593,7 +1593,7 @@ STANDBY_SAY = "这台看板服务是备用：页面上的数据可能不是最�
 
 
 _COMMON_WORK_DIRS = frozenset({"envs", "datasets", "weights", "archive", "labmon"})
-_ANON_USE_KEYS = ("vram", "vram_peak", "ram", "ram_peak", "cores", "cores_peak", "nproc", "whole")   # whole：临时实例分不开各路时的整台、整卡数（#695）
+_ANON_USE_KEYS = ("vram", "vram_peak", "ram", "ram_peak", "cores", "cores_peak", "nproc")
 _WORK_DISK_SUMMARY_KEYS = ("root", "total", "free", "used", "work_b", "warn_gb", "stop_gb", "quota_gb",
                            "low", "quota_warn", "disk_gate", "pending", "t")
 

@@ -1167,8 +1167,7 @@ def overview_ephemeral() -> dict:
         "id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "project": "proj-a", "instance_id": "inst-t4-01",
         "phase": "running",
         "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "spec": "T4", "cu_rate": 1.96,
-        "handover_until": None, "task_total": 3,
-        "task_progress": {"done": 1, "failed": 0, "running": 1, "queued": 1, "total": 3, "current": "colab_s1", "running_ids": ["colab_s1"], "par": 1},
+        "handover_until": None,
         "error": None, "status_error": None, "status": st1, "log": [],
         "done": [{"min": 40.0, "kind": "ephemeral", "root": root1, "queue": "ephemeral", "project": "proj-a", "name": "colab_s0",
                   "rc": "0", "gpus": ["ephemeral-colab-t4-01-gpu-0"], "link": "proj-a", "t0": int(NOW - 4800), "t1": int(NOW - 2400),
@@ -1250,37 +1249,9 @@ def overview_ephemeral() -> dict:
     return d
 
 
-def overview_ephemeral_par() -> dict:
-    """#695 临时实例 batch --par 2：两路 I/O 型任务同时在一张 T4 上跑（整卡 337 MiB、利用率 0.2%、整台 0.02 核）。
-    看板按运行区间判出两路重叠：在跑行 use 里分不开的几项是 null、原值在 whole，最近跑完的一条和其中一路同时跑过。"""
-    d = overview_ephemeral()
-    h = next(x for x in d["hosts"] if x["id"] == "colab-t4-01")
-    st = h["status"]
-    g = st["info"]["gpus"][0]
-    g.update(used=337.0, free=g["total"] - 337.0, util=0.0)
-    st["info"]["cpu_used"] = 0.02
-    st["info"]["mem"].update(used=3.0, anon=3.0)
-    st["gpu_busy"][g["uuid"]] = {"now": 0.0, "m10": 0.3, "h1": 0.2, "cov": 1800}
-    h["busy"] = [{"i": 0, "now": 0.0, "m10": 0.3, "h1": 0.2, "cov": 1800, "d1": 0.2, "d1cov": 1800}]
-    whole = {"cores": 0.02, "ram": 3.0, "ram_peak": 3.1, "vram": 337.0, "vram_peak": 337.0}
-
-    def lane(name: str, mate: str) -> dict:
-        j = copy.deepcopy(st["running"][0])
-        j.pop("prog", None)
-        j.update(name=name, tail=["rclone copy 3/40"], artifact_dir=f"/content/drive/MyDrive/labmon/proj-a/runs/{name}",
-                 use={"t": NOW - 12, "nproc": None, "ram": None, "ram_peak": None, "vram": None, "vram_peak": None, "cores": None,
-                      "util_mean": 0.2, "with_host": [mate], "with_gpu": [mate], "whole": dict(whole)})
-        return j
-    st["running"] = [lane("io_a", "io_b"), lane("io_b", "io_a")]
-    h["par"] = 2
-    h["task_progress"] = {"done": 1, "failed": 0, "running": 2, "queued": 0, "total": 3, "current": "io_a", "running_ids": ["io_a", "io_b"], "par": 2}
-    h["done"][0].update(with_host=["io_a"], with_gpu=["io_a"])
-    return d
-
-
 def project_ephemeral() -> dict:
     """#213 项目页临时主机与 Drive 共享存储：在线正常、在线云盘 < 1 GiB 标红、心跳超时离线 + 三类告警与 artifact_dir。
-    #674、#684：Colab T4 #1 用 batch --par 3 同时跑 3 条（colab_s1–s3）、还有 1 条排队（colab_s4，接在最早结束的那条后面）；两台已关闭的 L4（一台离线、一台已释放）在时间线上归成「Colab L4 · 已关闭」一行。"""
+    #674：Colab T4 #1（统一 worker 临时 Agent，par=3）同时跑 3 条（colab_s1–s3）、还有 1 条排队（colab_s4，接在最早结束的那条后面）；两台已关闭的 L4（一台离线、一台已释放）在时间线上归成「Colab L4 · 已关闭」一行。"""
     d = project()
     art1 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"
     art0 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s0"
@@ -1289,9 +1260,7 @@ def project_ephemeral() -> dict:
         {"id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "instance_id": "inst-t4-01",
          "phase": "running",
          "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
-         "handover_until": None, "task_total": 5, "par": 3,
-         "task_progress": {"done": 1, "failed": 0, "running": 3, "queued": 1, "total": 5, "current": "colab_s1",
-                           "running_ids": ["colab_s1", "colab_s2", "colab_s3"], "par": 3},
+         "handover_until": None,
          "ok": True, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 12,
          "gpus": [{"index": 0, "name": "Tesla T4", "util": 88.0, "mem_used": 8192.0, "mem_total": 15360.0, "temp": None, "power": None, "power_limit": None}],
          "busy": [{"i": 0, "now": 88.0, "m10": 86.0, "h1": 84.0, "cov": 1800, "d1": 84.0, "d1cov": 1800}],
@@ -1506,7 +1475,7 @@ def overview_profiles() -> dict:
                 "accel": raw_cfg.get("accel"), "spec": raw_cfg.get("spec") or raw_cfg.get("accel") or "L4",
                 "cu_rate": raw_cfg.get("cu_rate"), "phase": "running",
                 "released": False, "release_reason": None, "grace_until": None, "handover_until": None,
-                "task_total": 1, "par": 1, "task_progress": None, "want_stop": False, "stop_by": None, "stop_at": None,
+                "want_stop": False, "stop_by": None, "stop_at": None,
                 "error": None, "status_error": None, "status": st, "log": [], "done": [],
                 "lan_off": False, "auto": False, "platform": None, "borrow": None,
                 "clock": int(NOW), "stopped": None, "age": 10.0, "worker_up": True,
@@ -1572,6 +1541,6 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
-         "overview_ephemeral": overview_ephemeral, "overview_ephemeral_par": overview_ephemeral_par, "project_ephemeral": project_ephemeral,
+         "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_profiles": overview_profiles}
 

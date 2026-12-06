@@ -1996,9 +1996,9 @@ function resourcesCardInner() {
     const firstShared = D.hosts.find(x => !x.pool && !isEphemeralHost(x) && !sg.standalone?.[x.id]);
     const sh = !isEph && !wd && h === firstShared ? sg.dirs || [] : [], loc = isEph ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
-    const st = hostState(h, NOW), tpTag = isEph ? ephemeralTasksBadge(h) : "", opL = !h.ok && !isEph ? hostOpLabel(h) : "";
+    const st = hostState(h, NOW), opL = !h.ok && !isEph ? hostOpLabel(h) : "";
     const tagsHtml = hostTags(h, {now: NOW}), exHtml = expiryHtml(h, NOW);
-    const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${tpTag ? " " + tpTag : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>

@@ -4,33 +4,30 @@
 
 ## 命令
 
+主流程默认用 `labmon queue new` 自动建清单、配 `.env` 并登记（同共享盘多机首选 `pool[:<池id>]` 或 `domain` 共享清单自动认领），不再手动 `worker add` 或跨机 `queue move`：
+
 ```bash
-labmon worker start srv-1                                  # 部署并拉起 worker（已在跑则无缝替换；本人名下个人/外租主机可自助启停，集群机/公共机需管理员令牌）
-labmon worker add srv-1 /data/labmon/projects/<项目>/<目录> jobs/<名>.txt --project <id> [--stop term]   # --project 必填
-labmon worker status srv-1                                 # 查看队列状态、运行中与排队任务详情
-labmon worker fit srv-1 <目录> <清单> --list --project <id>   # 评估该清单在共用 worker 目录的各主机上可新开几条车道
-labmon worker fit srv-1 <任务名>…                           # 单独评估具体任务在本主机是否放得下
-labmon worker limit srv-1 heavy=2                          # 限制同 tag 任务并发上限（整机共用；项目独占 tag 需带项目名）
-labmon worker clean ext-4090 [--project <id>] [--cache|--scratch] [--yes]   # 仅清理自管缓存与已结束单格临时（默认 --dry-run 预览，绝不动 projects/）
-labmon worker rm srv-1 <目录> <清单> / labmon worker stop srv-1
-labmon project init pool[:<池id>] <项目>                         # 按目录规范建目录（算力池/多人独立机自动建在个人受控 user_root 下）并列出共享资源
-labmon worker add pool[:<池id>] <目录> <清单> --project <id>    # 提交给共有算力池（单池直接写 pool）；撤回用 worker rm pool[:<池id>] <目录> <清单>
-labmon worker status pool[:<池id>]                              # 查看共有算力池各机余量与共享队列
-labmon worker fit pool[:<池id>] <目录> <清单> --list --project <id>   # 评估该清单在共有池各机可开车道
-labmon queue log <主机|pool[:<池id>]> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池或仅出站 Agent 主机同样支持）
+labmon project init <pool[:<池id>]|主机> <项目>                # 按目录规范建目录并列出共享资源
+labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成登记
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
-labmon queue new <主机|pool|domain> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成 worker add 登记
-labmon queue par <主机|pool|domain> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
-labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
-labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
-labmon queue move --project <id> --from <主机|pool|domain>:<清单> --to <主机|pool|domain>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行，或同清单内原子重排（省 --before 置尾）
-labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
-labmon queue retry <主机|pool> <清单> --project <id> (--job <任务名> [...] | --all-failed)  # 受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单，禁止自行 SSH 删 .failed）
+labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
+labmon queue add <pool[:<池id>]|domain|主机> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
+labmon queue rm <pool[:<池id>]|domain|主机> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
+labmon queue kill <pool[:<池id>]|主机> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
+labmon queue retry <pool[:<池id>]|domain|主机> <清单> --project <id> (--job <任务名> [...] | --all-failed)  # 受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单，禁止自行 SSH 删 .failed）
+labmon queue log <pool[:<池id>]|主机> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池、仅出站 Agent 或 Colab worker 同样支持）
+labmon worker status <pool[:<池id>]|主机>                      # 查看队列状态、余量与运行中/排队任务详情
+labmon worker fit <pool[:<池id>]|主机> <目录> <清单> --list --project <id>   # 评估该清单在同盘各机上可新开几条车道
+labmon worker fit <主机> <任务名>…                             # 单独评估具体任务在本主机是否放得下
+labmon worker start <主机> / labmon worker stop <主机> / labmon worker limit <主机> heavy=2
+labmon worker clean ext-4090 [--project <id>] [--cache|--scratch] [--yes]   # 仅清理自管缓存与已结束单格临时（默认 --dry-run 预览，绝不动 projects/）
+labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除废弃清单登记
 ```
 
-- **队列操作一律走 `labmon queue new / par / add / rm / move / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。
-- **一条清单只归一台**：将已有清单 `worker add` 到新主机等于**从原主机搬走**。多机并行时交给共享清单（`pool[:<id>]` 或同共享盘 `domain`），或用 `labmon queue new` 建独立清单。
+- **队列操作一律走 `labmon queue new / par / add / rm / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。
+- **同共享盘多机默认走共享清单**：交给 `pool[:<id>]` 或同盘域 `domain` 由各机自动认领，不必跨机手工拆表或挪行。
 - 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry` 受控重跑并自动唤醒休眠清单。
+- 同清单 `--before` 插队重排、旧单机清单跨机迁移（`labmon queue move`）与单独手动登记已有清单（`labmon worker add`）见文末[「进阶与附录」](#进阶与附录)。
 
 ## 文件放哪
 
@@ -44,11 +41,15 @@ labmon queue retry <主机|pool> <清单> --project <id> (--job <任务名> [...
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
 | 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
 
-- **一套脚本跨所有算力**：所有执行端（worker 与 Colab `run`/`batch`）启动任务时统一注入只读环境变量 `$LABMON_PROJ` 与 `$LABMON_SHARED`（无共享盘时为空字符串 `""`，兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）。脚本与清单优先写 `--out "$LABMON_PROJ/runs/exp1"`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 定位数据集/权重，不硬编码绝对路径。
+- **一套脚本跨所有算力**：所有统一 worker 执行端（共享盘、独立机与 Colab `launch worker`）启动任务时统一注入只读环境变量 `$LABMON_PROJ` 与 `$LABMON_SHARED`（无共享盘时为空字符串 `""`，兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）。脚本与清单优先写 `--out "$LABMON_PROJ/runs/exp1"`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 定位数据集/权重，不硬编码绝对路径。
+- **共享盘防 IO 抖动原则（重要）**：最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=` 复用）**，不把高吞吐随机读直接压在共享盘上，避免拖慢整组共享盘引发 `nfs` / `io_suspect` 抖动。
 - **本机盘隔离与环境速装**：`labmon project init <主机> <项目>` 自动建好对应隔离目录（不写脏源码开发仓；WSL2 须放 Linux ext4 禁 `/mnt/c`）。环境优先复用 `envs/`，新建首选 `uv venv` + `uv pip install`，缓存指到 `$LABMON_CACHE`。
 - **大体量共享盘中转（> 20 GiB）**：投前 `labmon disk` 核对余量；优先流式或逐格消费，确需暂存共享盘时在同一清单补一条收尾行（`after=<下游>`，`gpus=0`）用完即删，避免触发 `disk:` / `bigwrite:`。
 
-> **重要提醒（`$LABMON_CACHE` 跨任务依赖勿漏写 `needs=`）**：凡下游任务依赖前置任务写进 `$LABMON_CACHE`（容器 `/tmp`）的预热文件，**切勿只写 `after=<prep>` 而不写 `needs=`**——续租或换容器会清空本地盘，但共享盘上的 `<prep>.done` 仍在，worker 会直接放行下游导致秒挂。务必在下游行尾补 `needs=$LABMON_CACHE/...`（有共享盘主副本时写 `needs=本地<主副本`），或在命令开头做幂等重建。
+> **重要提醒（共享清单天然跨容器盘，本地依赖勿漏守卫）**：
+> 1. 提交到共享清单（`pool[:<id>]` / `domain`）时，相邻任务可能被**不同物理机**认领；续租或换容器也会清空容器本地盘，但共享盘上的 `<prep>.done` 仍在，worker 会直接放行下游导致秒挂。
+> 2. 凡依赖容器本地盘文件或跨任务复用的 `$LABMON_CACHE` 缓存，**务必在行尾声明 `needs=<本地><共享盘主副本>`（或无主副本时在命令开头写 `[ -f 路径 ] || 重新生成` 自愈守卫）**，切勿只写 `after=<prep>` 而不写本地依赖守卫。
+> 3. **强绑单机独有本地文件且不打算重算的任务，直接挂单机清单，不要放进共享池 / `domain` 共享清单。**
 
 ## 清单行
 
@@ -90,12 +91,12 @@ labmon queue retry <主机|pool> <清单> --project <id> (--job <任务名> [...
 
 ## 排到哪台、开不开并行
 
-- **建立长期清单**：每台按资源类建立长期清单，新任务追加末尾。跑空满 2 天自动休眠，追加自动唤醒；废弃清单用 `labmon worker rm` 摘除。
-- **同机并发（`# labmon: par=N`）**：互不依赖的任务用 `labmon queue par` 调并行数，不拆清单。
-- **跨机评估与分配（`fit --list`）**：
-  1. 新批次汇总在一份清单，执行 `labmon worker fit <主机|pool[:<id>]> <目录> <清单> --list --project <id>`；
-  2. 当前主机用 `labmon queue par` 调大 `N`，其他主机用 `labmon queue move` 挪行（或 `labmon queue new` 新建后挪行）；
-  3. 遇到借来新机、主机仅剩 **GPU 空载保活**或同机资源释放时，主动重跑 `fit --list` 扩展车道；
+- **建立长期清单**：按资源类建立长期清单（同共享盘多机优先放 `pool[:<id>]` 或 `domain` 共享清单自动认领），新任务追加末尾。跑空满 2 天自动休眠，追加自动唤醒；废弃清单用 `labmon worker rm` 摘除。
+- **并发与窗口（`# labmon: par=N`）**：互不依赖的任务用 `labmon queue par` 调并行数，不拆清单。
+- **扩车道评估（`fit --list`）**：
+  1. 新批次汇总在共享清单（`pool[:<id>]` / `domain`）或目标机清单，执行 `labmon worker fit <pool[:<id>]|主机> <目录> <清单> --list --project <id>`；
+  2. 共享清单直接调大 `labmon queue par` 即可由空闲机自动认领（单机清单亦调 `par`；强绑单机独有本地文件的任务保留在单机清单，不进共享池）；
+  3. 遇到借来新机、主机仅剩 **GPU 空载保活**或同机资源释放时，主动重跑 `fit --list` 评估调大 `par`；
   4. 窗口占满、卡还有空时看板发 `par:` 提示，直接照提示命令调大 `par`（[alerts.md](alerts.md#并行与多台一起跑)）。
 - **核对瓶颈**：卡吃不满且提示跑满分配核数时调大 `cpus=`；提示容器被限流时减少代码线程/进程数。
 
@@ -118,3 +119,19 @@ labmon queue retry <主机|pool> <清单> --project <id> (--job <任务名> [...
 
 由外部监督进程动态拉起的短任务，可通过 slot 向 worker 申请资源执行：
 `python3 /data/labmon/labmon/labmon_worker.py slot --host srv-1 --project proj-a --name <名> --ram 30 --vram 4 [--tag heavy] [--est-min 20] -- <命令>`（详见 [docs/worker.md](../../docs/worker.md#单元申请)）。
+
+## 进阶与附录
+
+以下操作不走主流程，仅在特定兜底场景使用：
+
+- **同清单插队重排 / 旧单机清单迁移（`labmon queue move`）**：
+  ```bash
+  # 同清单内单锁原子重排（--from 与 --to 写同一清单：省 --before 置尾，指定 --before 插前，自动检环与窗口死锁）
+  labmon queue move --project <id> --from <pool|主机>:<清单> --to <pool|主机>:<清单> --job <任务名> [--before <目标任务>]
+  ```
+  同共享盘多机场景默认直接提交到 `pool[:<id>]` / `domain` 共享清单自动认领，仅在同清单插队重排或迁移历史单机清单时使用 `queue move`。
+- **手动登记已有清单（`labmon worker add`）**：
+  ```bash
+  labmon worker add <pool[:<池id>]|domain|主机> <目录> <清单> --project <id> [--stop term]
+  ```
+  日常新建队列统一用 `labmon queue new`（自动生成隔离 `.env` 并完成登记）；仅当仓库/目录里已有手写或外部生成的清单文件需补登，或需变更 `--stop` 选项时使用。注意：**一条非共享清单只归一台**，将已有单机清单 `worker add` 到新主机等于从原主机搬走。

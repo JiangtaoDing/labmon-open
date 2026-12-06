@@ -879,36 +879,6 @@ function ephemeralHandover(h, now) {
   const short = rem > 0 ? `待交棒 ${dur(rem)}` : "交棒超时";
   return {until, rem, text, short};
 }
-// 临时主机同 host_id 多任务进度唯一格式化（两页共用，#578；batch --par 并行几路，#684）：单任务返回 null，
-// 多任务返回 {done, failed, running, queued, total, current, runIds, par, short, text, tip}
-function ephemeralTasksInfo(h) {
-  const tp = h?.task_progress;
-  if (!isEphemeralHost(h) || !tp || typeof tp !== "object") return null;
-  const total = Number(tp.total || 0);
-  if (!Number.isFinite(total) || total < 2) return null;
-  const done = Math.max(0, Number(tp.done || 0));
-  const failed = Math.max(0, Number(tp.failed || 0));
-  const running = Math.max(0, Number(tp.running || 0));
-  const queued = Math.max(0, Number(tp.queued || 0));
-  const current = tp.current ? String(tp.current) : "";
-  const runIds = Array.isArray(tp.running_ids) ? tp.running_ids.map(String) : (current ? [current] : []);
-  const par = Math.max(1, Number(tp.par || 1) || 1);
-  const short = `${done}/${total} 完${failed ? ` · ${failed}败` : ""}`;
-  const runText = par > 1 ? ` · 并行 ${runIds.length}/${par}${runIds.length ? `：${runIds.join("、")}` : ""}` : (current ? ` · 当前 ${current}` : "");
-  const text = `多任务 ${done}/${total} 完成${failed ? `（失败 ${failed}）` : ""}${runText}`;
-  const lines = [
-    par > 1 ? `同实例 ${par} 路并行：已完成 ${done}/${total}` : `同实例多任务顺序复用：已完成 ${done}/${total}`,
-    failed ? `失败：${failed} 条` : "",
-    running ? `运行中：${runIds.length ? runIds.join("、") : `${running} 条`}` : "",
-    queued ? `待执行：${queued} 条` : "",
-  ].filter(Boolean);
-  return {done, failed, running, queued, total, current, runIds, par, short, text, tip: lines.join("\n")};
-}
-function ephemeralTasksBadge(h) {
-  const tp = ephemeralTasksInfo(h);
-  if (!tp) return "";
-  return `<span class="badge b-info" ${tip(tp.tip)}>${esc(tp.short)}</span>`;
-}
 // 在途平台操作状态唯一判定与渲染（两页共用，#562）：主机处于平台操作且暂时连不上时，用温和琥珀色徽标替代红色掉线报错
 function hostOpLabel(h) {
   if (!h) return "";
@@ -935,7 +905,7 @@ function hostState(h, now) {
   const hasRunN = h != null && h.running_n != null;
   const runN = st ? ((st.running || []).length + (st.external || []).length)
     : hasRunN ? Number(h.running_n)
-    : Number(h?.task_progress?.running || 0);
+    : 0;
   if (h?.lan_off) {
     return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "本机不在内网", tip: "本机不在内网，下面是离开前的数据"};
   }
@@ -995,7 +965,7 @@ function hostState(h, now) {
       return {code: "idle", label: "空闲", cls: "b-info", dot: "var(--ok)", detail: ho.short, kind: "handover", handover: ho, tip: `${ho.text}\n交棒截止：${ts(ho.until)}`};
     }
     const agePart = h?.age != null ? `，${Math.round(h.age)} 秒前上报` : "";
-    if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN && !h?.task_progress)) {
+    if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN)) {
       return {code: "running", label: "在跑", cls: "b-ok", dot: "var(--ok)", detail: runN ? `运行 ${runN}` : "在线", kind: "online", tip: `临时实例在线${agePart}`};
     }
     return {code: "idle", label: "空闲", cls: "b-ok", dot: "var(--ok)", detail: "空闲", kind: "online", tip: `临时实例在线且当前空闲${agePart}`};

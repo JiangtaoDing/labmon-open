@@ -1,38 +1,21 @@
 #!/usr/bin/env python3
-"""Google Colab 等无固定 SSH 算力节点的零依赖轻量推模式客户端（Python 3.8+ 标准库）。
+"""Google Colab 等无固定 SSH 算力节点的零依赖最薄推模式客户端与启动胶水（Python 3.8+ 标准库）。
 
-仅做纯只读元数据上报与启动前防呆校验（os.statvfs 查云盘/本地盘余量、nvidia-smi、/proc、stdout PROGRESS i/N），
-不做遍历云盘目录、不做文件同步或传输服务。
+【已收薄（#690 C5 / #740）】
+Colab 命令行运行任务与批量队列统一走 C4 临时 Agent 模式（`labmon colab launch worker`，运行统一 `labmon/worker/`）。
+本文件不再包含任何子进程/批量队列执行器、清单解析或跨进程多任务状态机，仅保留最薄兜底入口与胶水：
+1. Notebook 上下文管理器 `track()`（单任务进度、阶段与指标上报、远程停止、`fail_grace` 与 `unassign`）；
+2. 单进程补挂 `attach`（零中断补挂已在跑的外部进程，追读日志并响应远程停止）；
+3. 启动与中继胶水（`unassign_runtime`、`remaining_seconds`、`launch_detached`、`launch_check`、`relay_probe`、`relay_signal`）。
 
-【客户端执行器范围冻结（#690 C1 / #706）】
-本文件的执行器范围已冻结：仅保留单条 run、补挂 attach 与按 worker 清单格式执行的 batch --jobs（复用 worker/pure.py
-解析“任务名 | 命令”、“# labmon: par=N”与行尾 est_min=）。禁止在本文件内新增任务依赖（after=/afterany=）、
-成组（gang=）、本地依赖（needs=）、资源准入/放行（place/admit/vram=/ram=/cpus=/exclusive=/tag=）、
-临时指令（pause/drain/deadline）或推演（simulate/forecast）等第二套调度执行器逻辑；后续待 C3 实测后再决定切
-统一 worker 或最小执行面。
-
-用法 1（CLI 包装）：
-    python3 labmon_ephemeral.py run \\
-        --url https://board.example.com \\
-        --project proj-a --job exp1_seed0 \\
-        --drive-root /content/drive/MyDrive/labmon \\
-        --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_seed0 \\
-        -- python3 train.py --seed 0
-
-用法 2（批量清单，复用 worker 清单语法）：
-    python3 labmon_ephemeral.py batch \\
-        --url https://board.example.com \\
-        --project proj-a --host-id colab-a100-01 \\
-        --jobs /content/proj-a/jobs.txt --unassign
-
-用法 3（补挂已在跑的进程，零中断接入监控）：
+用法 1（单进程补挂，零中断接入监控）：
     python3 labmon_ephemeral.py attach \\
         --url https://board.example.com \\
         --project proj-a --job exp1_seed0 \\
         --pid 12345 --log /tmp/train.log \\
         --unassign
 
-用法 4（Notebook 上下文管理器）：
+用法 2（Notebook 上下文管理器）：
     import labmon_ephemeral
     with labmon_ephemeral.track(project="proj-a", job="exp1_seed0",
                                 drive_root="/content/drive/MyDrive/labmon",
@@ -50,18 +33,15 @@ import argparse
 import contextlib
 import inspect
 import json
-import queue
 import math
 import os
 import re
 import secrets
-import shutil
 import signal
 import socket
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -80,8 +60,6 @@ BUSY_WIN_S = 3600.0
 WIN_MIN_SAMPLES = 3
 CPU_MIN_DT_S = 0.5
 DEFAULT_TTL = 180
-DEFAULT_HANDOVER_GRACE = 600.0
-HANDOVER_MAX_S = 3600.0
 DEFAULT_MAX_HOURS = 24.0
 DEFAULT_GRACE = 15
 DEFAULT_ATTACH_POLL = 0.5
@@ -90,8 +68,6 @@ ATTACH_LOG_PENDING_MAX = 64 * 1024
 ATTACH_LOG_READ_CHUNK = 64 * 1024
 LAST_LINE_MAX = 200
 STORAGE_MAX = 4
-JOBS_MAX = 128
-PAR_MAX = 16                          # batch --par 同一实例最多同时跑几路（与服务端 ephemeral.PAR_MAX 一致，#684）
 PUSH_MAX_BYTES = 128 * 1024
 DEFAULT_PUSH_TIMEOUT = 8.0
 START_WAIT_S = 1.5
@@ -100,11 +76,6 @@ FINISH_BUDGET_S = 12.0
 FINISH_LOCK_WAIT_S = 5.0
 FINISH_RETRIES = 2
 FINISH_BACKOFF_S = 1.0
-# 同名重跑距上次结束的最小间隔（#578）。服务端一个实例内一条任务 id 一条记录，靠起点认出同一 id 的新一次运行，有两处口径：
-# 用量去重键是（任务 id + 取整到秒的起点）；_norm_jobs 把“终态相同、起点不晚于上次结束 + 10 秒”当成上次终态的重发。
-# 新一次运行的 running 心跳没送到时只剩起点能区分，所以客户端等到上次结束 10 秒之后再开跑，多留 0.5 秒给服务端
-# 按每跳 client_t 校准起点时的网络时延抖动。按总控决定只在客户端绕开，不改服务端用量表与数据契约（见 #578）。
-RERUN_AFTER_END_S = 10.5
 DEGRADED_FAIL_STREAK = 2
 DEGRADED_TIMEOUT_S = 2.0
 DEGRADED_BUDGET_S = 4.0
@@ -734,73 +705,16 @@ def parse_phase(line: str) -> Optional[str]:
     return m.group(1).lower()
 
 
-_SESSION_FIELDS = ("project", "host_id", "instance_id", "started_at", "label", "task_total", "accel", "cu_rate", "job_ids")
-
-
-def default_session_file(host_id: str) -> str:
-    """跨进程 --keep-vm 复用同一 host_id 时的默认本地会话元数据路径（容器临时盘，绝不存令牌）。"""
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(host_id)).strip("._") or "default"
-    return os.path.join(tempfile.gettempdir(), "labmon_ephemeral_{}.json".format(safe))
-
-
-def _load_session_state(path: Optional[str], project: str, host_id: str) -> Optional[Dict[str, Any]]:
-    if not path:
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if data.get("project") != project or data.get("host_id") != host_id:
-        return None
-    iid = data.get("instance_id")
-    if not isinstance(iid, str) or not iid.strip():
-        return None
-    return {k: data[k] for k in _SESSION_FIELDS if k in data}
-
-
-def _save_session_state(path: Optional[str], data: Dict[str, Any]) -> None:
-    """原子保存轻量会话元数据（严格白名单，绝不落盘 token）。"""
-    if not path:
-        return
-    clean = {k: data[k] for k in _SESSION_FIELDS if k in data and data[k] is not None}
-    parent = os.path.dirname(os.path.abspath(path))
-    tmp = os.path.join(parent, ".labmon_eph_{}_{}.tmp".format(os.getpid(), secrets.token_hex(4)))
-    try:
-        os.makedirs(parent, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(clean, fh, ensure_ascii=False)
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def _clear_session_state(path: Optional[str]) -> None:
-    if not path:
-        return
-    try:
-        if os.path.exists(path):
-            os.unlink(path)
-    except OSError:
-        pass
-
-
 _PURE_MOD_CACHE: Dict[str, Any] = {}
-_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（zlib+base64，源码零重复）
+_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（供 detect_started_at 单点复用，零源码重复）
 
 
 def _load_worker_pure() -> Any:
-    """加载唯一清单解析模块 worker/pure.py（#706，与常规 worker 100% 同源，绝不写第二份解析代码）：
+    """加载共用纯模块 worker/pure.py（仅用于复用 detect_started_at 唯一实现，绝不复制第二份）：
     1. 包内导入时直接复用 labmon.worker.pure；
     2. 远端单文件运行时加载同级 worker/pure.py（由 labmon colab launch 自动下发）或 pure.py；
-    3. 经 GET /api/client/ephemeral.py 下载的单文件版自带 _EMBEDDED_PURE_Z（动态注入自同一份 worker/pure.py）；
-    4. 均不可得时 fail-closed 报错，不回退手写解析。"""
+    3. 经 GET /api/client/ephemeral.py 下载的单文件版自带 _EMBEDDED_PURE_Z；
+    4. 均不可得时 fail-closed 报错，不回退第二份手写实现。"""
     if __package__:
         try:
             from .worker import pure as _pure  # type: ignore[import-not-found]
@@ -838,69 +752,9 @@ def _load_worker_pure() -> Any:
         _PURE_MOD_CACHE["_embedded"] = mod
         return mod
     raise RuntimeError(
-        "未找到共用清单解析模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发）、"
+        "未找到共用纯模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发）、"
         "经看板 GET /api/client/ephemeral.py 下载，或将 labmon/worker/pure.py 放到与 labmon_ephemeral.py 同级的 worker/pure.py"
     )
-
-
-def _shell_cmd(cmd_body: str) -> List[str]:
-    """将 worker 清单行的命令正文包装为子 shell argv（兼容 && / 管道 / 重定向 / 环境变量）。"""
-    if os.name == "nt":
-        return ["cmd", "/c", cmd_body]
-    return [shutil.which("bash") or "/bin/sh", "-c", cmd_body]
-
-
-def parse_batch_jobs(jobs_file: str) -> Tuple[List[Dict[str, Any]], int]:
-    """解析 batch --jobs 清单文件（#706，彻底复用 worker/pure.py，已删除旧 --task / --tasks-file 写法）。
-
-    返回 (tasks, list_par)：
-    - tasks：按清单顺序排列的任务列表，每项含 id、cmd（shell argv）与可选 est_min（来自行尾 # est_min=）；
-    - list_par：清单中 `# labmon: par=N` 声明的并行数（经 pure.list_par 封顶 PAR_MAX=16，未写为 1）。
-    - 执行器已冻结（#690 C1 / #706）：不执行 after=/afterany=/gang=/needs=/vram= 等 worker 调度逻辑；
-      清单含依赖或成组提示时仅在 stderr 提醒。
-    """
-    if not jobs_file or not str(jobs_file).strip():
-        raise ValueError("请通过 --jobs 提供清单文件路径")
-    path = os.path.abspath(os.path.expanduser(str(jobs_file).strip()))
-    with open(path, "r", encoding="utf-8") as fh:
-        raw_text = fh.read()
-    pure = _load_worker_pure()
-    list_par = int(pure.list_par(raw_text, max_par=PAR_MAX))
-    rows = pure.parse_jobs(raw_text)
-    tasks: List[Dict[str, Any]] = []
-    seen_ids = set()
-    ignored_sched_ids: List[str] = []
-    for raw_name, raw_cmd in rows:
-        clean_id = str(raw_name or "").strip()
-        if not clean_id:
-            raise ValueError("任务 id 不能为空")
-        if clean_id in seen_ids:
-            raise ValueError("任务列表存在重复的任务 id：{}".format(clean_id))
-        cmd_body = str(pure.job_body(raw_cmd) or "").strip()
-        if not cmd_body:
-            raise ValueError("任务 {} 缺少要执行的命令".format(clean_id))
-        h = pure.job_hints(raw_cmd)
-        if h.get("deps") or h.get("deps_any") or h.get("gang"):
-            ignored_sched_ids.append(clean_id)
-        seen_ids.add(clean_id)
-        item: Dict[str, Any] = {"id": clean_id, "cmd": _shell_cmd(cmd_body)}
-        if h.get("est_min") is not None:
-            item["est_min"] = float(h["est_min"])
-        if h.get("ngpu") == 0:
-            item["gpus"] = []
-        tasks.append(item)
-    if not tasks:
-        raise ValueError("清单 {} 中没有可执行的任务行（每行须为 '<任务名> | <命令>'）".format(jobs_file))
-    if len(tasks) > JOBS_MAX:
-        raise ValueError("任务总数 {} 超过服务端单实例上限 {} 条，请拆分批次".format(len(tasks), JOBS_MAX))
-    if ignored_sched_ids:
-        print(
-            "[labmon-ephemeral] 提示：任务 {} 带有 after=/afterany=/gang= 提示；"
-            "当前 Colab batch 仅按清单顺序/并行数执行，不解析依赖或成组约束".format(", ".join(ignored_sched_ids[:5])),
-            file=sys.stderr,
-            flush=True,
-        )
-    return tasks, list_par
 
 
 def post_push(
@@ -942,51 +796,18 @@ def _payload_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
 
-def _fit_payload(payload: Dict[str, Any], *, active_ids: set, unacked: set, merged: bool) -> None:
-    """把心跳载荷压到服务端 PUSH_MAX_BYTES 以内的唯一实现（#578），没超限不动。
-    在跑任务与终态未确认的任务（unacked）绝不删，依次：已确认的 done、已确认的 failed 去掉末行与进度
-    → 从队尾删排队声明（看板照 task_total 展示 k/N）→ 从最早删已确认的终态（只在 merged，即服务端按同实例合并保留历史时；
-    否则删了看板就丢了这条，k/N 回退）→ 较早的未确认终态去掉末行与进度（保留最新一条）。
-    batch 启动前已按最坏情况拒绝放不下的批次（check_batch_payload），最后一步只是兜底。"""
-    size = _payload_bytes(payload)
-    if size <= PUSH_MAX_BYTES:
+def _fit_payload(payload: Dict[str, Any]) -> None:
+    """单任务载荷安全兜底裁剪：超过 PUSH_MAX_BYTES 时依次裁掉末行文本与过长存储列表。"""
+    if _payload_bytes(payload) <= PUSH_MAX_BYTES:
         return
-    jobs = payload["jobs"]
-
-    def acked_terminal(it: Dict[str, Any]) -> bool:
-        return it.get("id") not in active_ids and it.get("id") not in unacked and it.get("status") in ("done", "failed")
-
-    def strip(items: List[Dict[str, Any]]) -> None:
-        nonlocal size
-        for it in items:
-            before = _payload_bytes(it)
-            it["last_line"] = None
-            it["progress"] = None
-            size -= before - _payload_bytes(it)
-
-    def drop(idxs: List[int]) -> None:
-        nonlocal size
-        for i in idxs:
-            if size <= PUSH_MAX_BYTES:
-                return
-            size -= _payload_bytes(jobs[i]) + 1        # 分隔符 ", " 少算 1 字节，宁可多删不超限
-            jobs[i] = None
-
-    for status in ("done", "failed"):
-        strip([it for it in jobs if acked_terminal(it) and it.get("status") == status])
-        if size <= PUSH_MAX_BYTES:
-            return
-    drop([i for i in range(len(jobs) - 1, -1, -1) if jobs[i].get("status") == "queued" and jobs[i].get("id") not in active_ids])
-    if merged:
-        drop([i for i in range(len(jobs)) if jobs[i] is not None and acked_terminal(jobs[i])])
-    jobs[:] = [it for it in jobs if it is not None]
+    for it in payload.get("jobs") or []:
+        it["last_line"] = None
     if _payload_bytes(payload) > PUSH_MAX_BYTES:
-        strip([it for it in jobs if it.get("id") in unacked and it.get("id") not in active_ids][:-1])
+        payload["storage"] = (payload.get("storage") or [])[:STORAGE_MAX]
 
 
 class _Job:
-    """一路在跑任务的状态（#684）：tracker 里同时在跑的每一路一个，batch --par 时有几路，单路时只有一个。
-    字段只在 tracker._lock 下读写；落终态归档只走 EphemeralTracker._settle_active_unlocked。"""
+    """单条在跑任务的状态（字段在 tracker._lock 下读写）。"""
 
     def __init__(
         self,
@@ -996,7 +817,6 @@ class _Job:
         est_min: Optional[float],
         artifact_dir: Optional[str],
         start_ts: float,
-        gen: int,
         phase: str = "running",
     ) -> None:
         self.id = jid
@@ -1011,7 +831,6 @@ class _Job:
         self.last_line: Optional[str] = None
         self.log_mtime: Optional[float] = None
         self.phase = phase
-        self.gen = gen                 # 任务代次（#578）：这一路开跑时的序号，终态未确认表按它认
         self.util_s = 0.0
         self.util_wall = 0.0
         self.util_sum = 0.0
@@ -1051,12 +870,12 @@ class _Job:
             "ram_peak": round(self.ram_peak, 2) if self.ram_peak is not None else None,
         }
         if self.status == "running":
-            snap["phase"] = self.phase     # 每路各自的阶段（#684）：一路在下载、另一路在训练时看板分开判 noprogress 与 ETA
+            snap["phase"] = self.phase
         return snap
 
 
 class EphemeralTracker:
-    """轻量心跳上报器，同时支撑 CLI 单任务/顺序多任务、batch --par 同实例多路并行（#684）、--keep-vm 交棒复用与 Notebook 上下文管理器。"""
+    """最薄单任务心跳上报器，支撑 Notebook track()、单进程 attach 与纯内网 colab relay。"""
 
     def __init__(
         self,
@@ -1082,17 +901,9 @@ class EphemeralTracker:
         unassign_delay: float = 0.0,
         fail_grace: float = 0.0,
         phase: Optional[str] = None,
-        keep_vm: bool = False,
-        handover_grace: float = DEFAULT_HANDOVER_GRACE,
-        merge_jobs: bool = False,
-        task_total: Optional[int] = None,
-        par: int = 1,
-        queued_jobs: Optional[List[Dict[str, Any]]] = None,
-        session_file: Optional[str] = None,
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
-        job_ids_before: Optional[Sequence[str]] = None,
         push_timeout: float = DEFAULT_PUSH_TIMEOUT,
         start_wait: float = START_WAIT_S,
         finish_timeout: float = FINISH_TIMEOUT_S,
@@ -1109,16 +920,6 @@ class EphemeralTracker:
         delay = _validate_nonneg_seconds(unassign_delay, "unassign_delay")
         fgrace = _validate_nonneg_seconds(fail_grace, "fail_grace")
         init_phase = normalize_phase(phase) or "running"
-        hgrace = min(HANDOVER_MAX_S, _validate_nonneg_seconds(handover_grace, "handover_grace"))
-        if task_total is not None:
-            if isinstance(task_total, bool) or not isinstance(task_total, int) or task_total < 1 or task_total > JOBS_MAX:
-                raise ValueError("task_total 必须为 1–{} 的正整数".format(JOBS_MAX))
-        if isinstance(par, bool) or not isinstance(par, int) or par < 1 or par > PAR_MAX:
-            raise ValueError("par 必须为 1–{} 的正整数".format(PAR_MAX))
-        if queued_jobs is not None:
-            q_cnt = sum(1 for qj in queued_jobs if isinstance(qj, dict) and qj.get("id") and qj.get("id") != job)
-            if q_cnt + (1 if job else 0) > JOBS_MAX:
-                raise ValueError("任务总数超过服务端单实例上限 {} 条".format(JOBS_MAX))
         check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
         urls = _parse_url_items(url)
         if not urls:
@@ -1130,20 +931,13 @@ class EphemeralTracker:
         self.project = project
         self._poster = post_push if poster is None else poster
         self._poster_has_timeout, self._poster_has_ca = self._inspect_poster(self._poster)
-        # 远程 stop 回调（#684 起可登记多个：batch --par 每路一个），只经 add_stop_hook / remove_stop_hook 增删
         self._stop_hooks: Tuple[Callable[[], None], ...] = (on_stop,) if on_stop is not None else ()
-        self._hook_lock = threading.Lock()   # 增删在锁里换整个元组（并行各路线程同时登记/注销不互相覆盖）；调用时读快照不拿锁
+        self._hook_lock = threading.Lock()
         self._releaser = releaser   # 释放实例：缺省 unassign_runtime，colab relay 注入本机 colab stop（#577）
         self.ca = resolve_ca(ca) if ca is not None else None
         self.unassign_delay = delay
         self.unassign = bool(unassign) or (delay > 0.0)
         self.fail_grace = fgrace
-        self.keep_vm = bool(keep_vm)
-        self.handover_grace = hgrace
-        self.merge_jobs = bool(merge_jobs)
-        self.task_total: Optional[int] = int(task_total) if task_total is not None else None
-        self.par = par
-        self.session_file: Optional[str] = session_file
         self.cu_rate = cu_rate
         self.push_timeout = max(0.1, float(push_timeout))
         self.start_wait = max(0.0, float(start_wait))
@@ -1180,36 +974,15 @@ class EphemeralTracker:
         self._ever_ok: bool = False
         now0 = time.time()
         self.started_at = float(started_at) if started_at is not None else detect_started_at(now0)
-        # 在跑的几路（#684）：单路时至多一个；构造时带了 job 的就是第一路
-        self._active: List[_Job] = []
-        if job:
-            self._active.append(_Job(str(job), gpus=self._default_gpus, est_min=est_min, artifact_dir=artifact_dir,
-                                     start_ts=now0, gen=1, phase=init_phase))
+        self._job: Optional[_Job] = (
+            _Job(str(job), gpus=self._default_gpus, est_min=est_min, artifact_dir=artifact_dir, start_ts=now0, phase=init_phase)
+            if job else None
+        )
+        self._settled_job: Optional[Dict[str, Any]] = None
         self._released = False
         self._release_reason: Optional[str] = None
         self._grace_until: Optional[float] = None
         self._phase: str = init_phase
-        self._handover_until: Optional[float] = None
-        self._history_jobs: List[Dict[str, Any]] = []
-        # 任务代次（#578）：每开跑一条任务加 1，记在那一路上（_Job.gen），终态未确认表按它认
-        self._gen: int = 1 if job else 0
-        # 终态已上报（#578）：已归档、还没被看板 200 确认的终态 {任务 id: 代次}；裁载荷时绝不删，确认后才按需裁
-        self._unacked: Dict[str, int] = {}
-        # 本实例（同 instance_id、含之前进程）开跑过的不同任务 id，与服务端按 id 计的 k/N 同一口径；续接时校正计划总数 N
-        self.job_ids_before: List[str] = list(dict.fromkeys(str(x) for x in (job_ids_before or [])))[-JOBS_MAX:]
-        self._job_ids: List[str] = list(self.job_ids_before)
-        if job and str(job) not in self._job_ids:
-            self._job_ids.append(str(job))
-        self._queued_jobs: List[Dict[str, Any]] = []
-        for qj in queued_jobs or []:
-            if isinstance(qj, dict) and qj.get("id") and qj.get("id") != job:
-                self._queued_jobs.append({
-                    "id": str(qj["id"]),
-                    "status": "queued",
-                    "gpus": list(qj["gpus"]) if qj.get("gpus") is not None else list(self._default_gpus),
-                    "est_min": qj.get("est_min"),
-                    "artifact_dir": qj.get("artifact_dir"),
-                })
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
         self._bwin: Dict[str, List[Tuple[float, float]]] = {}
@@ -1240,7 +1013,6 @@ class EphemeralTracker:
         return remaining_seconds(started_at=self.started_at, max_hours=max_hours, now=now)
 
     def add_stop_hook(self, fn: Callable[[], None]) -> None:
-        """登记一个远程 stop 回调（每路在跑子进程一个，#684）；收到看板 stop 时逐个调用。"""
         with self._hook_lock:
             self._stop_hooks = self._stop_hooks + (fn,)
 
@@ -1248,28 +1020,16 @@ class EphemeralTracker:
         with self._hook_lock:
             self._stop_hooks = tuple(h for h in self._stop_hooks if h is not fn)
 
-    def _job_unlocked(self, job: Optional[_Job]) -> Optional[_Job]:
-        """调用方没指明哪一路时取最早开跑、还在跑的那一路（单路时就是唯一那条）；指明的已结束则返回 None。"""
-        if job is None:
-            return self._active[0] if self._active else None
-        return job if job in self._active else None
-
     @property
     def job_id(self) -> Optional[str]:
-        """最早开跑、还在跑的那一路的任务 id（单路时即当前任务；没有在跑的为 None）。"""
         with self._lock:
-            cur = self._job_unlocked(None)
-            return cur.id if cur is not None else None
+            return self._job.id if self._job is not None else None
 
-    def active_jobs(self) -> List[_Job]:
-        with self._lock:
-            return list(self._active)
-
-    def progress(self, current: int, total: int, line: Optional[str] = None, *, job: Optional[_Job] = None) -> None:
-        """手动更新一路任务的进度（Notebook 模式常用；不指明 job 时为最早那一路）。"""
+    def progress(self, current: int, total: int, line: Optional[str] = None) -> None:
+        """手动更新当前任务的进度（Notebook 模式常用）。"""
         now = time.time()
         with self._lock:
-            cur = self._job_unlocked(job)
+            cur = self._job
             if cur is None:
                 return
             if total > 0 and current >= 0:
@@ -1281,11 +1041,7 @@ class EphemeralTracker:
             cur.log_mtime = now
 
     def _phase_unlocked(self) -> str:
-        """实例的阶段（#684）：有一路在 running 就是 running，否则取最早那一路的阶段；没有在跑的取实例自己的（交棒、保修）。"""
-        if not self._active:
-            return self._phase
-        phs = [j.phase for j in self._active]
-        return "running" if "running" in phs else phs[0]
+        return self._job.phase if self._job is not None else self._phase
 
     @property
     def phase(self) -> str:
@@ -1293,23 +1049,20 @@ class EphemeralTracker:
         with self._lock:
             return self._phase_unlocked()
 
-    def set_phase(self, phase: str, *, push: bool = False, job: Optional[_Job] = None) -> str:
-        """动态切换运行阶段（Notebook 或自定义脚本常用）：指明 job 时只切那一路，否则切实例与所有在跑的路；push=True 时立即触发一次在线心跳。"""
+    def set_phase(self, phase: str, *, push: bool = False) -> str:
+        """动态切换运行阶段（Notebook 或自定义脚本常用）；push=True 时立即触发一次在线心跳。"""
         norm = normalize_phase(phase, allow_none=False)
         assert norm is not None
         with self._lock:
-            if job is None:
-                self._phase = norm
-                for jb in self._active:
-                    jb.switch_phase(norm)
-            elif job in self._active:
-                job.switch_phase(norm)
+            self._phase = norm
+            if self._job is not None:
+                self._job.switch_phase(norm)
         if push and not self._finished:
             self.heartbeat()
         return norm
 
-    def feed_line(self, line: str, *, job: Optional[_Job] = None) -> None:
-        """解析一行子进程输出，更新那一路的 PROGRESS、PHASE 与尾行（不指明 job 时为最早那一路；没有在跑的只认 PHASE 行切实例阶段）。"""
+    def feed_line(self, line: str) -> None:
+        """解析一行日志输出，更新当前任务的 PROGRESS、PHASE 与尾行。"""
         clean = " ".join(str(line).splitlines()).strip()
         if not clean:
             return
@@ -1317,12 +1070,12 @@ class EphemeralTracker:
         pr = parse_progress(clean)
         ph = parse_phase(clean)
         with self._lock:
-            cur = self._job_unlocked(job)
+            cur = self._job
             if cur is None:
-                if ph is not None and job is None:
+                if ph is not None:
                     self._phase = ph
                 return
-            if ph is not None:                       # 先切阶段（切回 running 会清掉准备期进度），再记本行的进度：同一行带 PHASE 与 PROGRESS 时不丢（#576 审查）
+            if ph is not None:                       # 先切阶段（切回 running 会清掉准备期进度），再记本行的进度（#576）
                 cur.switch_phase(ph)
             if pr is not None:
                 cur.progress = pr
@@ -1330,13 +1083,12 @@ class EphemeralTracker:
             cur.log_mtime = now
 
     def _sample_once(self, now: Optional[float] = None, *, allow_grace: bool = False) -> None:
-        """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计各路运行期均值与峰值；finish() 后仅在失败保修期内刷新主机实时指标，任务统计始终冻结。
-        同卡多路时每路记的是整卡显存与利用率（Colab 容器里看不到进程，没法按进程拆，#684）。"""
+        """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计当前任务运行期均值与峰值；finish() 后仅在失败保修期内刷新主机实时指标，任务统计始终冻结。"""
         if self._finished and not (allow_grace and self._grace_until is not None):
             return
         ts = time.time() if now is None else float(now)
         with self._lock:
-            before = list(self._active)
+            before = self._job
         gpus = self._sampler.gpus()
         cpu_pct = self._sampler.cpu_pct()
         mem = self._sampler.mem()
@@ -1353,10 +1105,8 @@ class EphemeralTracker:
                 if g.get("util") is not None:
                     w.append((ts, float(g["util"])))
                 w[:] = [x for x in w if ts - x[0] <= BUSY_WIN_S]
-            # 采样途中开跑的那一路（采样前不在）不认这份样本；途中结束的已归档、不在 _active 里
-            for jb in self._active:
-                if not any(jb is b for b in before):
-                    continue
+            jb = self._job
+            if jb is not None and jb is before:
                 if jb.gpus:
                     gset = set(jb.gpus)
                     matched = [g for g in gpus if g.get("index") in gset]
@@ -1377,150 +1127,28 @@ class EphemeralTracker:
                     ram_now = float(mem["used_gb"])
                     jb.ram_peak = max(jb.ram_peak or 0.0, ram_now)
 
-    def _archive_unlocked(self, jb: _Job) -> None:
-        snap = jb.snapshot()
-        self._history_jobs = [dict(x) for x in self._history_jobs if x.get("id") != snap["id"]]
-        self._history_jobs.append(snap)
-        if len(self._history_jobs) > JOBS_MAX:
-            self._history_jobs = self._history_jobs[-JOBS_MAX:]
-        if snap["status"] in ("done", "failed"):
-            self._unacked[snap["id"]] = jb.gen
-        kept = {x["id"] for x in self._history_jobs}
-        self._unacked = {k: v for k, v in self._unacked.items() if k in kept}
-        self._active = [x for x in self._active if x is not jb]
-
-    def _settle_active_unlocked(self, *, ok: bool, rc: int, note: Optional[str], now: float, job: Optional[_Job] = None) -> None:
-        """任务落终态并归档的唯一入口（finish_job / finish / 失败保修共用，#578）：归档后记为“终态未确认”。
-        指明 job 时只落那一路，否则落所有还在跑的路（收尾时）。"""
-        targets = [job] if job is not None else list(self._active)
-        for jb in targets:
-            if jb not in self._active:
-                continue
-            jb.status = "done" if ok else "failed"
-            jb.rc = int(rc)
-            jb.end_ts = now
-            if note:
-                jb.last_line = str(note)[:LAST_LINE_MAX]
-                jb.log_mtime = now
-            self._archive_unlocked(jb)
-
-    def _save_session_unlocked(self) -> None:
-        if not self.session_file:
+    def _settle_active_unlocked(self, *, ok: bool, rc: int, note: Optional[str], now: float) -> None:
+        """当前任务落终态并冻结。"""
+        jb = self._job
+        if jb is None:
             return
-        _save_session_state(self.session_file, {
-            "project": self.project,
-            "host_id": self.host_id,
-            "instance_id": self.instance_id,
-            "started_at": round(self.started_at, 3),
-            "label": self.label,
-            "task_total": self.task_total,
-            "accel": self.accel,
-            "cu_rate": self.cu_rate,
-            "job_ids": self._job_ids[-JOBS_MAX:],
-        })
-
-    def plan_jobs(self, job_ids: Sequence[str], *, batch: bool = False) -> None:
-        """本进程要顺序跑这些任务时校正计划总数 N 的唯一实现（#578）。和服务端 k/N 一样按不同任务 id 计（同名重跑不算新任务）：
-        续接时取 max(会话里或显式给的 N, 之前开跑过的 id ∪ 本次 id 的个数)；超过单实例上限 JOBS_MAX 直接拒绝。单任务 run 没声明 N 时不造 N。"""
-        need = len(set(self.job_ids_before) | {str(x) for x in job_ids})
-        if need > JOBS_MAX:
-            raise ValueError("本实例已开跑 {} 条不同任务、加上本次共 {} 条，超过单实例上限 {} 条；请换新实例（release 后重开）".format(
-                len(self.job_ids_before), need, JOBS_MAX))
-        if self.task_total is not None or batch:
-            self.task_total = max(self.task_total or 0, need)
-
-    def begin_next_job(
-        self,
-        job: str,
-        *,
-        est_min: Optional[float] = None,
-        gpus: Optional[List[int]] = None,
-        artifact_dir: Optional[str] = None,
-        phase: str = "running",
-        push: bool = True,
-    ) -> _Job:
-        """在同一 host_id + instance_id 下开跑下一路任务并返回它（保留实例级 started_at 与 GPU 滑窗）。
-        在跑的已满 par 路时顶掉最早那一路（单路时即原来的“切到下一条”，看板按“同实例已切换后续任务”结转它）。"""
-        jid = str(job)
-        with self._lock:
-            pending_same = jid in self._unacked
-            if self.par > 1 and any(jb.id == jid for jb in self._active):
-                raise ValueError("任务 {} 正在这台实例上跑，不能同时再开一路同名任务".format(jid))
-        # 同名重跑：服务端一个实例内一条 id 一条记录，靠“新 start_ts 晚于上次 end_ts”认出新一次运行，前提是上一次的终态已落下。
-        # 先把上一次未确认的终态重发到看板确认；送不到就拒绝开跑，免得看板丢掉那次结果、新运行的耗时和峰值叠到旧记录上（#578）
-        if pending_same and not self._push_until_acked({jid}, allow_finished=False):
-            raise RuntimeError(
-                "任务 {} 上一次运行的终态还没送到看板（收尾预算内重发未确认），同名重跑会让看板丢掉那次结果，已拒绝开跑；"
-                "请检查看板地址与网络后重试，或换一个任务 id 再跑".format(jid)
-            )
-        with self._lock:
-            prev = next((h for h in self._history_jobs if h.get("id") == jid), None)
-        prev_ref = (prev.get("end_ts") or prev.get("start_ts")) if prev else None
-        if prev_ref is not None:
-            # 同名重跑太快：等到上次结束 RERUN_AFTER_END_S 之后再开跑，服务端才认得出这是新一次运行（见常量注释）
-            wait = float(prev_ref) + RERUN_AFTER_END_S - time.time()
-            if wait > 0.0:
-                if wait > 1.0:
-                    print("[labmon-ephemeral] 同名任务 {} 刚结束，等 {:.0f} 秒再重跑，让看板区分两次运行".format(jid, wait),
-                          file=sys.stderr, flush=True)
-                time.sleep(wait)
-        norm_phase = normalize_phase(phase, allow_none=False)
-        assert norm_phase is not None
-        now = time.time()
-        with self._lock:
-            # 开跑前按服务端单次上报上限核对（不同任务 id：之前开跑过的 + 历史 + 排队 + 这条），超了就不开跑，不让任务体在心跳被 400 拒收时照跑（#578）
-            ids = set(self._job_ids) | {h.get("id") for h in self._history_jobs} | {q.get("id") for q in self._queued_jobs} | {jid}
-            if len(ids) > JOBS_MAX:
-                raise ValueError("同一实例最多 {} 条不同任务，第 {} 条 {} 未开跑；请换新实例".format(JOBS_MAX, len(ids), jid))
-            while len(self._active) >= self.par:
-                self._active.pop(0)
-            self._gen += 1
-            if jid not in self._job_ids:
-                self._job_ids.append(jid)
-            jb = _Job(jid, gpus=list(gpus) if gpus is not None else list(self._default_gpus), est_min=est_min,
-                      artifact_dir=artifact_dir, start_ts=now, gen=self._gen, phase=norm_phase)
-            self._active.append(jb)
-            self._queued_jobs = [q for q in self._queued_jobs if q.get("id") != jid]
-            self._phase = norm_phase       # 新任务从 running 起，上一条留下的阶段（如 grace、staging）不带过来；要准备阶段就再打 PHASE 行（#576）
-            self._grace_until = None
-            self._handover_until = None
-        if push and not self._finished:
-            self.heartbeat()
-        return jb
-
-    def finish_job(
-        self,
-        *,
-        ok: bool,
-        rc: int = 0,
-        note: Optional[str] = None,
-        handover_grace: Optional[float] = None,
-        push: bool = True,
-        job: Optional[_Job] = None,
-    ) -> None:
-        """结束一路任务并归档（不指明 job 时为最早那一路），不关闭实例也不释放运行时，立即在线上报；没有别的路在跑时进入交棒待命。"""
-        now = time.time()
-        hgrace = None if handover_grace is None else min(HANDOVER_MAX_S, _validate_nonneg_seconds(handover_grace, "handover_grace"))
-        with self._lock:
-            cur = self._job_unlocked(job)
-            if cur is not None:
-                self._settle_active_unlocked(ok=ok, rc=rc, note=note, now=now, job=cur)
-            self._grace_until = None
-            self._handover_until = round(now + hgrace, 3) if (hgrace is not None and hgrace > 0.0) else None
-        if push and not self._finished:
-            self.heartbeat()
+        jb.status = "done" if ok else "failed"
+        jb.rc = int(rc)
+        jb.end_ts = now
+        if note:
+            jb.last_line = str(note)[:LAST_LINE_MAX]
+            jb.log_mtime = now
+        self._settled_job = jb.snapshot()
+        self._job = None
 
     def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
-        return self._build_payload_acks(closing=closing)[0]
-
-    def _build_payload_acks(self, *, closing: bool = False) -> Tuple[Dict[str, Any], Dict[str, int]]:
-        """组一份心跳载荷，并返回其中带着的“终态未确认”任务 {id: 代次}，推送拿到 200 后据此确认（#578）。"""
+        """构造单任务心跳载荷。"""
         now = time.time()
         if not closing:
             need_sample = False
             in_grace = False
             with self._lock:
-                in_grace = self._grace_until is not None and not self._active
+                in_grace = self._grace_until is not None and self._job is None
                 if in_grace or self._last_sample_t is None or (now - self._last_sample_t) >= min(2.0, self.sample_interval / 2.0):
                     need_sample = True
             if need_sample:
@@ -1539,26 +1167,15 @@ class EphemeralTracker:
                 gpus.append(item)
             cpu_pct = self._last_cpu_pct
             mem = dict(self._last_mem) if self._last_mem is not None else None
-            active_snaps = [jb.snapshot() for jb in self._active]
-            active_ids = {x["id"] for x in active_snaps}
-            jobs_list: List[Dict[str, Any]] = [
-                dict(j) for j in self._history_jobs if j.get("id") and j.get("id") not in active_ids
-            ]
-            jobs_list.extend(active_snaps)
-            seen_ids = {j["id"] for j in jobs_list}
-            for qj in self._queued_jobs:
-                qid = qj.get("id")
-                if qid and qid not in seen_ids:
-                    seen_ids.add(qid)
-                    jobs_list.append(dict(qj))
+            jobs_list: List[Dict[str, Any]] = []
+            if self._job is not None:
+                jobs_list.append(self._job.snapshot())
+            elif self._settled_job is not None:
+                jobs_list.append(dict(self._settled_job))
             has_running = any(j.get("status") == "running" for j in jobs_list)
             has_failed = any(j.get("status") == "failed" for j in jobs_list)
             grace_until = self._grace_until if (not closing and has_failed and not has_running) else None
-            handover_until = self._handover_until if (not closing and grace_until is None and not has_running) else None
-            merge_jobs = self.merge_jobs
-            task_total = self.task_total
             phase = self._phase_unlocked() if not closing else None
-            acks = {jid: g for jid, g in self._unacked.items() if jid not in active_ids}
         payload: Dict[str, Any] = {
             "project": self.project,
             "host_id": self.host_id,
@@ -1578,23 +1195,16 @@ class EphemeralTracker:
         }
         if phase is not None:
             payload["phase"] = phase
-        if merge_jobs:
-            payload["merge_jobs"] = True
-        if task_total is not None:
-            payload["task_total"] = task_total
-        payload["par"] = self.par          # 顺序也报 1：同实例先 --par 2 --keep-vm 再接顺序批次时，看板按这次的路数算（#684 审查）
         if grace_until is not None:
             payload["grace_until"] = round(grace_until, 3)
-        if handover_until is not None:
-            payload["handover_until"] = round(handover_until, 3)
         if closing:
             payload["released"] = bool(self._released)
             if self._release_reason:
                 payload["release_reason"] = self._release_reason
         if self.cu_rate is not None:
             payload["cu_rate"] = self.cu_rate
-        _fit_payload(payload, active_ids=active_ids, unacked=set(acks), merged=merge_jobs)
-        return payload, acks
+        _fit_payload(payload)
+        return payload
 
     @staticmethod
     def _inspect_poster(fn: Any) -> Tuple[bool, bool]:
@@ -1665,8 +1275,8 @@ class EphemeralTracker:
         return self._consec_fail >= DEGRADED_FAIL_STREAK or (not self._ever_ok and self._consec_fail >= 1)
 
     def heartbeat(self, *, within: Optional[float] = None, allow_finished: bool = False) -> Tuple[int, Dict[str, Any]]:
-        """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、run / batch / attach 的立即上报（阶段切换、换任务、
-        单条结束）、失败保修期、重发到确认与 colab relay 主循环都走这里。
+        """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、track / attach 的立即上报（阶段切换、
+        失败保修期）与 colab relay 主循环都走这里。
 
         墙钟预算契约只在这里定（push_once 照办）：
         - 发送预算 B = push_timeout × 入口数（主备入口各轮得到一次）。从调用开始算，等锁用掉的从 B 里扣；
@@ -1703,7 +1313,6 @@ class EphemeralTracker:
             lock_cap = self.degraded_lock_wait if degraded_pre else self.finish_lock_wait
             lock_wait = min(lock_cap, max(0.0, deadline - time.monotonic()))
             if not self._push_lock.acquire(timeout=lock_wait):
-                _clear_session_state(self.session_file)
                 print(
                     "[labmon-ephemeral] 终态上报已降级跳过：在途心跳超时未返回，直接继续收尾",
                     file=sys.stderr,
@@ -1733,7 +1342,7 @@ class EphemeralTracker:
                     time.monotonic() + self.degraded_budget
                 )
             build_t0 = time.monotonic()
-            payload, acks = self._build_payload_acks(closing=closing)
+            payload = self.build_payload(closing=closing)
             if not closing:                             # 同步采样不算发送预算（等锁已用的仍扣），再按调用方截止封顶
                 deadline = start_mono + net_budget + (time.monotonic() - build_t0)
                 if until is not None:
@@ -1770,10 +1379,6 @@ class EphemeralTracker:
                             print("[labmon-ephemeral] {} 看板已收到心跳（project={}，host_id={}，instance_id={}）".format(
                                 ONLINE_MARK, self.project, self.host_id, self.instance_id), file=sys.stderr, flush=True)
                         self._ever_ok = True
-                        with self._lock:              # 终态已上报：只认这份载荷里带的那一代，期间同名重跑的新终态不被误确认
-                            for jid, g in acks.items():
-                                if self._unacked.get(jid) == g:
-                                    del self._unacked[jid]
                         for w in body.get("warnings") or []:
                             if w not in self._warned:
                                 self._warned.add(w)
@@ -1824,9 +1429,6 @@ class EphemeralTracker:
                         flush=True,
                     )
         finally:
-            if closing:
-                # 任何发出 closing=True 的路径统一清理本地交棒会话文件，防已关闭 instance_id 被后续进程续接导致静默吞心跳
-                _clear_session_state(self.session_file)
             self._push_lock.release()
         if trigger_stop:
             print("[labmon-ephemeral] 收到看板远程停止指令，正在优雅终止并准备释放运行时…", file=sys.stderr, flush=True)
@@ -1935,66 +1537,15 @@ class EphemeralTracker:
             rel_reason = "失败保修期满自动释放（--fail-grace）"
             do_unassign = True
 
-        if (not do_unassign) and self.keep_vm:
-            now_end = time.time()
-            with self._lock:
-                self._grace_until = None
-                self._handover_until = round(now_end + self.handover_grace, 3) if self.handover_grace > 0.0 else None
-                self._released = False
-                self._release_reason = None
-                self._save_session_unlocked()
-            self._push_handover()
-            if self.stop_requested:
-                self._release_on_remote_stop()
-                return
-            print("[labmon-ephemeral] 失败保修期已接管，保持在线交棒待命（--keep-vm），跳过自动释放", file=sys.stderr, flush=True)
-            return
-
         with self._lock:
             self._grace_until = None
-            self._handover_until = None
             self._released = True
             self._release_reason = rel_reason
         self.push_once(closing=True)
         if do_unassign:
-            _clear_session_state(self.session_file)
             self._release()
         else:
             print("[labmon-ephemeral] 失败保修期已接管，跳过自动释放，保留实例", file=sys.stderr, flush=True)
-
-    def _push_until_acked(self, ids: Optional[set] = None, *, allow_finished: bool = True) -> bool:
-        """在收尾预算内（持续失联时用降级预算）重发在线心跳，直到这些任务（缺省全部）的终态都被看板确认的唯一实现（#578）。
-        交棒最后一跳与同名重跑前都用它；至少发一跳。返回是否都已确认。"""
-        deadline = time.monotonic() + (self.degraded_budget if self._is_degraded() else self.finish_budget)
-        attempt = 0
-        while True:
-            code, body = self.heartbeat(within=deadline - time.monotonic(), allow_finished=allow_finished)
-            with self._lock:
-                pending = set(self._unacked) if ids is None else (ids & set(self._unacked))
-            if code == 200 and not pending:
-                return True
-            if self.stop_requested or self._is_non_retryable_4xx(code, body):
-                return not pending
-            attempt += 1
-            pause = min(FINISH_BACKOFF_S * attempt, deadline - time.monotonic() - 0.1)
-            if pause <= 0.0:
-                return not pending
-            time.sleep(pause)
-
-    def _push_handover(self) -> None:
-        """进程收尾、实例留着交棒（--keep-vm）时的最后一跳：没送到看板就会把刚结束的任务当成失联结转 failed，所以重发到确认。"""
-        self._push_until_acked()
-
-    def _release_on_remote_stop(self) -> None:
-        """交棒待命心跳才第一次带回远程 stop（--keep-vm）：补发 closing=True、released=True，清会话并释放实例（#578 审查）。"""
-        with self._lock:
-            self._grace_until = None
-            self._handover_until = None
-            self._released = True
-            self._release_reason = "看板远程停止并释放"
-        self.push_once(closing=True)
-        _clear_session_state(self.session_file)
-        self._release()
 
     def finish(
         self,
@@ -2008,30 +1559,6 @@ class EphemeralTracker:
         eff_note = note if note is not None else self.stop_reason
         if (not ok) and self.fail_grace > 0.0 and not self.stop_requested:
             self._finish_fail_grace(rc=rc, eff_note=eff_note)
-            return
-        if self.keep_vm and not self.stop_requested:
-            now = time.time()
-            with self._lock:
-                self._finished = True
-                self._settle_active_unlocked(ok=ok, rc=rc, note=eff_note, now=now)
-                self._grace_until = None
-                self._handover_until = round(now + self.handover_grace, 3) if self.handover_grace > 0.0 else None
-                self._released = False
-                self._release_reason = None
-                self._save_session_unlocked()
-            self._push_handover()
-            if self._thread and self._thread.is_alive():
-                self._thread.join(timeout=0.2)
-            if self.stop_requested:                  # 交棒心跳才带回远程 stop：转入关闭并释放，不留着空烧
-                self._release_on_remote_stop()
-                return
-            g_str = _fmt_delay_s(self.handover_grace)
-            print(
-                "[labmon-ephemeral] 任务已结束（rc={}），已启用 --keep-vm 保持实例在线交棒待命（宽限 {} 秒，不释放实例；"
-                "同 host_id={} 可直接续跑后续任务，或运行 release 收尾释放）".format(int(rc), g_str, self.host_id),
-                file=sys.stderr,
-                flush=True,
-            )
             return
         if self.stop_requested:
             rel_reason = "看板远程停止并释放"
@@ -2052,14 +1579,12 @@ class EphemeralTracker:
             self._finished = True
             self._settle_active_unlocked(ok=ok, rc=rc, note=eff_note, now=time.time())
             self._grace_until = None
-            self._handover_until = None
             self._released = True
             self._release_reason = rel_reason
         # _push_lock 在防阻塞预算内等待在途普通心跳返回后，再发送最终 closing=True 状态
         self.push_once(closing=True)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=0.2)
-        _clear_session_state(self.session_file)
         if self.stop_requested:
             self._release()
         elif self.unassign:
@@ -2104,17 +1629,12 @@ def track(
     unassign_delay: float = 0.0,
     fail_grace: float = 0.0,
     phase: Optional[str] = None,
-    keep_vm: bool = False,
-    handover_grace: float = DEFAULT_HANDOVER_GRACE,
-    merge_jobs: bool = False,
-    task_total: Optional[int] = None,
-    session_file: Optional[str] = None,
     started_at: Optional[float] = None,
     accel: Optional[str] = None,
     cu_rate: Optional[float] = None,
     poster=None,
 ):
-    """Notebook 上下文管理器：自动启动后台心跳并在退出或异常时上报终态。"""
+    """Notebook 单任务上下文管理器：自动启动后台心跳并在退出或异常时上报终态。"""
     tr = EphemeralTracker(
         url=resolve_urls(url),
         token=resolve_token(token),
@@ -2136,11 +1656,6 @@ def track(
         unassign_delay=unassign_delay,
         fail_grace=fail_grace,
         phase=phase,
-        keep_vm=keep_vm,
-        handover_grace=handover_grace,
-        merge_jobs=merge_jobs,
-        task_total=task_total,
-        session_file=session_file,
         started_at=started_at,
         accel=accel,
         cu_rate=cu_rate,
@@ -2154,658 +1669,6 @@ def track(
         raise
     else:
         tr.finish(ok=True, rc=0)
-
-
-class EphemeralSession:
-    """同一 host_id / instance_id 上顺序运行多条任务的上下文会话（Notebook/Python 模式，#578）。"""
-
-    def __init__(self, tracker: EphemeralTracker) -> None:
-        self.tracker = tracker
-        # 按任务 id 记最终结果（与看板 k/N 同口径）：失败后同名重试成功就不再算失败
-        self._failed_ids: set = set()
-
-    @property
-    def stop_requested(self) -> bool:
-        return self.tracker.stop_requested
-
-    @contextlib.contextmanager
-    def job(
-        self,
-        job_id: str,
-        *,
-        est_min: Optional[float] = None,
-        gpus: Optional[List[int]] = None,
-        artifact_dir: Optional[str] = None,
-    ):
-        self.tracker.begin_next_job(job_id, est_min=est_min, gpus=gpus, artifact_dir=artifact_dir, push=True)
-        try:
-            yield self.tracker
-        except BaseException as exc:
-            self._failed_ids.add(str(job_id))
-            self.tracker.finish_job(
-                ok=False,
-                rc=1,
-                note="{}: {}".format(type(exc).__name__, exc),
-                handover_grace=self.tracker.handover_grace,
-                push=True,
-            )
-            raise
-        else:
-            self._failed_ids.discard(str(job_id))
-            self.tracker.finish_job(
-                ok=True,
-                rc=0,
-                handover_grace=self.tracker.handover_grace,
-                push=True,
-            )
-
-
-@contextlib.contextmanager
-def session(
-    *,
-    project: str,
-    url: Optional[Union[str, Sequence[str]]] = None,
-    token: Optional[str] = None,
-    host_id: Optional[str] = None,
-    instance_id: Optional[str] = None,
-    label: Optional[str] = None,
-    gpus: Optional[List[int]] = None,
-    interval: float = DEFAULT_INTERVAL,
-    ttl_s: int = DEFAULT_TTL,
-    drive_root: Optional[str] = None,
-    local_paths: Optional[List[str]] = None,
-    allow_unmounted: bool = False,
-    ca: Optional[str] = None,
-    unassign: bool = False,
-    unassign_delay: float = 0.0,
-    fail_grace: float = 0.0,
-    keep_vm: bool = False,
-    handover_grace: float = DEFAULT_HANDOVER_GRACE,
-    task_total: Optional[int] = None,
-    queued_jobs: Optional[List[Dict[str, Any]]] = None,
-    started_at: Optional[float] = None,
-    accel: Optional[str] = None,
-    cu_rate: Optional[float] = None,
-    poster=None,
-):
-    """Notebook 多任务会话上下文：全程保持单一 host_id 心跳，交棒期不掉线，退出块统一释放。"""
-    tr = EphemeralTracker(
-        url=resolve_urls(url),
-        token=resolve_token(token),
-        project=project,
-        job=None,
-        host_id=host_id,
-        instance_id=instance_id,
-        label=label,
-        gpus=gpus,
-        interval=interval,
-        ttl_s=ttl_s,
-        drive_root=drive_root,
-        local_paths=local_paths,
-        allow_unmounted=allow_unmounted,
-        ca=resolve_ca(ca),
-        unassign=unassign,
-        unassign_delay=unassign_delay,
-        fail_grace=fail_grace,
-        keep_vm=keep_vm,
-        handover_grace=handover_grace,
-        merge_jobs=True,                # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
-        task_total=task_total,
-        queued_jobs=queued_jobs,
-        started_at=started_at,
-        accel=accel,
-        cu_rate=cu_rate,
-        poster=poster,
-    )
-    sess = EphemeralSession(tr)
-    tr.start()
-    try:
-        yield sess
-    except BaseException as exc:
-        tr.finish(ok=False, rc=1, note="{}: {}".format(type(exc).__name__, exc))
-        raise
-    else:
-        tr.finish(ok=(not sess._failed_ids), rc=(1 if sess._failed_ids else 0))
-
-
-class _SignalRelay:
-    """本地 SIGINT/SIGTERM 的唯一中转（run 与 batch 共用，#578）：整段只装一次处理器。
-    有在跑子进程时转给它们（batch --par 时每路一个，全部转，#684；子进程刚起、心跳还在起步时到的信号也一样）；进了统一收尾就改为取消自动释放（宽限期 Ctrl+C 跳过释放）；
-    其余时刻（任务之间）只记下，由批次循环在开下一条前检查。处理器本身不拿锁（信号在主线程任意字节码之间到达），子进程终止函数用可重入锁。"""
-
-    def __init__(self, tracker: EphemeralTracker) -> None:
-        self.tracker = tracker
-        self.sig = 0
-        self.in_finish = False
-        self._targets: Tuple[Callable[[int], None], ...] = ()
-        self._reg_lock = threading.Lock()   # attach/detach 在锁里换整个元组（并行各路线程交错登记不丢）；处理器只读快照、不拿锁
-        self._prev: Optional[Tuple[Any, Any]] = None
-
-    def install(self) -> "_SignalRelay":
-        if threading.current_thread() is threading.main_thread():
-            self._prev = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
-            signal.signal(signal.SIGTERM, self._on_signal)
-            signal.signal(signal.SIGINT, self._on_signal)
-        return self
-
-    def restore(self) -> None:
-        if self._prev is not None:
-            signal.signal(signal.SIGTERM, self._prev[0])
-            signal.signal(signal.SIGINT, self._prev[1])
-            self._prev = None
-
-    def _on_signal(self, signum: int, _frame: Any) -> None:
-        self.sig = self.sig or signum
-        targets = self._targets
-        for target in targets:
-            target(signum)
-        if not targets and self.in_finish:
-            self.tracker.cancel_unassign_delay()
-
-    def attach(self, target: Callable[[int], None]) -> None:
-        """登记一个在跑子进程的终止函数；登记前已经到的信号立刻补转。"""
-        with self._reg_lock:
-            self._targets = self._targets + (target,)
-        if self.sig:
-            target(self.sig)
-
-    def detach(self, target: Optional[Callable[[int], None]] = None) -> None:
-        """注销这个子进程的终止函数；不指明时全部注销。"""
-        with self._reg_lock:
-            self._targets = () if target is None else tuple(t for t in self._targets if t is not target)
-
-    def finish(self, **kw: Any) -> None:
-        """进统一收尾：之后的本地信号只取消宽限期里的自动释放。"""
-        self.detach()
-        self.in_finish = True
-        self.tracker.finish(**kw)
-
-
-_ECHO_LOCK = threading.Lock()      # batch --par 各路线程往终端透传输出时一行一锁，行不交错（#684）
-
-
-def _exec_one_subproc(
-    cmd: List[str],
-    tracker: EphemeralTracker,
-    *,
-    relay: Optional[_SignalRelay] = None,
-    log_file: Optional[str] = None,
-    grace_s: float = DEFAULT_GRACE,
-    start_tracker: bool = False,
-    job: Optional[_Job] = None,
-    echo_prefix: str = "",
-) -> int:
-    """单条实验子进程执行核（run 与 batch 共用唯一实现，batch --par 时每路在自己的线程里各跑一个）：透传输出、捕获 PROGRESS、转发本地信号与远程 stop。
-    本地信号经 relay 转发，先登记终止函数再起心跳；收到的本地信号记在 relay.sig。不传 relay 时自己装一个、返回前还原。
-    job 指明输出记到哪一路（缺省最早那一路）；echo_prefix 加在终端透传的每行前（并行时分得清是哪一路，日志文件不加）。"""
-    if not cmd:
-        raise RuntimeError("请提供要执行的命令（在 -- 之后）")
-    own_relay = relay is None
-    rl = relay if relay is not None else _SignalRelay(tracker).install()
-    log_fh = None
-    try:
-        log_fh = open(log_file, "a", encoding="utf-8") if log_file else None
-        sub_env = dict(os.environ)
-        proj_root = (sub_env.get("LABMON_PROJ") or "").strip() or os.getcwd()
-        _load_worker_pure().apply_task_env(
-            sub_env,
-            proj_root,
-            tracker.drive_root,
-            case_insensitive=(os.name == "nt"),
-        )
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                env=sub_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",          # 实验输出夹着非法字节时照常透传，不让监控本身出错（#684 审查）
-                bufsize=1,
-                start_new_session=(os.name == "posix"),
-            )
-        except OSError as e:
-            # 命令不存在或没有执行权限：按任务失败（127/126）交回调用方，走统一收尾（finish / --continue-on-fail / 失败保修 / 释放），
-            # 不让异常跳过收尾把实例留着空烧（#578 审查）
-            msg = "命令启动失败：{}".format(e)
-            print("[labmon-ephemeral] " + echo_prefix + msg, file=sys.stderr, flush=True)
-            tracker.feed_line(msg, job=job)
-            if log_fh:
-                log_fh.write(msg + "\n")
-            return 126 if isinstance(e, PermissionError) else 127
-
-        sig_caught = [0]
-        stop_deadline: List[Optional[float]] = [None]
-        grace_timer: List[Optional[threading.Timer]] = [None]
-        stop_lock = threading.RLock()      # 主线程的信号处理器可能在主线程持锁时重入
-
-        def _pgroup_alive() -> bool:
-            try:
-                os.killpg(proc.pid, 0)
-                return True
-            except ProcessLookupError:
-                return False
-            except OSError:
-                return False
-
-        def _kill_proc() -> None:
-            if os.name == "posix":
-                # shell 包装（bash -c）先被 SIGTERM 退出时，子进程仍可能存活在同一进程组并持有 stdout 管道，
-                # 不能因 proc.poll() 非空就跳过 SIGKILL（#706 审查 P1）
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    if proc.poll() is None:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                return
-            if proc.poll() is not None:
-                return
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        def _wait_pgroup_and_kill() -> None:
-            """POSIX 下 shell 已先退出但进程组仍有子进程（如输出重定向后正在写 checkpoint）时，
-            等满剩余宽限期或直到进程组自然退出后再发 SIGKILL（#706 复审 P1）。"""
-            if os.name != "posix" or not _pgroup_alive():
-                return
-            dl = stop_deadline[0]
-            if dl is None:
-                dl = time.monotonic() + max(0.05, float(grace_s))
-            while _pgroup_alive():
-                rem = dl - time.monotonic()
-                if rem <= 0.0:
-                    _kill_proc()
-                    break
-                time.sleep(min(0.05, rem))
-
-        def _trigger_stop(signum: int) -> None:
-            with stop_lock:
-                sig_caught[0] = signum
-                alive = proc.poll() is None
-                signaled = False
-                if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        signaled = True
-                    except OSError:
-                        if alive:
-                            try:
-                                proc.terminate()
-                                signaled = True
-                            except OSError:
-                                pass
-                elif alive:
-                    try:
-                        proc.terminate()
-                        signaled = True
-                    except OSError:
-                        pass
-                if signaled and grace_timer[0] is None:
-                    eff_g = max(0.05, float(grace_s))
-                    stop_deadline[0] = time.monotonic() + eff_g
-                    tm = threading.Timer(eff_g, _kill_proc)
-                    tm.daemon = True
-                    tm.start()
-                    grace_timer[0] = tm
-
-        def _remote_stop() -> None:
-            _trigger_stop(signal.SIGTERM)
-
-        tracker.add_stop_hook(_remote_stop)
-        try:
-            rl.attach(_trigger_stop)
-            if start_tracker:
-                tracker.start()
-            if tracker.stop_requested:
-                _trigger_stop(signal.SIGTERM)
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                with _ECHO_LOCK:
-                    sys.stdout.write(echo_prefix + line if echo_prefix else line)
-                    sys.stdout.flush()
-                if log_fh is not None:
-                    log_fh.write(line)
-                    log_fh.flush()
-                tracker.feed_line(line, job=job)
-            try:
-                rc = proc.wait(timeout=grace_s if sig_caught[0] else None)
-            except subprocess.TimeoutExpired:
-                _kill_proc()
-                rc = proc.wait()
-        except KeyboardInterrupt:          # 非主线程或处理器没装上时的兜底
-            rl.sig = rl.sig or signal.SIGINT
-            _trigger_stop(signal.SIGINT)
-            try:
-                rc = proc.wait(timeout=grace_s)
-            except subprocess.TimeoutExpired:
-                _kill_proc()
-                rc = proc.wait()
-        finally:
-            if proc.poll() is None:
-                # 监控本身出错（日志写不进去等）时异常照常往上抛，但先停下并回收子进程：
-                # 否则调用方按这路已结束收尾或补位，原进程还占着卡（#684 审查）
-                _trigger_stop(signal.SIGTERM)
-                try:
-                    proc.wait(timeout=grace_s)
-                except subprocess.TimeoutExpired:
-                    _kill_proc()
-                    proc.wait()
-            elif sig_caught[0] and os.name == "posix":
-                _wait_pgroup_and_kill()
-            rl.detach(_trigger_stop)
-            tracker.remove_stop_hook(_remote_stop)
-            if grace_timer[0] is not None:
-                grace_timer[0].cancel()
-            if proc.stdout is not None:
-                proc.stdout.close()
-    finally:
-        if log_fh is not None:
-            log_fh.close()
-        if own_relay:
-            rl.restore()
-
-    if rc < 0:
-        rc = 128 + abs(rc)
-    return rc
-
-
-def run_command_wrapped(
-    cmd: List[str],
-    tracker: EphemeralTracker,
-    *,
-    log_file: Optional[str] = None,
-    grace_s: float = DEFAULT_GRACE,
-) -> int:
-    """运行实验子进程，实时透传输出、捕获 PROGRESS，并在收到 SIGTERM 或看板远程停止时透传并等待子进程回写 checkpoint。"""
-    relay = _SignalRelay(tracker).install()
-    try:
-        rc = _exec_one_subproc(cmd, tracker, relay=relay, log_file=log_file, grace_s=grace_s, start_tracker=True)
-        relay.finish(ok=(rc == 0), rc=rc)
-    finally:
-        relay.restore()
-    return rc
-
-
-_WORST_TS = 9999999999.999
-
-
-def check_batch_payload(tasks: Sequence[Dict[str, Any]], tracker: EphemeralTracker) -> None:
-    """batch 启动前的唯一校验（#578）：校正计划总数 N（续接时取 max(N, 之前已开跑数 + 本批条数)），并行路数 par 不超过本批条数（#684），
-    再按最坏情况估算载荷：本批每条都已结束（终态未确认前绝不裁）且在跑的 par 路与最新一条终态带满末行，超 PUSH_MAX_BYTES 就不启动。
-    这样运行中 _fit_payload 只删排队声明与已确认的终态就一定放得下，不必先跑实验再在心跳里发现超限。"""
-    if not tasks:
-        raise RuntimeError("顺序任务列表不能为空")
-    if len(tasks) > JOBS_MAX:
-        raise ValueError("顺序任务总数 {} 超过服务端单实例上限 {} 条".format(len(tasks), JOBS_MAX))
-    tracker.plan_jobs([str(t["id"]) for t in tasks], batch=True)
-    tracker.par = max(1, min(tracker.par, len(tasks)))
-    tracker.merge_jobs = True      # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
-    payload = tracker.build_payload(closing=True)
-    payload["gpus"] = [dict(g, m10=100.0, h1=100.0, cov=86400) for g in tracker._sampler.gpus()]
-    first_dir = next((jb.artifact_dir for jb in tracker.active_jobs()), None)
-    payload["jobs"] = [
-        {
-            "id": str(t["id"]), "status": "failed",
-            "gpus": list(t["gpus"]) if t.get("gpus") is not None else list(tracker._default_gpus),
-            "start_ts": _WORST_TS, "end_ts": _WORST_TS, "rc": -2147483648, "est_min": t.get("est_min"),
-            "progress": None, "last_line": None, "log_mtime": _WORST_TS,
-            "artifact_dir": t.get("artifact_dir") or first_dir,
-            "util_mean": 100.0, "vram_peak": 9999999.9, "ram_peak": 99999.99, "phase": "provisioning",
-        }
-        for t in tasks
-    ]
-    full_text = _payload_bytes({"last_line": "字" * LAST_LINE_MAX, "progress": [2 ** 31, 2 ** 31]})
-    est = _payload_bytes(payload) + (tracker.par + 1) * full_text
-    if est > PUSH_MAX_BYTES:
-        raise ValueError(
-            "本批 {} 条任务的心跳载荷最坏约 {} KiB，超过看板单次上限 {} KiB：请缩短任务 id 与产物目录，或拆成几批".format(
-                len(tasks), est // 1024 + 1, PUSH_MAX_BYTES // 1024
-            )
-        )
-
-
-def _task_log(task: Dict[str, Any], idx: int, log_dir: Optional[str]) -> Optional[str]:
-    """batch 每条任务的本地日志路径：条目自己写的优先，否则 --log-dir 下 <序号>_<任务 id>.log。"""
-    t_log = task.get("log_file")
-    if not t_log and log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-        safe_j = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task["id"])).strip("._") or "job"
-        t_log = os.path.join(log_dir, "{:03d}_{}.log".format(idx + 1, safe_j))   # 带序号：非 ASCII 或含 / 的不同 id 不撞同一文件
-    return t_log
-
-
-def _batch_release_reason(tracker: EphemeralTracker, *, kind: str, done: int, failed: int, total: int) -> Optional[str]:
-    """batch 整批结束、没写 --keep-vm / --unassign 时上报的结束原因（串行与并行共用）。"""
-    if tracker.keep_vm or tracker.unassign:
-        return None
-    if failed == 0 and done == total:
-        return "{}批次全部完成（{}/{}）".format(kind, done, total)
-    return "{}批次结束（完成 {}/{}，失败 {}）".format(kind, done, total, failed)
-
-
-def _run_batch_par(
-    tasks: Sequence[Dict[str, Any]],
-    tracker: EphemeralTracker,
-    *,
-    grace_s: float = DEFAULT_GRACE,
-    continue_on_fail: bool = False,
-    log_dir: Optional[str] = None,
-) -> int:
-    """batch --par N（#684；执行器范围已冻结，#690 C1 / #706：不再新增依赖/准入等第二套调度逻辑）：
-    同一 host_id/instance_id 下最多 N 路同时跑，按清单顺序空出一路补一条；每路一个线程跑 _exec_one_subproc。
-    一路失败且没写 --continue-on-fail、收到远程 stop 或本地信号时不再补位：信号与远程 stop 已转给所有在跑的路，
-    其余路跑完（或被停下）后才统一收尾一次（--unassign / --fail-grace / --keep-vm 只在最后一路结束后触发）。"""
-    par = tracker.par
-    total = len(tasks)
-    pending = list(enumerate(tasks))
-    results: "queue.Queue[Tuple[_Job, int]]" = queue.Queue()
-    running: Dict[int, threading.Thread] = {}
-    first_fail_rc = 0
-    done_cnt = 0
-    failed_cnt = 0
-    stop_launch = False
-    relay = _SignalRelay(tracker).install()
-
-    def _halt_rc() -> int:
-        if tracker.stop_requested:
-            return 143
-        if relay.sig:
-            return 128 + abs(relay.sig)
-        return 0
-
-    def _begin(idx: int, task: Dict[str, Any], *, push: bool) -> _Job:
-        pre = tracker.active_jobs()
-        if idx == 0 and pre and pre[0].id == str(task["id"]):
-            return pre[0]                      # 构造 tracker 时已带首条（main 与旧调用方式），沿用
-        return tracker.begin_next_job(str(task["id"]), est_min=task.get("est_min"), gpus=task.get("gpus"),
-                                      artifact_dir=task.get("artifact_dir"), phase=tracker.phase if idx < par else "running",
-                                      push=push)
-
-    def _launch(idx: int, task: Dict[str, Any], jb: _Job) -> None:
-        jid = str(task["id"])
-
-        def body() -> None:
-            rc = 1
-            try:
-                rc = _exec_one_subproc(list(task["cmd"]), tracker, relay=relay, log_file=_task_log(task, idx, log_dir),
-                                       grace_s=grace_s, job=jb, echo_prefix="[{}] ".format(jid))
-            except BaseException as exc:  # noqa: BLE001  一路出错按失败交回，不让线程悄悄死掉、主线程永远等
-                print("[labmon-ephemeral] [{}] 执行出错：{}".format(jid, exc), file=sys.stderr, flush=True)
-            finally:
-                results.put((jb, rc))
-
-        th = threading.Thread(target=body, name="labmon-ephemeral-par-{}".format(idx + 1), daemon=True)
-        running[id(jb)] = th
-        th.start()
-
-    try:
-        first_wave = []
-        while pending and len(first_wave) < par:
-            idx, task = pending.pop(0)
-            first_wave.append((idx, task, _begin(idx, task, push=False)))   # 首轮几路一起进第一跳心跳
-        if tracker._thread is None:
-            tracker.start()
-        for idx, task, jb in first_wave:
-            _launch(idx, task, jb)
-        while running:
-            try:
-                jb, rc = results.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            th = running.pop(id(jb), None)
-            if th is not None:
-                th.join()
-            if rc == 0:
-                done_cnt += 1
-            else:
-                failed_cnt += 1
-                if first_fail_rc == 0:
-                    first_fail_rc = rc
-                if not continue_on_fail:
-                    stop_launch = True
-            if _halt_rc():
-                stop_launch = True
-            if not running and (stop_launch or not pending):
-                tracker.finish_job(job=jb, ok=(rc == 0), rc=rc, push=False)     # 最后一路：下面统一收尾
-                break
-            tracker.finish_job(job=jb, ok=(rc == 0), rc=rc, handover_grace=tracker.handover_grace, push=True)
-            while not stop_launch and pending and len(running) < par:
-                if _halt_rc():
-                    stop_launch = True
-                    break
-                idx, task = pending.pop(0)
-                _launch(idx, task, _begin(idx, task, push=True))
-        halt = _halt_rc()
-        if halt:
-            final_rc = first_fail_rc or halt
-            relay.finish(ok=False, rc=final_rc)
-            return final_rc
-        final_rc = first_fail_rc if failed_cnt else 0
-        relay.finish(ok=(failed_cnt == 0), rc=final_rc,
-                     release_reason=_batch_release_reason(tracker, kind="并行", done=done_cnt, failed=failed_cnt, total=total))
-        return final_rc
-    except KeyboardInterrupt:                     # 非主线程或处理器没装上时的兜底：转给所有在跑的路，等它们退出再收尾
-        relay.sig = relay.sig or signal.SIGINT
-        for target in relay._targets:
-            target(signal.SIGINT)
-        deadline = time.monotonic() + max(1.0, float(grace_s) + 5.0)
-        for th in list(running.values()):
-            th.join(timeout=max(0.0, deadline - time.monotonic()))
-        relay.finish(ok=False, rc=130)
-        return 130
-    finally:
-        relay.restore()
-
-
-def run_batch_wrapped(
-    tasks: Sequence[Dict[str, Any]],
-    tracker: EphemeralTracker,
-    *,
-    grace_s: float = DEFAULT_GRACE,
-    continue_on_fail: bool = False,
-    log_dir: Optional[str] = None,
-) -> int:
-    """同一 host_id/instance_id 下按清单顺序执行多条实验命令，任务交棒全程保活不掉线，全部结束/中止/远程 stop/本地中断时统一收尾。
-    tracker.par > 1（batch --par，#684）时交给 _run_batch_par 同时跑几路。
-    执行器范围已冻结（#690 C1 / #706）：不在此处新增依赖、准入、临时指令或推演等第二套调度逻辑。"""
-    check_batch_payload(tasks, tracker)
-    if tracker.par > 1:
-        return _run_batch_par(tasks, tracker, grace_s=grace_s, continue_on_fail=continue_on_fail, log_dir=log_dir)
-    total = len(tasks)
-    first_fail_rc = 0
-    done_cnt = 0
-    failed_cnt = 0
-    relay = _SignalRelay(tracker).install()
-
-    def _halt_rc() -> int:
-        """任务之间要不要停：远程 stop 优先，其次本地信号；0 表示接着跑。"""
-        if tracker.stop_requested:
-            return 143
-        if relay.sig:
-            return 128 + abs(relay.sig)
-        return 0
-
-    try:
-        for idx, task in enumerate(tasks):
-            halt = _halt_rc()
-            if halt:
-                relay.finish(ok=False, rc=halt)
-                return halt
-            jid = str(task["id"])
-            cmd = list(task["cmd"])
-            t_log = _task_log(task, idx, log_dir)
-            if idx > 0:
-                tracker.begin_next_job(
-                    jid,
-                    est_min=task.get("est_min"),
-                    gpus=task.get("gpus"),
-                    artifact_dir=task.get("artifact_dir"),
-                    push=True,
-                )
-                halt = _halt_rc()
-                if halt:
-                    relay.finish(ok=False, rc=halt)
-                    return halt
-            rc = _exec_one_subproc(
-                cmd,
-                tracker,
-                relay=relay,
-                log_file=t_log,
-                grace_s=grace_s,
-                start_tracker=(tracker._thread is None),   # 首条启动失败时心跳还没起：交给下一条起，免得整批没有心跳（#578 审查）
-            )
-            if rc == 0:
-                done_cnt += 1
-            else:
-                failed_cnt += 1
-                if first_fail_rc == 0:
-                    first_fail_rc = rc
-            if tracker.stop_requested:
-                relay.finish(ok=False, rc=(rc or 143))
-                return rc or 143
-            # 收到本地 SIGINT/SIGTERM 时无视 --continue-on-fail 立刻终止整批，沿用 run 的 finish / fail_grace 语义
-            if relay.sig:
-                sig_rc = rc if rc != 0 else (128 + abs(relay.sig))
-                relay.finish(ok=False, rc=sig_rc)
-                return sig_rc
-            is_last = (idx == total - 1)
-            if rc != 0 and not continue_on_fail:
-                relay.finish(ok=False, rc=rc)
-                return rc
-            if not is_last:
-                tracker.finish_job(ok=(rc == 0), rc=rc, handover_grace=tracker.handover_grace, push=True)
-            else:
-                all_ok = (failed_cnt == 0)
-                final_rc = 0 if all_ok else first_fail_rc
-                rel = _batch_release_reason(tracker, kind="顺序", done=done_cnt, failed=failed_cnt, total=total)
-                if rc == 0:
-                    # 末条成功时先按其自身退出码归档为完成；整批收尾看整批结果：--continue-on-fail 下前序有失败时整批退出码非 0，
-                    # 照样进失败保修期（--fail-grace）供原地接管，不直接释放（#578 审查）
-                    tracker.finish_job(ok=True, rc=0, push=False)
-                    relay.finish(ok=all_ok, rc=final_rc, release_reason=rel)
-                else:
-                    relay.finish(ok=False, rc=rc, release_reason=rel)
-                return final_rc
-    except KeyboardInterrupt:
-        relay.finish(ok=False, rc=130)
-        return 130
-    finally:
-        relay.restore()
-    return 0
-
-
-def release_session(tracker: EphemeralTracker, *, reason: Optional[str] = None) -> int:
-    """显式收尾释放一个处于 --keep-vm 交棒待命态的临时主机实例。"""
-    tracker.keep_vm = False
-    tracker.merge_jobs = True
-    rel = reason or ("全部任务完成并释放（--unassign）" if tracker.unassign else "已手动释放")
-    tracker.finish(ok=True, rc=0, release_reason=rel)
-    return 0
 
 
 def _proc_root(explicit: Optional[str] = None) -> str:
@@ -3237,7 +2100,7 @@ def _finish_attached_exit(tracker: EphemeralTracker, pid: int, *, kind: str = "�
         rel_reason = "{}已退出（非子进程无退出码，按监控收尾）".format(kind)
 
     with tracker._lock:
-        cur = tracker._job_unlocked(None)
+        cur = tracker._job
         has_line = bool(cur is not None and cur.last_line)
     note = (
         None
@@ -3587,15 +2450,15 @@ def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
 
 
 def _add_track_args(parser: argparse.ArgumentParser, *, need_job: bool = True, need_host_id: bool = False) -> None:
-    """run、batch、attach、release 与本机 `labmon colab relay`（#577）共用的任务与上报参数（唯一定义）。"""
+    """attach 与本机 `labmon colab relay`（#577）共用的任务与上报参数（唯一定义）。"""
     parser.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
     if need_job:
         parser.add_argument("--job", required=True, help="任务 id")
     parser.add_argument(
         "--host-id", required=need_host_id, default=None,
-        help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名；同 host-id 可顺序复用多任务）",
+        help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名）",
     )
-    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成或复用本地 --keep-vm 会话）")
+    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成）")
     parser.add_argument("--label", default=None, help="页面显示名")
     parser.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
     parser.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")
@@ -3632,9 +2495,8 @@ def _add_common_args(
     *,
     need_job: bool = True,
     need_host_id: bool = False,
-    allow_handover: bool = True,
 ) -> None:
-    """run、batch、attach 与 release 子命令共用的唯一 CLI 参数定义：任务参数加上只在 Colab 实例里用的地址、令牌、释放与交棒参数。"""
+    """attach 子命令的公共上报与释放参数定义。"""
     parser.add_argument(
         "--url", action="append", default=None,
         help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）",
@@ -3652,250 +2514,72 @@ def _add_common_args(
     )
     parser.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
     parser.add_argument("--allow-unmounted", action="store_true", help="跳过 --drive-root 的挂载点防呆校验（仅用于离线测试）")
-    parser.add_argument(
-        "--session-file", default=None,
-        help="跨进程 --keep-vm 复用同 host_id 时的本地会话元数据路径（绝不存令牌，缺省在系统临时目录按 host_id 自动派生）",
-    )
-    if allow_handover:
-        parser.add_argument(
-            "--keep-vm", action="store_true",
-            help="任务结束后不释放实例，保持在线进入交棒待命供同 host_id 续跑后续任务（收到远程 stop 仍立刻释放）",
-        )
-        parser.add_argument(
-            "--handover-grace", type=float, default=DEFAULT_HANDOVER_GRACE,
-            help="开启 --keep-vm 后的交棒等待宽限秒数（默认 600，上限 3600；超时后服务端自动收尾标 released=true，不误报掉线）",
-        )
-        parser.add_argument(
-            "--batch-total", type=int, default=None,
-            help="可选：声明本次同 host_id 计划顺序执行的任务总数 N，供看板连续展示 k/N 进度",
-        )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 labmon_ephemeral.py 的命令行解析器（run / batch / attach / release 共用 _add_common_args）。"""
-    ap = argparse.ArgumentParser(description="labmon 推模式轻量临时 worker 客户端（零第三方依赖）")
+    """构造 labmon_ephemeral.py 的最薄命令行解析器（仅保留单进程补挂 attach；执行任务统一走 `labmon colab launch worker`）。"""
+    ap = argparse.ArgumentParser(
+        description="labmon 推模式最薄临时客户端（仅保留单进程 attach 与 Notebook track()；运行队列统一用 `labmon colab launch worker`）"
+    )
     sub = ap.add_subparsers(dest="sub", required=True)
 
-    rp = sub.add_parser("run", help="包装执行一条实验命令并定期上报心跳与进度（支持 --keep-vm 同 host_id 交棒复用）")
-    _add_common_args(rp, need_job=True)
-    rp.add_argument(
-        "--fail-grace", type=float, default=0.0,
-        help="任务非零退出后的失败热停保修秒数（非负，>0 隐含超时自动释放；保修期内保持在线心跳支持原地接管或远程止损，正常退出忽略，默认 0）",
-    )
-    rp.add_argument("--log-file", default=None, help="本地实时日志路径（推荐 /tmp/labmon_<job>.log）")
-    rp.add_argument("cmd", nargs=argparse.REMAINDER, help="在 -- 之后写要执行的实验命令")
-
-    bp = sub.add_parser("batch", help="同一 host_id 单进程执行多条实验任务（顺序或 --par 多路并行），交棒期全程保活不掉线，结束统一释放")
-    _add_common_args(bp, need_job=False)
-    bp.add_argument(
-        "--fail-grace", type=float, default=0.0,
-        help="任务非零退出后的失败热停保修秒数（非负，>0 隐含超时自动释放；保修期内保持在线心跳支持原地接管或远程止损，正常退出忽略，默认 0）",
-    )
-    bp.add_argument(
-        "--jobs", required=True,
-        help="任务清单文件路径（与常规 worker 清单同一语法：每行 '<任务名> | <命令>  # est_min=...'，支持 '# labmon: par=N'）",
-    )
-    bp.add_argument("--continue-on-fail", action="store_true",
-                    help="某条任务失败后继续执行后续任务（默认遇错停止：不再开新任务，--par 时其余在跑的跑完再收尾）")
-    bp.add_argument(
-        "--par", type=int, default=None,
-        help="同一实例最多同时跑几路（1–{}；省略时读取清单里的 '# labmon: par=N'，未声明则为 1 即顺序）；按清单顺序空出一路补一条，全部跑完才统一收尾与 --unassign 释放".format(PAR_MAX),
-    )
-    bp.add_argument("--log-dir", default=None, help="可选：每条任务各写一个本地日志的目录，文件名为 <序号>_<任务 id>.log（默认不额外落盘）")
-
-    at = sub.add_parser("attach", help="零中断补挂监控已在跑的进程并定期上报心跳与日志进度")
+    at = sub.add_parser("attach", help="零中断补挂监控已在跑的外部进程并定期上报心跳与日志进度")
     _add_common_args(at, need_job=True)
     _add_target_args(at)
-
-    rel = sub.add_parser("release", help="显式收尾释放处于 --keep-vm 交棒待命态的临时主机实例")
-    _add_common_args(rel, need_job=False, need_host_id=True, allow_handover=False)
-    rel.add_argument("--reason", default=None, help="可选：自定义释放原因说明")
     return ap
 
 
-def _build_tracker_from_args(
-    ap: argparse.ArgumentParser,
-    args: argparse.Namespace,
-    *,
-    job_override: Optional[str] = None,
-    queued_jobs: Optional[List[Dict[str, Any]]] = None,
-    est_override: Optional[float] = None,
-    gpus_override: Optional[List[int]] = None,
-    artifact_override: Optional[str] = None,
-    par_override: Optional[int] = None,
-    force_merge: bool = False,
-    require_instance: bool = False,
-) -> EphemeralTracker:
+def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> EphemeralTracker:
     try:
         unassign_delay = _validate_nonneg_seconds(args.unassign_delay, "unassign_delay")
     except ValueError as e:
         ap.error("--unassign-delay 参数无效：{}".format(e))
     try:
-        fail_grace = _validate_nonneg_seconds(getattr(args, "fail_grace", 0.0), "fail_grace")
-    except ValueError as e:
-        ap.error("--fail-grace 参数无效：{}".format(e))
-    try:
-        handover_grace = _validate_nonneg_seconds(getattr(args, "handover_grace", DEFAULT_HANDOVER_GRACE), "handover_grace")
-    except ValueError as e:
-        ap.error("--handover-grace 参数无效：{}".format(e))
-    try:
-        gpus = gpus_override if gpus_override is not None else _parse_gpus(args.gpus)
+        gpus = _parse_gpus(args.gpus)
     except ValueError as e:
         ap.error("--gpus 参数无效：{}".format(e))
     try:
         phase = normalize_phase(getattr(args, "phase", None))
     except ValueError as e:
         ap.error("--phase 参数无效：{}".format(e))
-    raw_par = par_override if par_override is not None else getattr(args, "par", None)
-    par = 1 if raw_par is None else raw_par
-    if isinstance(par, bool) or not isinstance(par, int) or par < 1 or par > PAR_MAX:
-        ap.error("--par 必须为 1–{} 的正整数".format(PAR_MAX))
-    batch_total = getattr(args, "batch_total", None)
-    if batch_total is not None and (isinstance(batch_total, bool) or batch_total < 1 or batch_total > JOBS_MAX):
-        raise ValueError("--batch-total 必须为 1–{} 的正整数".format(JOBS_MAX))
 
-    keep_vm = bool(getattr(args, "keep_vm", False))
-    host_id = args.host_id
-    instance_id = args.instance_id
-    started_at = args.started_at
-    label = args.label
-    accel = args.accel
-    cu_rate = args.cu_rate
-    sess_file = args.session_file or (default_session_file(host_id) if host_id else None)
-    resumed = _load_session_state(sess_file, args.project, host_id) if (host_id and sess_file) else None
-    merge_jobs = bool(force_merge)
-    job_ids_before: List[str] = []
-    if resumed is not None:
-        if not instance_id:
-            instance_id = resumed.get("instance_id")
-        if instance_id == resumed.get("instance_id"):
-            merge_jobs = True
-            if started_at is None and resumed.get("started_at") is not None:
-                started_at = float(resumed["started_at"])
-            if not label and resumed.get("label"):
-                label = str(resumed["label"])
-            if batch_total is None and resumed.get("task_total") is not None:
-                batch_total = int(resumed["task_total"])
-            if isinstance(resumed.get("job_ids"), list):
-                job_ids_before = [str(x) for x in resumed["job_ids"] if isinstance(x, str) and x][-JOBS_MAX:]
-            if not accel and resumed.get("accel"):
-                accel = str(resumed["accel"])
-            if cu_rate is None and resumed.get("cu_rate") is not None:
-                cu_rate = float(resumed["cu_rate"])
-    elif keep_vm:
-        merge_jobs = True
-    if require_instance and not instance_id:
-        raise RuntimeError(
-            "未找到 host_id={} 的本地交棒会话且未指定 --instance-id，拒绝生成随机实例覆写看板记录；"
-            "请传入 --instance-id 或 --session-file".format(host_id)
-        )
-
-    tr = EphemeralTracker(
+    return EphemeralTracker(
         url=resolve_urls(args.url),
         token=resolve_token(args.token),
         project=args.project,
-        job=job_override if job_override is not None else getattr(args, "job", None),
-        host_id=host_id,
-        instance_id=instance_id,
-        label=label,
-        est_min=est_override if est_override is not None else args.est,
+        job=args.job,
+        host_id=args.host_id,
+        instance_id=args.instance_id,
+        label=args.label,
+        est_min=args.est,
         gpus=gpus,
         interval=args.interval,
         ttl_s=args.ttl,
         drive_root=args.drive_root,
-        artifact_dir=artifact_override if artifact_override is not None else args.artifact_dir,
+        artifact_dir=args.artifact_dir,
         allow_unmounted=args.allow_unmounted,
         ca=resolve_ca(args.ca),
         unassign=args.unassign,
         unassign_delay=unassign_delay,
-        fail_grace=fail_grace,
         phase=phase,
-        keep_vm=keep_vm,
-        handover_grace=handover_grace,
-        merge_jobs=merge_jobs,
-        task_total=batch_total,
-        par=par,
-        queued_jobs=queued_jobs,
-        session_file=sess_file or (default_session_file(host_id) if host_id else None),
-        started_at=started_at,
-        accel=accel,
-        cu_rate=cu_rate,
-        job_ids_before=job_ids_before,
+        started_at=args.started_at,
+        accel=args.accel,
+        cu_rate=args.cu_rate,
     )
-    if keep_vm and not tr.session_file:
-        tr.session_file = default_session_file(tr.host_id)
-    return tr
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    if args.sub == "run":
-        cmd = list(args.cmd)
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        if not cmd:
-            ap.error("请在 -- 之后提供要执行的命令")
-        try:
-            tracker = _build_tracker_from_args(ap, args)
-            tracker.plan_jobs([tracker.job_id] if tracker.job_id else [])
-        except (RuntimeError, ValueError) as e:
-            print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
-            return 2
-        return run_command_wrapped(cmd, tracker, log_file=args.log_file, grace_s=args.grace)
-    if args.sub == "batch":
-        if args.par is not None and (isinstance(args.par, bool) or not isinstance(args.par, int) or args.par < 1 or args.par > PAR_MAX):
-            ap.error("--par 必须为 1–{} 的正整数".format(PAR_MAX))
-        try:
-            tasks, list_par = parse_batch_jobs(args.jobs)
-            eff_par = args.par if args.par is not None else list_par
-            for t in tasks:                  # --est、--artifact-dir 是整批默认，任务条目自己写的优先（#578）
-                if t.get("est_min") is None and args.est is not None:
-                    t["est_min"] = args.est
-                if not t.get("artifact_dir") and args.artifact_dir:
-                    t["artifact_dir"] = args.artifact_dir
-            first = tasks[0]
-            tracker = _build_tracker_from_args(
-                ap,
-                args,
-                job_override=str(first["id"]),
-                queued_jobs=tasks[1:],
-                est_override=first.get("est_min"),
-                artifact_override=first.get("artifact_dir"),
-                par_override=eff_par,
-            )
-            # 实例默认卡集合（--gpus，缺省自动探测）留给后续任务与排队声明；首条任务自己写的 gpus 只覆盖首条（#578 审查）
-            if first.get("gpus") is not None:
-                with tracker._lock:
-                    tracker._active[0].gpus = list(first["gpus"])
-            check_batch_payload(tasks, tracker)
-        except (RuntimeError, ValueError, OSError) as e:
-            print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
-            return 2
-        return run_batch_wrapped(
-            tasks,
-            tracker,
-            grace_s=args.grace,
-            continue_on_fail=bool(args.continue_on_fail),
-            log_dir=args.log_dir,
-        )
     if args.sub == "attach":
         if args.pid <= 0:
             ap.error("--pid 必须为正整数")
         try:
             tracker = _build_tracker_from_args(ap, args)
-            tracker.plan_jobs([tracker.job_id] if tracker.job_id else [])
             return attach_process(args.pid, tracker, log_file=args.log, grace_s=args.grace)
         except (RuntimeError, ValueError) as e:
             print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
             return 2
-    if args.sub == "release":
-        try:
-            tracker = _build_tracker_from_args(ap, args, job_override=None, force_merge=True, require_instance=True)
-        except (RuntimeError, ValueError) as e:
-            print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
-            return 2
-        return release_session(tracker, reason=args.reason)
     return 0
 
 

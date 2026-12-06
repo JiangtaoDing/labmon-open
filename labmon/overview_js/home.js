@@ -181,11 +181,8 @@ function hostCard(h, opts = {}) {
   const memSpan = info ? `<span class="hc-rv num"><b>内存</b> ${m ? `<span style="${m.limit && m.used / m.limit >= 0.9 ? "color:var(--bad)" : ""}">${g1(m.used)}/${g1(m.limit)}G</span>` : "—"}</span>` : "";
   const diskSpan = dl ? `<span class="hc-rv hc-disk"><b>盘</b> ${dl.html}</span>` : "";
   const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const ephTp = isEph ? ephemeralTasksInfo(h) : null;
   const ephHo = isEph ? ephemeralHandover(h, now) : null;
-  const jobSum = ephTp
-    ? `<span class="hc-jobs" ${tip(ephTp.tip)}><b>${esc(ephTp.short)}</b>${runN ? `<span class="mut">·</span><b class="hc-run">${runN}运</b>` : ephHo ? `<span class="mut">·</span><span class="mut">待交棒</span>` : ""}${waitN ? `<span class="mut">·</span><span class="hc-wait">${waitN}等</span>` : ""}</span>`
-    : runN || waitN
+  const jobSum = runN || waitN
     ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
     : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
   const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
@@ -201,7 +198,6 @@ function hostCard(h, opts = {}) {
       if (h.spec || h.accel) notes.push(it("cloud", `规格 <b>${esc(ephemeralSpec(h))}</b>${h.instance_id ? ` <span class="mut">实例 ${esc(h.instance_id)}</span>` : ""}${h.project ? ` · ${visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)}` : ""} <span class="mut">（个人付费算力，不计入组内份额）</span>`));
       const up = ephemeralUptime(h, now);
       notes.push(it("clock", `${up.html}${h.started_at || info?.started ? ` <span class="mut">${ts(h.started_at || info.started)} 起</span>` : ""}`, up.tip));
-      if (ephTp) notes.push(it("flag", `<b>${esc(ephTp.text)}</b>`, ephTp.tip));
       if (st.kind === "grace") notes.push(it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(st.grace.text)}</span>`, st.tip));
       else if (st.kind === "handover") notes.push(it("hourglass", `<span style="color:var(--accent);font-weight:600">${esc(st.handover.text)}</span>`, st.tip));
       else if (st.kind === "phase") notes.push(it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.detail)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip));
@@ -759,37 +755,22 @@ function jobsTable(rows, showHost, fold = false) {
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
-      <td class="r">${useCell(u, "vram", mb2gs)} <span class="mut">/ ${useCell(u, "vram_peak", mb2gs)}</span></td>
-      <td class="r">${useCell(u, "ram", g1s)} <span class="mut">/ ${useCell(u, "ram_peak", g1s)}</span></td><td class="r">${useCell(u, "cores", g1s)}</td></tr>`;
+      <td class="r">${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span></td>
+      <td class="r">${u.ram != null ? esc(g1s(u.ram)) : "—"} <span class="mut">/ ${u.ram_peak != null ? esc(g1s(u.ram_peak)) : "—"}</span></td><td class="r">${u.cores != null ? esc(g1s(u.cores)) : "—"}</td></tr>`;
     if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
     return tr;
   }).join("") + tkMore("run", f, n, "在跑的") + `</table></div>`;
 }
 
-// 临时实例上分不开各路的用量（#695）：Colab 容器里只读得到整台 CPU、内存与整卡显存，几路同时跑时这几项放在 use.whole，
-// 页面写「整台」「整卡」；能归到这一路的照常写。WHOLE_GPU 是哪几项按整卡算（其余整台）
-const WHOLE_GPU = new Set(["vram", "vram_peak"]);
-const wholeTip = (u, k) => WHOLE_GPU.has(k)
-  ? `同一张卡上${(u.with_gpu || []).length ? "还有 " + u.with_gpu.join("、") + " " : "还有别的路"}同时跑过。Colab 容器里看不到各路的进程，这是整张卡的显存，分不开各路；峰值不记进按任务的历史`
-  : `这台实例上${(u.with_host || []).length ? "还有 " + u.with_host.join("、") + " " : "还有别的路"}同时跑过。Colab 容器里只读得到整台的 CPU 与内存，这是整台合计，分不开各路；峰值不记进按任务的历史`;
-function useCell(u, k, fmt) {
-  if (u?.[k] != null) return esc(fmt(u[k]));
-  const w = u?.whole?.[k];
-  return w != null ? `<span class="mut nw" ${tip(wholeTip(u, k))}>${WHOLE_GPU.has(k) ? "整卡" : "整台"} ${esc(fmt(w))}</span>` : "—";
-}
-// 临时实例一路任务的用量口径与 GPU 活动（任务明细里两行，#695）：独自跑时整台、整卡都归它；所用卡近 10 分钟、1 小时的平均取主机的 gpu_busy（客户端 10 秒一采的滑窗），
+// 推模式单任务临时实例的用量口径与 GPU 活动（任务明细里两行）：所用卡近 10 分钟、1 小时的平均取主机的 gpu_busy（客户端 10 秒一采的滑窗），
 // 运行期平均 < 1% 时直说这一路基本没用 GPU，免得把全 0 读成采集坏了
 function ephemeralUseRows(j) {
-  const u = j.use || {}, w = u.whole || {}, rows = [];
-  const mates = [...new Set([...(u.with_host || []), ...(u.with_gpu || [])])];
-  const parts = [Object.keys(w).some(k => !WHOLE_GPU.has(k)) ? "写「整台」的是整台的 CPU、内存" : "", Object.keys(w).some(k => WHOLE_GPU.has(k)) ? "写「整卡」的是整张卡的显存" : ""].filter(Boolean);
-  rows.push(["用量口径", mates.length
-    ? `和 ${esc(mates.join("、"))} 同时跑过，Colab 容器里看不到各路的进程：${parts.length ? parts.join("，") + "，分不开各路，这几项峰值不记进按任务的历史" : "此刻独自在跑，此刻的用量归它"}`
-    : "这一路独自在这台实例上跑：CPU、内存是整台容器的（含 Notebook 与上报进程），显存是所用卡的整卡值"]);
+  const u = j.use || {}, rows = [];
+  rows.push(["用量口径", "这一路独自在这台实例上跑：CPU、内存是整台容器的（含 Notebook 与上报进程），显存是所用卡的整卡值"]);
   if (!(j.gpus || []).length) return rows;
   const gb = j.h?.status?.gpu_busy || {}, bs = (j.gpus || []).map(x => gb[x]).filter(Boolean);
   const avg = k => { const v = bs.map(b => b[k]).filter(x => x != null); return v.length ? v.reduce((a, x) => a + x, 0) / v.length : null; };
-  const m10 = avg("m10"), h1 = avg("h1"), pk = u.vram_peak ?? w.vram_peak, pkTxt = pk != null ? `，峰值显存 ${mb2gs(pk)} GiB${u.vram_peak == null && w.vram_peak != null ? "（整卡）" : ""}` : "";
+  const m10 = avg("m10"), h1 = avg("h1"), pk = u.vram_peak, pkTxt = pk != null ? `，峰值显存 ${mb2gs(pk)} GiB` : "";
   const idle = u.util_mean != null && u.util_mean < 1 ? `这一路基本没用 GPU：运行期平均 ${g1s(u.util_mean)}%${pkTxt}。` : "";
   const recent = m10 == null && h1 == null ? ""
     : `所用卡近 10 分钟平均 ${m10 == null ? "—" : g1s(m10) + "%"}、近 1 小时 ${h1 == null ? "—" : g1s(h1) + "%"}`
@@ -887,14 +868,11 @@ function gpuSegs(h, g) {
     // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
     const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
     if (ephJobs.length && g.used > 0 && g.total > 0) {
-      // 一张卡上几路同时跑时看不到各路进程，整卡显存分不开：画成一段「N 路合计」，不按路等分（#695）
-      const j = ephJobs[0], n = ephJobs.length, u = j.use || {};
-      const pk = n === 1 && (u.vram_peak ?? u.whole?.vram_peak) ? `（峰值 ${mb2g(u.vram_peak ?? u.whole.vram_peak)} GiB）` : "";
+      const j = ephJobs[0], u = j.use || {};
+      const pk = u.vram_peak ? `（峰值 ${mb2g(u.vram_peak)} GiB）` : "";
       accounted += g.used;
       segs.push(seg(100 * g.used / g.total, color(j.project),
-        n === 1 ? `${j.project} · ${j.name}\n${mb2g(g.used)} GiB${pk}（临时主机整卡显存）`
-          : `${j.project} · ${n} 路合计：${ephJobs.map(x => x.name).join("、")}\n${mb2g(g.used)} GiB（临时主机整卡显存，看不到各路进程，分不开各路）`,
-        n === 1 ? j.name : `${n} 路`));
+        `${j.project} · ${j.name}\n${mb2g(g.used)} GiB${pk}（临时主机整卡显存）`, j.name));
     }
   } else {
     let otherAcctVram = 0;
@@ -956,12 +934,6 @@ function memParts(m, jobRam = 0) {
   const jobCap = Math.min(anon, jr);
   return {lim, used, anon, jobCap, scale: jr > 0 ? jobCap / jr : 0, sys: anon - jobCap, cache: used - anon, free: Math.max(0, lim - used)};
 }
-// 临时实例上几路同时跑时分不开各路的整台用量（k 是 cores 或 ram）：取各路 use.whole 里的那一项，返回 {v, n 路数, names, p 项目}，没有返回 null（#695）
-function ephWhole(h, k) {
-  if (!isEphemeralHost(h)) return null;
-  const js = jobsOf(h).filter(j => j.use?.whole?.[k] != null);
-  return js.length ? {v: js[0].use.whole[k], n: js.length, names: js.map(j => j.name).join("、"), p: js[0].project} : null;
-}
 function memSegs(h) {
   const m = h.status.info.mem, jobs = jobsOf(h).filter(j => j.use && (j.use.ram || j.acct));
   const segs = [], resvLines = [];
@@ -969,7 +941,7 @@ function memSegs(h) {
   for (const j of jobs) {
     const r = j.use.ram || 0, anon = isOtherJob(j);
     if (r > 0) segs.push(seg(100 * r / m.limit, anon ? "var(--faint)" : color(j.project),
-      anon ? `他人占用\n${g1(r)} GiB` : j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : j.use.whole?.ram_peak != null ? "整台 " + g1(j.use.whole.ram_peak) : "—"}，整台容器工作集）`
+      anon ? `他人占用\n${g1(r)} GiB` : j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"}，整台容器工作集）`
         : `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`,
       anon ? "他人占用" : j.name));
     const resv = j.acct ? j.acct.ram - r : 0;
@@ -979,10 +951,7 @@ function memSegs(h) {
         : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
     }
   }
-  // 临时实例几路同时跑：整台内存分不开各路，画成一段「N 路合计」（#695）
-  const ew = ephWhole(h, "ram");
-  if (ew) segs.push(seg(100 * ew.v / m.limit, color(ew.p), `${ew.p} · ${ew.n} 路合计：${ew.names}\n${g1(ew.v)} GiB（整台容器工作集，看不到各路进程，分不开各路）`, `${ew.n} 路`));
-  const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0) + (ew?.v || 0)), anon = mp.anon;
+  const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0)), anon = mp.anon;
   if (mp.sys > 0.2) segs.push(seg(100 * mp.sys / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(mp.sys)} GiB`, "", "hatch"));
   if (mp.cache > 0.2) segs.push(seg(100 * mp.cache / m.limit, "var(--line)", `页缓存 ${g1(mp.cache)} GiB\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`));
   // 记账标线按放行口径（anon + sum(resv)）定位，不叠加页缓存
@@ -1116,9 +1085,7 @@ function resCard(h) {
           : `${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
       }
     }
-    const ew = ephWhole(h, "cores");             // 临时实例几路同时跑：整台核数分不开各路，画成一段「N 路合计」（#695）
-    if (ew) csegs.push(seg(100 * ew.v / q, color(ew.p), `${ew.p} · ${ew.n} 路合计：${ew.names}：${g1s(ew.v)} 核（整台容器，看不到各路进程，分不开各路）`, `${ew.n} 路`));
-    const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0) - (ew?.v || 0);
+    const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0);
     if (otherCpu > 0.05) csegs.push(seg(100 * otherCpu / q, "var(--muted)", `其他进程 ${g1(otherCpu)} 核`, "", "hatch"));
     const cpuSumW = Math.min(100, csegs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
     const acctCpu = info.cpu_used + cpuResvSum, acctCpuPct = q ? Math.min(100, 100 * acctCpu / q) : 0;

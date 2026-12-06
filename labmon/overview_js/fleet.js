@@ -580,7 +580,6 @@ function hostDrawer(id) {
   const stExtra = [
     st.detail && st.detail !== st.label ? esc(st.detail) : "",
     h.worker_up ? `运行 ${run.length}${isEph ? "" : ` · 等待 ${wait.length}`}` : "",
-    isEph && ephemeralTasksInfo(h) ? esc(ephemeralTasksInfo(h).short) : "",
     !isEph && h.error && opL ? "平台操作期间暂不可达，完成后自动恢复" : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
   ].filter(Boolean).join(" · ");
   const tagsHtml = hostTags(h, {now});

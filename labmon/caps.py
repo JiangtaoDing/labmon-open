@@ -859,8 +859,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     ),
     "task_env": FeatureSpec(
         "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED）",
-        "执行端为任务统一注入只读项目目录与共享盘根路径环境变量",
-        lambda _c, _rt: (True, ""),
+        "统一 worker 执行端为任务注入只读项目目录与共享盘根路径环境变量（推模式 Notebook track / attach 不拉起子进程）",
+        lambda c, _rt: (
+            (True, "")
+            if c.runner == "worker"
+            else (False, "该临时实例为推模式（Notebook track / attach），不经 worker 拉起子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED；需统一队列与环境变量请改用 `labmon colab launch worker`")
+        ),
     ),
     "gpu_idle_tight": FeatureSpec(
         "按 CU 速率收紧 GPU 空转告警",

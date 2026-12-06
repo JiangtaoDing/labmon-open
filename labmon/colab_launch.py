@@ -1,9 +1,11 @@
-"""本机 Colab 启动链命令（#675）：`labmon colab launch` / `keepalive` / `stop`。
+"""本机 Colab 启动链命令（#675、#739、#740）：`labmon colab launch` / `keepalive` / `stop`。
 
 把会话以前照 colab.md 手工做的几步固化下来，全部经短 `colab exec`（不用前台长连接附着）：
-- launch：把本机这份 labmon_ephemeral 客户端写到远端 /tmp/labmon，脱离 kernel（新会话）拉起 `run|batch|attach`，
-  再每 15 秒一次短 exec 核对“进程在、日志里出现上线标记 ONLINE_MARK（看板已回 200）”，没上线就报错、打日志末尾与止损命令；
-  只给 `-- 命令` 时只脱离启动（纯内网看板接 `labmon colab relay`）。
+- launch：
+  - `worker`（主力）：经 `workerctl.worker_zipapp_bytes` 下发零依赖统一 `labmon/worker/` zipapp，脱离 kernel 启动临时 Agent；
+  - `attach`（兜底）：下发最薄 `labmon_ephemeral.py` 补挂已在跑的单进程；
+  - `-- <命令>`：只脱离启动裸命令（纯内网看板接 `labmon colab relay`）；
+  随后每 15 秒一次短 exec 核对“进程在、日志里出现上线标记 ONLINE_MARK（看板已回 200）”，没上线就报错、打日志末尾与止损命令。
 - keepalive：每 5 分钟一次短 exec 查远端 labmon 进程在不在（这次 exec 本身就让 kernel 不被判空闲回收），进程退出或看板显示已释放就停；
   每 15 分钟顺带同步一次 CU 余额（ephemeral.PeriodicSync，与 relay 共用，#700）。
 - stop：本机 `colab stop`，再走 `ephemeral.sync_colab_usage` 核对活跃数并同步看板。
@@ -29,8 +31,9 @@ from . import ephemeral as EP
 from . import labmon_agent as LA
 from . import labmon_ephemeral as LE
 from . import workerctl as W
+from .worker import pure as WP
 
-LAUNCH_SUBS = ("run", "batch", "attach", "worker")
+LAUNCH_SUBS = ("worker", "attach")
 DEFAULT_WAIT_S = 180.0          # 等上线的上限
 FIRST_CHECK_S = 5.0             # 启动后第一次核对（首跳心跳在起来后约 1.5 秒内发出）
 CHECK_EVERY_S = 15.0            # 之后每次核对的间隔：3 分钟约 12 次短 exec
@@ -69,11 +72,11 @@ def launch_parser() -> argparse.ArgumentParser:
     """launch 自己的参数（子命令之前的那段）的唯一定义。"""
     ap = argparse.ArgumentParser(
         prog="labmon colab launch",
-        usage="labmon colab launch [选项] {worker,run,batch,attach} <子命令参数> | labmon colab launch [选项] -- <命令>",
-        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；worker 走统一 labmon/worker/ 临时 Agent 模式，其余交给远端 labmon_ephemeral.py",
+        usage="labmon colab launch [选项] {worker,attach} <子命令参数> | labmon colab launch [选项] -- <命令>",
+        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；worker 走统一 labmon/worker/ 临时 Agent 模式，attach 经最薄 labmon_ephemeral.py 补挂已有进程",
     )
     add_colab_args(ap)
-    ap.add_argument("--client", default=None, help="用远端已有的 labmon_ephemeral.py（缺省把本机这份写到远端 {}/）".format(LE.LAUNCH_DIR))
+    ap.add_argument("--client", default=None, help="用远端已有的 labmon_colab.pyz / labmon_ephemeral.py（缺省由本机自动下发到远端 {}/）".format(LE.LAUNCH_DIR))
     ap.add_argument("--log", default=None, help="远端启动日志路径（缺省 {}/<host-id>-<时刻>.log，容器本地盘）".format(LE.LAUNCH_DIR))
     ap.add_argument("--cwd", default=None, help="远端工作目录（缺省 kernel 的当前目录）")
     ap.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, help="最多等多少秒确认上线（默认 180）")
@@ -81,7 +84,7 @@ def launch_parser() -> argparse.ArgumentParser:
 
 
 def split_launch_argv(argv: List[str]) -> Tuple[List[str], Optional[str], List[str]]:
-    """launch 自己的参数 | 远端子命令（run/batch/attach，裸启动为 None）| 交给远端的其余参数。
+    """launch 自己的参数 | 远端子命令（worker/attach，裸启动为 None）| 交给远端的其余参数。
     哪些选项要吃掉下一个值直接从 launch_parser() 读（含 --session、--server 等别名），不另列一份。"""
     valued = {o for act in launch_parser()._actions if act.nargs != 0 for o in act.option_strings}
     i = 0
@@ -101,7 +104,7 @@ def _client_blob() -> str:
 
 
 def _pure_blob() -> str:
-    """本机安装的共用纯模块 labmon/worker/pure.py（batch --jobs 清单解析唯一实现，#706），压缩后 base64。"""
+    """本机安装的共用纯模块 labmon/worker/pure.py（供最薄 labmon_ephemeral.py 复用 detect_started_at，#739），压缩后 base64。"""
     pure_file = Path(LE.__file__).resolve().parent / "worker" / "pure.py"
     return base64.b64encode(zlib.compress(pure_file.read_bytes(), 9)).decode("ascii")
 
@@ -211,26 +214,19 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     run = CR._default_runner if runner is None else runner
     bare = sub is None
     if bare and not rest:
-        ap.error("要写远端子命令 run / batch / attach 及其参数，或用 -- 接要裸启动的命令")
+        ap.error("要写远端子命令 worker / attach 及其参数，或用 -- 接要裸启动的命令")
     ns: Optional[argparse.Namespace] = None
     sub_parser: Optional[argparse.ArgumentParser] = None
     if not bare:
         if sub == "worker":
             sub_parser = LA.build_ephemeral_parser()
             ns = sub_parser.parse_args(rest)                       # 与远端临时 Agent 同一解析器：写错在本机就报，不白占卡
-            if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
-                ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
+            if ns.par is not None and (ns.par < 1 or ns.par > WP.PAR_MAX):
+                ap.error("--par 必须为 1–{} 的正整数".format(WP.PAR_MAX))
         else:
             lep = LE.build_parser()
             sub_parser = _subparser_of(lep, sub) if sub else None
             ns = lep.parse_args([sub, *rest])                      # 与远端同一个解析器：写错在本机就报，不白占卡
-            if sub == "run" and not [x for x in ns.cmd if x != "--"]:
-                ap.error("run 要在 -- 之后写要执行的命令")
-            if sub == "batch":
-                if not (ns.jobs or "").strip():
-                    ap.error("batch 要写 --jobs <清单文件>")
-                if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
-                    ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
         if not ns.host_id:
             ap.error("launch 要写 --host-id（核对上线、保活与止损都按它认这台）")
     try:
