@@ -4,6 +4,10 @@
 
 面向编码智能体的仓库核心规则（高频硬红线与速查，保持 ≤ 20 KB 零截断）。完整操作细则（角色模型表、分诊台账、审查完整清单、页面二级操作、离线预览、部署步骤与组内服务器例外全文）见 [`docs/dev-workflow.md`](docs/dev-workflow.md)；唯一实现表见 [`docs/concepts.md`](docs/concepts.md)；17 维影响清单见 [`docs/interactions.md`](docs/interactions.md)；人类导览见 [`README.md`](README.md)；一页流程图见 [`docs/workflow.html`](docs/workflow.html)。
 
+## 合作开发者模式（仅提 PR）
+
+外部或组内合作开发者（含自带编码 AI 助手）以「仅提 PR + 过 Codex 审查」方式参与时，请先读 [`CONTRIBUTING.md`](CONTRIBUTING.md)：遵守本文件的代码规范、唯一实现、脱敏与离线测试红线，**跳过**总控分诊（`tools/issue_watch.py`）、直推 `main`、`gh pr merge` 与部署（`tools/deploy.py`），不连真实服务器与生产看板；合并与部署由维护者统一处理。
+
 ## 这个仓库是什么
 
 labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工具，含看板服务（`labmon serve`，Linux/WSL2 systemd 或 macOS launchd，见 [`docs/deploy.md`](docs/deploy.md)）、服务器端 worker（`labmon_worker.py`）、组内服务器管理与 skill `skills/lab-experiments/`。
@@ -43,7 +47,7 @@ labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工
   1. **文档四件套核对**：凡改用户可见行为或权限，必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。
   2. **真实上游集成单测**：跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数，禁止只用手写简化 mock dict，必补真实上游构造器集成断言（含配置态与快照态分类等价性）。
   3. **新判定全仓替换与能力棘轮**：新增或改写概念判定函数须全仓 `/usr/bin/grep` 清掉残余手写判断；涉及主机能力或新主机功能须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持原因，并过 `tests/test_caps_ratchet.py`。
-- **实验会话报问题**：用 `labmon report` 提交给看板，不直接改 `main`、不绕开；开发接手先自己核实证据。`workflow` 标签改工作流本身（本文件、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、`.claude/settings.json`、`docs/workflow.html`）。
+- **实验会话报问题**：用 `labmon report` 提交给看板，不直接改 `main`、不绕开；开发接手先自己核实证据。`workflow` 标签改工作流本身（本文件、`CONTRIBUTING.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、`.claude/settings.json`、`docs/workflow.html`）。
 
 ## 审查要点
 

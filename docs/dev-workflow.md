@@ -2,7 +2,7 @@
 
 # 开发工作流操作手册
 
-本文承接 [`AGENTS.md`](../AGENTS.md) 中的完整操作细则，供总控、开发/审查/部署子 agent 按需查阅。高频硬红线、开发档位速查与「2 轮返工熔断」摘要见 [`AGENTS.md`](../AGENTS.md)；唯一实现表见 [`docs/concepts.md`](concepts.md)；17 维影响清单与设计说明模板见 [`docs/interactions.md`](interactions.md)；可视化一页流程图见 [`docs/workflow.html`](workflow.html)。
+本文承接 [`AGENTS.md`](../AGENTS.md) 中的完整操作细则，供总控、开发/审查/部署子 agent 按需查阅。面向外部/组内合作开发者（仅提 PR + 过 Codex 审查、不碰总控与部署）的精简入口见 [`CONTRIBUTING.md`](../CONTRIBUTING.md)；高频硬红线、开发档位速查与「2 轮返工熔断」摘要见 [`AGENTS.md`](../AGENTS.md)；唯一实现表见 [`docs/concepts.md`](concepts.md)；17 维影响清单与设计说明模板见 [`docs/interactions.md`](interactions.md)；可视化一页流程图见 [`docs/workflow.html`](workflow.html)。
 
 ---
 
@@ -29,7 +29,7 @@
   - 设计说明（第 3、4 档）按 [docs/interactions.md](interactions.md) 写，贴在 Issue 评论里；第 2 档只写“根因 + 改法”。里面的问题按[三类](#事先同意的事与要等维护者的事)标明：自己定、按推荐先做、必须等。只有“必须等”的停在设计检查点，等维护者定了再写那部分代码。问法：一个问题一句话，推荐项放第一位；一批的问题合在一条评论里。
 - **主 checkout 只放 `main`**：不在里面切分支、不改代码、不留未提交的改动，它只用来部署。直接提交 main 的小修（含急修）也在 worktree 里改，推到 `origin main` 后随下一批部署落到主 checkout（pull 是部署的一部分）。11-07 几批修复共用一个工作区，借用流程把改到一半的 worker 传上服务器，启动就崩（23df73d）。公开仓库的分支规则由维护者设置；无论平台设置如何，合并前均须遵守本节规则与 CI。
 - **实验会话报问题**：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「主动提报 labmon 问题与改进建议」](../skills/lab-experiments/SKILL.md#主动提报-labmon-问题与改进建议)）。开发 agent 接手时先自己核实证据（复现，或查 worker 状态、日志、代码），实验会话的判断只当线索：它曾把看门狗的归属判断错，错误前提写进了 SKILL（f460888 更正）。
-- **`workflow` 标签**：改的是工作流本身：`AGENTS.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、客户端配置（如 `.claude/settings.json`）与 `docs/workflow.html`。
+- **`workflow` 标签**：改的是工作流本身：`AGENTS.md`、`CONTRIBUTING.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、客户端配置（如 `.claude/settings.json`）与 `docs/workflow.html`。
 
 ---
 

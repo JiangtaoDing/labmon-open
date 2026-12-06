@@ -141,7 +141,7 @@ html { scroll-behavior: smooth; }
   <div class="kicker">labmon · 开发流程 · 随 main 上的规则文档更新</div>
   <h1>labmon 工作流</h1>
   <p class="lede">一条改动怎么从 Issue 走到看板上：按风险分几档、哪些合批、谁写设计说明、哪些要等维护者、谁实现、Codex 怎么审、怎么按批部署，以及实验会话撞上 labmon 的问题时怎么报。</p>
-  <p class="rule"><b>以规则文档为准。</b>本页只概括，和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>（高频红线）、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md">docs/dev-workflow.md</a>（完整操作手册）、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md">docs/interactions.md</a>、<a href="https://github.com/SmallSpider0/labmon-open/tree/main/.github">.github 模板</a>、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md">SKILL</a> 不一致时照规则文档做。</p>
+  <p class="rule"><b>以规则文档为准。</b>本页只概括，和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>（高频红线）、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>（合作开发者仅提 PR 指南）、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md">docs/dev-workflow.md</a>（完整操作手册）、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md">docs/interactions.md</a>、<a href="https://github.com/SmallSpider0/labmon-open/tree/main/.github">.github 模板</a>、<a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md">SKILL</a> 不一致时照规则文档做。</p>
   <nav class="toc" aria-label="目录">
     <a href="#flow">从 Issue 到部署</a>
     <a href="#tiers">分 0–4 档</a>
@@ -157,7 +157,7 @@ html { scroll-behavior: smooth; }
 
 <section id="flow">
   <h2>一条改动从 Issue 到部署</h2>
-  <p class="prose">第 2–4 档都走这条路，差别在第 2、3 步停不停（<a href="#tiers">分档见下</a>）。一个<b>工作单元</b>对应一个 worktree、一个分支、一个 PR：工作单元是一个 Issue，或第 2 档攒下来的一批。</p>
+  <p class="prose">第 2–4 档都走这条路，差别在第 2、3 步停不停（<a href="#tiers">分档见下</a>）。一个<b>工作单元</b>对应一个 worktree、一个分支、一个 PR：工作单元是一个 Issue，或第 2 档攒下来的一批。外部/组内合作开发者走<b>仅提 PR + 过 Codex 审查</b>路径（做到第 5–6 步 CI 全绿与意见清盘即可，不自行合并与部署），详见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>。</p>
   <figure>
     <div class="frame">
       <svg class="flow-wide" viewBox="0 0 960 406" role="img" aria-label="八步流程及 2 轮返工熔断：开 Issue 并定档、设计说明或根因加改法、维护者定（只等必须等的）、worktree 实现、PR 与 CI、Codex 审查（没审成时独立兜底；连续 2 轮仍有新增缺陷触发 2 轮返工熔断，停手复盘与切面全仓清盘/独立复核）、squash 合并、按批部署并核对">
@@ -509,6 +509,7 @@ html { scroll-behavior: smooth; }
 <footer>
   <div>规则文档（本页与它们不一致时以它们为准）：</div>
   <ul>
+    <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>：面向外部与组内合作开发者的一页式贡献指南（Fork/分支提 PR、离线校验与 CI 对齐、5 条红线、过 Codex 审查与自带 AI 提示）</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>：高频硬红线、开发档位、审查与 2 轮返工熔断、测试与部署速查（≤ 20 KB 零截断）</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md">docs/dev-workflow.md</a>：完整操作手册（角色模型表、分诊台账、完整审查清单、页面二级操作、离线预览、部署步骤与组内服务器例外全文）</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md">docs/interactions.md</a>：影响清单与设计说明模板</li>
