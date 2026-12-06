@@ -107,8 +107,22 @@ function onRoute() {                                  // 只开关抽屉（页�
   render(keep ? "keep" : true);
   if (!keep && y) pageScroller().scrollTop = y;
 }
-function nav(href, bar = false) {                     // bar：从侧栏、底栏、「更多」点的
+// 抽屉返回栈（#769）：从抽屉 A 跳去抽屉 B（含抽屉内链接、#htip 微提示跳帮助）自动压栈；帮助抽屉内切页签保持来路；关闭抽屉、从顶层导航或主页面打开时清栈
+let DSTACK = [];
+function nav(href, bar = false, {back = false} = {}) {  // bar：从侧栏、底栏、「更多」点的；back：点抽屉返回按钮弹栈
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
+  if (!back) {
+    if (!b.drw || bar || !a.drw) {
+      DSTACK = [];
+    } else if (!(a.drw.k === "help" && b.drw.k === "help")) {
+      const curHash = location.hash;
+      if (curHash && curHash !== href) {
+        const i = DSTACK.indexOf(href);
+        if (i >= 0) DSTACK.length = i;
+        else if (DSTACK[DSTACK.length - 1] !== curHash) DSTACK.push(curHash);
+      }
+    }
+  }
   if (samePage(a, b)) { history.replaceState(withBg(st, b), "", href); return onRoute(); }
   const base = d ? st.b : a.kind === "home", lv = base && b.kind !== "home" ? 1 : 0;
   history.replaceState({...st, y: pageScroller().scrollTop}, "");
@@ -123,7 +137,12 @@ addEventListener("popstate", () => {
   NAVTO = null;
   if (h && h !== location.hash) history.replaceState(withBg({d: st.d, b: st.b}, route(h)), "", h);
   const cur = history.state || {};
-  if (parseDrw(location.hash)) BG = cur.bg ? parsePage(cur.bg) : null;
+  if (parseDrw(location.hash)) {
+    BG = cur.bg ? parsePage(cur.bg) : null;
+    if (DSTACK[DSTACK.length - 1] === location.hash) DSTACK.pop();
+  } else {
+    DSTACK = [];
+  }
   onRoute();
 });
 addEventListener("hashchange", onRoute);              // 地址栏里改的

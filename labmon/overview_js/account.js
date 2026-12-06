@@ -533,7 +533,7 @@ function sessInput(el) {
 function sessionPushSec(M) {
   const P = M.push || {};
   if (!P.set) {
-    return dSec("实验会话主动推送", `<p class="sm mut">配置上方推送通道后，可在此设置实验会话主动推送时段。</p>${accLine("sess")}`);
+    return dSec("实验会话主动推送", `<p class="sm mut">配置上方推送通道后，可在此设置实验会话主动推送时段。</p>${accLine("sess")}`, helpTip("acc_sess_push"));
   }
   const st = P.session_status || {}, hs = st.holiday_status || {};
   const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
@@ -589,18 +589,31 @@ function sessionPushSec(M) {
         ${dirty ? '<span class="sm mut">有未保存修改</span>' : ""}
         <span class="sm mut">只更新此卡片规则，不改动上方推送密钥；上方「测试推送」不受时段限制。</span>
       </div>
-    </div>${accLine("sess")}`);
+    </div>${accLine("sess")}`, helpTip("acc_sess_push"));
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), bark = POP?.kind !== "ntfy";
   const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF.filter(c => M.admin || !c.admin);
   const sameSet = !!(P.set && P.kind === (POP?.kind || "bark"));
   const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${title}</button>`;
-  const guide = bark
-    ? "iOS 在 App Store 下载 Bark App，打开后只填推送地址域名后的那段 key（不要填整条链接）；可选 16 / 24 / 32 位 AES 加密密钥，需与 App「推送加密」一致。"
-    : "安卓或多端安装 ntfy App，订阅一个不易被猜到的随机主题名填入下方；使用公开服（ntfy.sh）时访问令牌留空即可。";
-  const keyPh = sameSet ? "已保存，留空保持不变" : bark ? "域名后那段设备 key（非整条链接）" : "自定义随机主题名，如 labmon-abc123";
-  const secPh = sameSet ? "已保存，留空保持不变" : bark ? "16 / 24 / 32 位 AES 密钥，与 App 一致" : "公开服免填；自建鉴权服选填";
+  const guideSteps = bark
+    ? `<ol class="push-guide-ol">
+        <li>在 iPhone App Store 下载 Bark App 并打开，允许通知权限；</li>
+        <li>首页会显示类似 <code>https://api.day.app/AbCdEf123456/...</code> 的地址，<b>只复制域名后那一段随机字符（如 <code>AbCdEf123456</code>）</b>填到下方「推送密钥」，不要填整条链接；</li>
+        <li>下方「加密密钥」<b>一般直接留空即可</b>；如需端到端加密，在 Bark 顶部「推送加密」开启后把 16 / 24 / 32 位密钥贴过来。</li>
+      </ol>`
+    : `<ol class="push-guide-ol">
+        <li>安卓 / 多端安装 <b>ntfy App</b>，点右下角 <code>+</code> 订阅一个<b>不易被猜到的随机主题名</b>（如 <code>labmon-alice-9x4k</code>）；</li>
+        <li>把<b>完全相同的主题名</b>填到下方「主题」框；</li>
+        <li>使用官方公开服（<code>ntfy.sh</code>）时，「访问令牌」<b>留空即可</b>（仅自建鉴权服才需要填）。</li>
+      </ol>`;
+  const guide = `<div class="push-guide" data-push-guide="${bark ? "bark" : "ntfy"}">
+    <div class="push-guide-hd"><b>${bark ? "Bark 拿值步骤（iOS）" : "ntfy 拿值步骤（安卓 / 多端）"}</b>
+      <a class="push-guide-more" href="${esc(DH.help("faq"))}" data-help-go="faq" data-help-deep="push">查看图文配置步骤 →</a></div>
+    ${guideSteps}
+  </div>`;
+  const keyPh = sameSet ? "已保存，留空保持不变" : bark ? "只填域名后那段 key，如 AbCdEf123456" : "填入与 App 相同的随机主题名，如 labmon-alice-9x4k";
+  const secPh = sameSet ? "已保存，留空保持不变" : bark ? "日常可留空；开启加密时填 16 / 24 / 32 位密钥" : "公开服 ntfy.sh 留空即可；自建鉴权服选填";
   const catList = `<div class="field"><span>接收推送类别</span><div class="rg-tos">${cats.map(c =>
     `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!(POP?.mute?.has(c.id)) ? " checked" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div></div>`;
   const edit = popConfirm(b("push", P.set ? "更换推送配置" : "设置推送"), open, open ? `<div class="aform acc-pop-form">
@@ -608,9 +621,9 @@ function pushSec(M) {
       <button type="button" role="radio" aria-checked="${bark}" class="${bark ? "on" : ""}" data-pushkind="bark">Bark</button>
       <button type="button" role="radio" aria-checked="${!bark}" class="${!bark ? "on" : ""}" data-pushkind="ntfy">ntfy</button>
     </div></div>
-    <p class="sm mut">${esc(guide)}</p>
-    <label>${bark ? "推送密钥" : "主题"}<input id="acpushkey" class="ain" type="password" placeholder="${esc(keyPh)}" autocomplete="off"></label>
-    <label>${bark ? "加密密钥（可选）" : "访问令牌（可选）"}<input id="acpushsecret" class="ain" type="password" placeholder="${esc(secPh)}" autocomplete="off"></label>
+    ${guide}
+    <label>${bark ? "推送密钥（必填）" : "主题（必填）"}<input id="acpushkey" class="ain" type="password" placeholder="${esc(keyPh)}" autocomplete="off"></label>
+    <label>${bark ? "加密密钥（可选，一般留空）" : "访问令牌（可选，公开服留空）"}<input id="acpushsecret" class="ain" type="password" placeholder="${esc(secPh)}" autocomplete="off"></label>
     ${catList}
     <p class="sm mut">保存后可点「测试推送」验证手机能否收到（测试推送不受上方开关静音影响）。</p></div>
     ${accLine("pop")}` : "", accGo("pushgo", name, "保存"), true);
@@ -750,7 +763,7 @@ function clientSec(M) {
     </div>
   </div>`;
   return dSec("命令行", body,
-    M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
+    `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
 }
 // 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
@@ -893,12 +906,12 @@ function colabUsageSec(opts = {}) {
   }
   if (opts.card) {
     return `<section class="card colab-usage-card">
-      <div class="chd wrap"><b>近期使用情况</b><span class="sm mut">每日卡·时与按规格的用量</span><span class="sp"></span>${seg}</div>
+      <div class="chd wrap"><b>近期使用情况</b>${helpTip("colab_usage")}<span class="sm mut">每日卡·时与按规格的用量</span><span class="sp"></span>${seg}</div>
       ${body}
     </section>`;
   }
   return `<div class="colab-usage" style="border-top:1px solid var(--line);padding-top:8px">
-    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">近期使用情况</b><span class="sp"></span>${seg}</div>
+    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">近期使用情况</b>${helpTip("colab_usage")}<span class="sp"></span>${seg}</div>
     ${body}
   </div>`;
 }
@@ -936,7 +949,7 @@ function myColabBody(M, where = "me", opts = {}) {
       </section>
       ${driveSec}
       <section class="card colab-inst-card">
-        <div class="chd wrap"><b>本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线 · 点卡片看详情</span></div>
+        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点卡片看详情</span></div>
         ${instList}
         ${endedSec}
       </section>
@@ -949,7 +962,7 @@ function myColabBody(M, where = "me", opts = {}) {
       ${accLine("colab")}
       ${driveSec}
       <div style="border-top:1px solid var(--line);padding-top:8px">
-        <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线</span></div>
+        <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线</span></div>
         ${instList}
       </div>
       ${endedSec}
@@ -1605,7 +1618,7 @@ function extHostDrawer(id, mode = "") {
       previewOpen: true,
       extraActs: `<a class="btn mini-btn" href="${esc(DH.help("standalone"))}">查看接入说明</a>`,
       footHtml: colabNote,
-    }), `<span class="badge b-ok">AI 优先</span>`);
+    }), `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`);
   })() : "";
   const manualBody = `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>`;
   const manualSaveRow = can
@@ -1650,7 +1663,7 @@ function newProjectDrawer() {
         desc: "在你的实验代码仓库里发给 AI 助手，它会自动完成项目登记与校验。",
         previewOpen: true,
         extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">快速上手</a>`,
-      }) + steps + manual, `<span class="badge b-ok">AI 优先</span>`)}</div>`
+      }) + steps + manual, `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`)}</div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 function mePage(tab, r = null) {
@@ -1691,7 +1704,7 @@ function mePage(tab, r = null) {
   if (tab === "security") {
     const ss = M.sessions || [], tk = M.tokens || [];
     const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
-      : `<div class="empty">没有。</div>`) + accLine("session"), `<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);
+      : `<div class="empty">没有。</div>`) + accLine("session"), `${helpTip("acc_sessions")}<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);
     const draft = popIs("acc-tok", M.name) ? POP.draft : {};
     const sel = draft.toks || (M.token_scopes || [])[0];
     const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");

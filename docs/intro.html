@@ -9,7 +9,7 @@
 <style>
 /* 布局：正文一栏约 44rem，图与表放宽到 64rem。和 docs/workflow.html 同一套底色与字体（同一项目的两页）。
    图里的颜色按“这是谁的”分：labmon 的任务（蓝）、在跑 / 放行（青）、labmon 之外与对方（琥珀，斜纹）、平台（紫）、出问题（红）。 */
-:root {
+:root, .intro-embed {
   --bg: #f2f4f6; --surface: #ffffff; --ink: #18222c; --muted: #58646f; --line: #d6dde3; --soft: #e7ecf0;
   --link: #1d5c9e;
   --lab: #3a56b0; --lab-soft: #c9d3f0;     /* labmon 的任务；记账还没占上的 */
@@ -21,14 +21,15 @@
   --sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]), .intro-embed:not([data-theme="light"]) {
   --bg: #11161c; --surface: #19212a; --ink: #e3e9ee; --muted: #9ba7b2; --line: #2c3743; --soft: #212b35; --link: #7fb0ee;
   --lab: #8aa3f2; --lab-soft: #2e3b63; --run: #43b9a3; --run-soft: #1d4740; --cpu: #2dd4bf; --cpu-soft: #134e4a; --oth: #e39a55; --oth-soft: #4a3320;
   --plat: #a897e3; --bad: #ef7a6f; --bad-soft: #4d2522; color-scheme: dark; } }
-:root[data-theme="dark"] {
+:root[data-theme="dark"], .intro-embed[data-theme="dark"] {
   --bg: #11161c; --surface: #19212a; --ink: #e3e9ee; --muted: #9ba7b2; --line: #2c3743; --soft: #212b35; --link: #7fb0ee;
   --lab: #8aa3f2; --lab-soft: #2e3b63; --run: #43b9a3; --run-soft: #1d4740; --cpu: #2dd4bf; --cpu-soft: #134e4a; --oth: #e39a55; --oth-soft: #4a3320;
   --plat: #a897e3; --bad: #ef7a6f; --bad-soft: #4d2522; color-scheme: dark; }
+:root[data-theme="light"], .intro-embed[data-theme="light"] { color-scheme: light; }
 
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.75; }
 .wrap { max-width: 64rem; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 36px 64px; }
@@ -188,6 +189,28 @@ footer ul { margin: 6px 0 10px; }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 html { scroll-behavior: smooth; }
+/* 看板帮助抽屉内嵌模式（#769，挂载在 Shadow DOM 内，零污染主页面，宽/窄屏均不溢出） */
+.intro-embed { box-sizing: border-box; color: var(--ink); font-family: var(--sans); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.intro-embed *, .intro-embed *::before, .intro-embed *::after { box-sizing: border-box; }
+.intro-embed .wrap { max-width: none; margin: 0; padding: 0; }
+.intro-embed header { padding-bottom: 14px; }
+.intro-embed h1 { font-size: 22px; margin: 4px 0 8px; }
+.intro-embed h2 { font-size: 17px; margin: 0 0 8px; }
+.intro-embed h3 { font-size: 14.5px; margin: 14px 0 6px; }
+.intro-embed section { margin-top: 22px; }
+.intro-embed > section:first-child, .intro-embed > .anchor-pt:first-child + section { margin-top: 0; }
+.intro-embed .algo { margin-top: 22px; }
+.intro-embed .algo + .algo { padding-top: 18px; }
+.intro-embed .frame { padding: 8px; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.intro-embed .frame svg { width: 100%; max-width: 100%; min-width: 0; height: auto; }
+.intro-embed pre { max-width: 100%; font-size: 12px; padding: 8px 10px; }
+.intro-embed .tbl { max-width: 100%; overflow-x: auto; }
+.intro-embed .prose, .intro-embed .lede, .intro-embed .rule, .intro-embed figcaption, .intro-embed details { max-width: 100%; }
+.intro-embed .quick-card { margin: 12px 0; padding: 12px; }
+.intro-embed .algo-toc { display: flex; flex-wrap: wrap; gap: 5px 10px; margin: 0 0 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12.5px; }
+.intro-embed .algo-toc a { text-decoration: none; color: var(--link); }
+.intro-embed .algo-toc a:hover { text-decoration: underline; }
+.intro-embed footer { margin-top: 28px; padding-top: 12px; }
 </style>
 
 <div class="wrap">
@@ -774,7 +797,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       <div class="frame">
         <svg viewBox="0 0 760 285" role="img" aria-label="上半部分：4 卡 32 核容器划出 8 核 GPU 保底与 24 核纯 CPU 上限，纯 CPU 声明 30 核自动封顶 24 核并降 nice +10，纯 CPU 挤满记账且 GPU 空闲时允许低核 GPU 任务在 8 核保底内有限弹性放行；下半部分：主机表头行以浅蓝 GPU 曲线同轴叠加青绿 CPU 折线，GPU 卡行下方动态加一行 CPU 显示纯 CPU 任务">
           <defs>
-            <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="ac-cpu" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <text class="m" x="20" y="24">带 GPU 主机 CPU 配额划分（例：4 卡 · 总配额 32 核）</text>
 

@@ -358,7 +358,7 @@ async function csAct(act, pid) {
 // 「主机与队列」：上半区「可用算力」（项目级三层动态范围配置，#357），下半区「已登记清单」（这个项目的清单登记在哪几台，在用的在前，每台一行 .rg，逐条清单折在「展开 N 条」里只读）。
 // monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
 function projRegSec(p) {
-  const R = D.regs, note = `<span class="sm mut">先定可用算力范围，再由实验会话提交清单</span>`;
+  const R = D.regs, note = `${helpTip("proj_queues")}<span class="sm mut">先定可用算力范围，再由实验会话提交清单</span>`;
   const top = projComputeSec(p);
   if (!R) return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b></div><div class="empty">还没有登记数据：看板服务下一轮采集后再看。</div>`, note);
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
@@ -598,7 +598,7 @@ function cfgSaveBar(X) {
 }
 function projCfgSec(p) {
   const c = p.cfg;
-  if (!c) return dSec("项目配置", `<div class="empty">还没有配置摘要：看板服务下一轮采集后再看。</div>`);
+  if (!c) return dSec("项目配置", `<div class="empty">还没有配置摘要：看板服务下一轮采集后再看。</div>`, helpTip("proj_config"));
   const X = cfgCtx(p), v = X.v, tmax = X.S.title?.max ?? 60;
   const ids = `<div class="sm mut cf-idn">配置以看板为准，保存后自动同步给实验会话。</div>`;
   const title = cfRow(X, "title", ["title"], "", `<input class="ttl" data-cf="title" ${X.da} value="${esc(v.title)}" maxlength="${tmax}" aria-label="标题"${X.dis}>`, {was: `「${esc(X.o.title)}」`, cls: "wide"});
@@ -612,7 +612,7 @@ function projCfgSec(p) {
     + `<div class="cf-sec">${h("zap", "告警阈值")}${cfAlerts(X)}</div>`
     + (X.write ? "" : `<div class="sm mut cf-ft">${LIVE ? "只读：你的账号没有项目的写权限，要改找管理员。" : "只读：离线页面不能保存修改，请在看板服务中调整。"}</div>`)
     + `<div class="cf-save" data-cfv="save">${cfgSaveBar(X)}</div>`;
-  return dSec("项目配置", body, `<span class="sm mut">${X.write ? "改完保存后立即生效并同步" : "只读"}</span>`, "cfgsec");
+  return dSec("项目配置", body, `${helpTip("proj_config")}<span class="sm mut">${X.write ? "改完保存后立即生效并同步" : "只读"}</span>`, "cfgsec");
 }
 // 打字时就地换上展示块（data-cfv）与行的 class（data-f），输入框不动：焦点在输入框里时整页重画被挡着（editing）
 function cfgPatch(pid) {
@@ -634,7 +634,7 @@ function projOwnerSec(p) {
     </select></label></div>${accErr(ACC.loadError.users, false)}${accLine("load")}${pjErr()}`;
   const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, "保存");
   const edit = canWrite() && ME.account ? popConfirm(b, open, form, go, true) : "";
-  return dSec("项目归属", `${permissionRow("归属", label, edit)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`);
+  return dSec("项目归属", `${permissionRow("归属", label, edit)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
 }
 function projDrawer(id) {
   const p = D.projects.find(x => x.id === id);

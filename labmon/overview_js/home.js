@@ -108,7 +108,7 @@ function logPage(f) {
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="搜索记录里的文字" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
     ${sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))}
     ${people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : ""}
-    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}<span class="ii" ${tip(LOGKEEP)}>ⓘ</span></span></div>`;
+    <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;
   if (!L.rows) return s + `<div class="empty">读取中…</div></div>`;
@@ -397,7 +397,7 @@ function home() {
     }
     s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${hostHdRight ? `<span class="sp"></span>${hostHdRight}` : ""}</div>` +
+  s += `<div class="card"><div class="chd wrap"><b>主机</b>${helpTip("home_hosts")}<span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${hostHdRight ? `<span class="sp"></span>${hostHdRight}` : ""}</div>` +
     (hostWallHtml || `<div class="empty">${endedEphs.length
       ? "当前没有在线主机（下方是刚结束的临时实例记录）。"
       : selfView
@@ -503,7 +503,7 @@ function tasksCard(hs, jobs, allw, showHost) {
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
   TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
-  return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
+  return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
       ${TLH ? `<span id="tlbar" data-own></span>` : ""}</div>
     ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost, hs.length > 1)}

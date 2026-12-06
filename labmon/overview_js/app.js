@@ -205,13 +205,13 @@ function drawer(r) {
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
-    if (k.startsWith("ext:")) extLeave();
-    if (k.startsWith("pool:")) poolLeave();
+    if (k.startsWith("ext:") || EXT) extLeave();
+    if (k.startsWith("pool:") || PM) poolLeave();
     pane.querySelector(".secret")?.remove();
-    DKEY = null; DLAST = ""; DBACK = null;
+    DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
-    setTimeout(() => { if (!DKEY) pane.innerHTML = ""; }, 320);
+    setTimeout(() => { if (!DKEY) { pane.innerHTML = ""; if (typeof helpPruneShadows === "function") helpPruneShadows(); } }, 320);
     const i = k.indexOf(":"), h = DH[k.slice(0, i)](k.slice(i + 1));
     if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #view [data-go="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
     return;
@@ -220,8 +220,9 @@ function drawer(r) {
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
-  if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
-  if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
+  const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
+  if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
+  if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
@@ -239,6 +240,7 @@ function drawer(r) {
     el.classList.add("on"); el.setAttribute("aria-hidden", "false"); document.documentElement.classList.add("drw-on");
     pane.focus({preventScroll: true}); hideTip(); helpTipClose();
   }
+  if (d.k === "help" && typeof helpDrawerSync === "function") helpDrawerSync(pane);
   DKEY = key;
 }
 document.addEventListener("selectionchange", () => { if (PENDING && !selecting()) render(false); });
@@ -381,8 +383,11 @@ document.addEventListener("click", e => {
   const hb = e.target.closest?.("[data-help]");
   if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
   if (e.target.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
-  if (e.target.closest?.("[data-help-go]")) helpTipClose();
+  const hgo = e.target.closest?.("[data-help-go]");
+  if (hgo) { if (hgo.dataset?.helpDeep) HELP_AUTO_DEEP = hgo.dataset.helpDeep; helpTipClose(); if (POP) closePop(false); }
   else if (HTIP && !e.target.closest?.("#htip")) helpTipClose();
+  const hrt = e.target.closest?.("[data-help-deep-retry]");
+  if (hrt) { e.preventDefault(); return helpDeepLoad(hrt.closest?.("details.help-deep"), {retry: true}); }
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
@@ -415,7 +420,7 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; } return drawNav(); }      // 窄屏底栏的「更多」
   if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; MORE_EDIT = false; MORE_ERR = ""; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
   if (PROJ_POP && !e.target.closest?.("#projpop, [data-tbproj]")) { PROJ_POP = false; drawNav(); }
-  if (e.target.closest?.("[data-dback]")) { const h = DBACK; DBACK = null; return nav(h); }
+  if (e.target.closest?.("[data-dback]")) { const h = DSTACK.pop(); return h ? nav(h, false, {back: true}) : closeDrw(); }
   if (e.target.closest?.("[data-dclose]")) return closeDrw();
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
@@ -531,8 +536,7 @@ document.addEventListener("click", e => {
     const inner = e.target.closest("button,a,input,label,summary");
     if ((!inner || inner === dw || !dw.contains(inner)) && !selecting()) {
       e.preventDefault();
-      DBACK = DKEY && dw.closest("#drwp") ? location.hash : null;
-      return nav(dw.dataset.drw);
+      return nav(dw.dataset.drw, fromBar);
     }
   }
   const fr = e.target.closest?.("[data-frange]");
@@ -686,6 +690,7 @@ if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
 window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); frameFit(); tlResize(); });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高跟着变（#660）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
+document.addEventListener("toggle", e => { if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);

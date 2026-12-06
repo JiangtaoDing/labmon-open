@@ -555,7 +555,7 @@ function hostCapsSec(h) {
         `<li><span class="caps-no-k" ${tip(f.desc)}>✕ ${esc(f.label)}</span><span class="caps-no-w">${esc(f.why)}</span></li>`
       ).join("")}</ul></div>`
     : `<div class="sm mut" style="margin-top:6px">全部能力均支持</div>`;
-  return dSec("这台能做什么", okHtml + noHtml, `<span class="sm mut">支持 ${okList.length} · 不支持 ${noList.length}</span>`, "host-caps");
+  return dSec("这台能做什么", okHtml + noHtml, `${helpTip("host_caps")}<span class="sm mut">支持 ${okList.length} · 不支持 ${noList.length}</span>`, "host-caps");
 }
 // 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
@@ -805,13 +805,31 @@ const DH = {srv: id => "#/fleet/srv/" + encodeURIComponent(id), person: n => "#/
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";
 const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
-  return `<header class="dh">${b ? `<button class="ib" data-dback aria-label="返回${esc(b)}"${hov ? " " + tip(`返回「${b}」`) : ""}>${icon("chevl")}</button>` : ""}${av}
+  return `<header class="dh">${b ? `<button type="button" class="btn mini-btn dback-btn" data-dback aria-label="返回${esc(b)}"${hov ? " " + tip(`返回「${b}」`) : ""}>${icon("chevl")}<span>返回${esc(b)}</span></button>` : ""}${av}
   <div class="fc-t"><span class="fc-n"><b>${title}</b>${mark}</span>${sub ? `<span class="sm mut">${sub}</span>` : ""}${status}</div>${right}
   <button class="ib" data-dclose aria-label="关闭"${hov ? " " + tip("关闭（Esc）") : ""}>${icon("x")}</button></header>`; };
-// 从一个抽屉里点开另一个（服务器、人、保活守护）：记下来路，只记一级，返回键回去；关掉抽屉或从页面上点开的就清掉
-let DBACK = null;
-const dBack = () => { const d = DBACK && route(DBACK).drw;
-  return !d || DBACK === location.hash ? "" : d.k === "renew" ? "续租" : d.k === "proj" ? "管理" : d.k === "arch" ? "已归档" : d.k === "newproj" ? "新项目" : d.k === "colab" ? "我的 Colab" : d.k === "host" ? (D.hosts.find(x => x.id === d.id)?.label || d.id) : d.k === "ext" ? (d.id || "外部主机") : d.k === "pool" ? (d.id ? `编辑 ${d.id}` : "新建算力池") : d.k === "srv" ? srvById(d.id)?.holder || d.id : d.k === "new" ? "开新的" : d.id === "+" ? "新的人" : d.id; };
+// 全站唯一抽屉返回名称表（#769，配合 core.js DSTACK 返回栈）：覆盖所有抽屉类型
+function dBackLabel(hash) {
+  const d = hash && route(hash).drw;
+  if (!d) return "";
+  if (d.k === "ext") return !d.id ? "接入主机" : d.mode === "share" ? "共享设置" : d.id;
+  if (d.k === "newproj") return "新项目";
+  if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || "项目管理";
+  if (d.k === "pool") return d.id ? `算力池 ${d.id}` : "新建算力池";
+  if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
+  if (d.k === "srv") return srvById(d.id)?.holder || d.id;
+  if (d.k === "auto") return "自动运维";
+  if (d.k === "renew") return "批量续租";
+  if (d.k === "new") return "开新的";
+  if (d.k === "colab") return "我的 Colab";
+  if (d.k === "arch") return "已归档";
+  if (d.k === "help") return "使用说明";
+  return d.id === "+" ? "新的人" : (d.id || "");
+}
+const dBack = () => {
+  const h = DSTACK.length ? DSTACK[DSTACK.length - 1] : null;
+  return !h || h === location.hash ? "" : dBackLabel(h);
+};
 const dNav = (ids, id) => { const hov = !matchMedia("(hover: none)").matches;
   return ids.length > 1 && ids.includes(id) ? `<span class="dnav"><button class="ib" data-dnav="-1" aria-label="上一个"${hov ? " " + tip("上一个（←）") : ""}>${icon("chevl")}</button><button class="ib" data-dnav="1" aria-label="下一个"${hov ? " " + tip("下一个（→）") : ""}>${icon("chevr")}</button></span>` : ""; };
 const dSec = (title, body, extra = "", id = "") => `<section class="card"${id ? ` id="${id}"` : ""}><div class="chd wrap"><b>${title}</b>${extra}</div>${body}</section>`;
@@ -1081,7 +1099,7 @@ function srvDrawer(id) {
   const L = x.lw, hm = x.mine && D.hosts.find(e => e.id === x.id);
   if (L?.ok) s += dSec("本地盘", lwBlock(L, {started: x.started, loc: hm?.status?.storage?.local, why: x.mine ? "worker 还没扫到：限速轮流扫，开机后头一轮要一会儿"
     : borrowOf(x) ? "借用中不扫：扫出来的混着我们的" : L.used < 0.0625 ? "开机以来几乎没写" : "下一次探测时扫"}),
-    `<span class="sm mut">续租、关机、换人、换节点前要挪的</span>`);
+    `${helpTip("host_local_disk")}<span class="sm mut">续租、关机、换人、换节点前要挪的</span>`);
   s += weekSec(x);
   if (!selfView) {
     s += dSec("开机参数", Object.keys(e).length ? `<details class="dfold"><summary class="sm">${esc((e.image || "").split("/").pop() || "—")} · ${esc(e.src || "")} ${ts(e.t)}</summary>${kvHtml([["镜像", `<code>${esc(e.image || "—")}</code>`],

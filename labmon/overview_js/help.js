@@ -1,4 +1,4 @@
-/* ---------- 两层内嵌使用说明（#456、#757）：就地 ? 微提示 helpTip(key) + 角色感知抽屉 #/help[/<section>] ---------- */
+/* ---------- 两层内嵌使用说明（#456、#757、#769）：就地 ? 微提示 helpTip(key) + 角色感知抽屉 #/help[/<section>] + 原地按需图文展开 ---------- */
 // 单一真相源（docs/concepts.md 第 200 条），由 CI 校验零死 key / 零孤儿 key、路由有效及权限隔离。
 const helpIsAdmin = () => !LIVE || !!ME?.admin;
 
@@ -22,6 +22,16 @@ const onboardList = (items, tag = "ul") => `<${tag} class="onboard-list">${items
 const HELP_INTRO_URL = "intro.html";
 const HELP_SEC_ALIAS = {colab: "standalone", account: "faq"};
 
+// 抽屉内原地按需展开的图文教程与架构/算法小节（#769，首次展开时经 api() 拉取 intro.html 并内存缓存，Shadow DOM 隔离）
+const HELP_DEEP_SPECS = {
+  quick: {label: "图文：AI 3 步上手与时间线色块图例", ids: ["quick-visuals"]},
+  arch: {label: "图文：整体架构与各部分配合", ids: ["what", "parts"]},
+  algo: {label: "图文：调度与算法原理（15 节详解）", ids: ["algos"], algoToc: true},
+  colab: {label: "图文：Google Colab 是什么、怎么配合用", ids: ["colab-guide"]},
+  push: {label: "图文：手机推送怎么配（Bark / ntfy 手把手图解）", ids: ["push-guide"]},
+  full: {label: "展开完整架构、算法与全套图文指南", full: true},
+};
+
 const HELP_SECTIONS = [
   {
     id: "quickstart",
@@ -41,6 +51,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["quick"],
     links: [["调度总览", "#/"], ["我的账号", "#/me"]],
   },
   {
@@ -73,6 +84,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["arch", "algo"],
     links: [["调度总览", "#/"], ["事件记录", "#/log"]],
   },
   {
@@ -105,6 +117,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["colab"],
     links: [["接入主机", "#/ext/new"], ["我的 Colab", "#/fleet/colab"]],
   },
   {
@@ -130,6 +143,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["push"],
     links: [["我的账号", "#/me"], ["调度总览", "#/"]],
   },
   {
@@ -180,6 +194,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["algo"],
     links: [["算力池页", "#/pool"], ["新建算力池", "#/pool/new"]],
   },
   {
@@ -209,98 +224,283 @@ const HELP_SECTIONS = [
 ];
 
 const HELP_TIPS = {
+  home_hosts: {
+    title: "主机状态与显存条怎么看",
+    def: "状态只用 5 种词，细横条反映整机显存与保活占比，悬停即可定位卡在哪张卡。",
+    pts: [
+      "「准备中」表示刚拉起或正在配环境；「暂停接新」表示手工暂停、临期保护或磁盘/外部占卡闸门触发，悬停状态签看具体原因。",
+      "显存条深色 = 实际任务占用，斜纹 = 保活或外部进程；点击卡片可查「这台能做什么」与本地盘。",
+    ],
+    sec: "overview",
+  },
+  home_tl: {
+    title: "总览时间线与推演排队",
+    def: "现在线左侧是历史真实占用，右侧是 worker 按真实准入规则推演的未来排队（最长 7 天）。",
+    pts: [
+      "实心条 = 已跑，渐变半透 = 在跑（右端为预计结束），浅色虚框 = 推演排队；纯 CPU 任务在 GPU 行下方单独画一行。",
+      "支持左右拖动平移、滚轮缩放；若某车道排到租期之后会标红提醒，点下方任务行可展开命令与日志。",
+    ],
+    sec: "overview",
+    deep: "algo",
+  },
   sched: {
-    title: "调度与公平份额",
-    def: "按近期用卡多少除以权重轮流放行，用得少先排，不打断在跑任务。",
-    pts: ["同人项目合并计用量；等太久的任务排到最前。"],
+    title: "公平份额怎么决定谁先跑",
+    def: "空卡时谁的「近期卡·时 ÷ 权重」最低就先放谁，绝不打断已在跑的任务。",
+    pts: [
+      "同一人名下多个项目合并计用量；排队等太久的任务会触发防饿死排到最前。",
+      "点「优先」可临时插队，「暂停」只拦新任务、在跑的自然跑完；调权重要生效无需重启 worker。",
+    ],
+    sec: "overview",
+    deep: "algo",
+  },
+  disk_overview: {
+    title: "共享盘归属与暴涨怎么判定",
+    def: "总量与剩余每分钟读 df；按一级目录名（不区分大小写）归属各人，低 IO 优先级轮流扫描。",
+    pts: [
+      "「⇈暴涨 / ↑在涨」按近 24 小时增速估算几天内占满剩余空间，悬停增长数字可见估算公式。",
+      "数据集解压与临时缓存请写 $LABMON_CACHE / /tmp（容器本地盘），共享盘只放代码、日志与最终权重。",
+    ],
+    sec: "scm",
+    userSec: "overview",
+  },
+  host_caps: {
+    title: "这台能做什么（机型差异）",
+    def: "按连接方式、是否挂实验室共享盘与平台类型自动推导能力，不支持项直接给出原因。",
+    pts: [
+      "无共享盘的个人电脑 / 外部机不能加入共有算力池；主动连看板（Agent）主机免开 SSH 但同样不入池。",
+      "只有绑定 SCM 平台信息的实验室机才支持网页一键续租、借用与自动运维。",
+    ],
+    sec: "quickstart",
+  },
+  host_local_disk: {
+    title: "容器本地盘：续租会清空什么",
+    def: "容器本地盘速度快但非持久：平台续租、关机或换节点都会重建容器并清空本地盘。",
+    pts: [
+      "临时解压与缓存请放 $LABMON_CACHE / $LABMON_SCRATCH 或 /tmp；重要 checkpoint 与日志务必写共享盘。",
+      "斜纹表示 labmon 之外写入的数据，量大会在续租/关机前触发「本地盘可以清空」二次勾选确认。",
+    ],
     sec: "overview",
   },
   pool_mode: {
-    title: "算力池模式与共享队列",
-    def: "独占模式须经池交清单，开放模式也可直投单台。",
-    pts: ["经池交的清单由各台逐行认领，par=N 控并行数，顺序写 after=。"],
+    title: "算力池「独占 / 开放」怎么选",
+    def: "独占池要求所有清单统一交到池入口由各台逐行认领；开放池额外允许直投池内单台。",
+    pts: [
+      "往池交清单后，行顺序只是领取先后：用 par=N 控并发数，有先后依赖的行必须写 after=任务名。",
+      "某台失联超 10 分钟或退出结果不明的行会自动冻结为「待核验」，确认后再用 labmon queue retry 放行。",
+    ],
+    sec: "pool",
+    userSec: "overview",
+    deep: "algo",
+  },
+  pool_weight: {
+    title: "算力池成员权重怎么调",
+    def: "权重决定多人在池里竞争空卡的目标比例（默认每人 ×1 均分），保存后实时同步到池内各台。",
+    pts: [
+      "设为 ×2 表示同等排队时目标卡·时为 ×1 成员的两倍；有空卡仍立刻放行，绝不让卡闲着。",
+      "普通成员只看全池汇总与自己项目，他人任务统一显示为「他人占用」。",
+    ],
     sec: "pool",
     userSec: "overview",
   },
-  pool_weight: {
-    title: "算力池成员权重",
-    def: "决定多人在池里抢卡的目标比例，默认每人 ×1 均分。",
-    pts: ["按「近期用量 ÷ 权重」排序，空卡立刻放行。"],
-    sec: "pool",
+  scm_renew: {
+    title: "平台续租步骤与验证码规则",
+    def: "先点「预备续租」停放新任务，等当前在跑格自然结束后再点「续租」手动输验证码。",
+    pts: [
+      "续租会重启容器并清空本地盘，若本地盘写得较多需先迁走或勾确认。",
+      "平台验证码一律由人手动输入、出错绝不自动重试；同一平台账号只保留一个登录，会顶掉网页旧会话。",
+    ],
+    sec: "scm",
+    userSec: "overview",
+  },
+  proj_queues: {
+    title: "可用算力范围与已登记清单",
+    def: "上半区勾本项目允许用哪些主机或算力池（硬约束），下半区只读查看已登记的清单与车道。",
+    pts: [
+      "改完可用算力范围立即同步到 labmon host list 与提交校验；借用机按 borrow_for 自动关联，归还后自动消失。",
+      "增删任务行、改 par 或重跑失败行，请在实验会话用 labmon queue 命令操作。",
+    ],
+    sec: "overview",
+  },
+  proj_config: {
+    title: "网页改项目配置会写去哪",
+    def: "点保存会直接写回看板登记目录的 monitor.toml 并立刻同步给实验会话，无需手动 SSH 改文件。",
+    pts: [
+      "项目 ID、输出目录及复杂正则归组规则在网页只读，如需修改请直接在项目 monitor.toml 中调整。",
+    ],
+    sec: "quickstart",
+  },
+  proj_owner: {
+    title: "项目归属影响哪些统计与权限",
+    def: "项目归属绑定到人员名册中的姓名，同时决定普通成员可见性、公平份额合并与共享盘关联。",
+    pts: [
+      "同一归属人名下的所有项目合并计算公平份额；切归属后成员侧栏和调度卡立即生效。",
+    ],
+    sec: "people",
     userSec: "overview",
   },
   ext_transport: {
-    title: "独立主机接入方式",
-    def: "按网络选主动连看板或 SSH 连过去，不依赖实验室共享盘。",
-    pts: ["主动连免开 SSH；SSH 用专属公钥授权，不传私钥。"],
+    title: "主动连（Agent）vs SSH 怎么选",
+    def: "个人电脑或无公网 IP 的内网机选「主动连（Agent）」；有公网 SSH 地址的外部机可选 SSH。",
+    pts: [
+      "主动连免开入站 SSH 端口，在目标机跑一条 agent 命令即可；SSH 模式只需把看板生成的公钥加进目标机 authorized_keys，绝不传私钥。",
+    ],
     sec: "standalone",
   },
   ext_quota: {
-    title: "资源上限（防卡顿）",
-    def: "限制本机最多可用的 CPU、内存和显存，保存即生效。",
-    pts: ["检测到桌面或游戏占卡时默认暂停放行该卡。"],
+    title: "防卡顿上限填多少合适",
+    def: "限制 labmon 最多能占用的 CPU 核数、内存与显存，保存即生效，不必重启 worker。",
+    pts: [
+      "自用桌面电脑建议至少留出 2–4 核 CPU 和 4–8 GiB 内存；检测到桌面/游戏占卡时默认自动暂停该卡放行，退出后恢复。",
+    ],
     sec: "standalone",
   },
   ext_outside: {
-    title: "原地直跑",
-    def: "直接用已有代码目录跑实验，日志放 runs/ 不乱仓库。",
-    pts: ["系统敏感目录仍会被拦截。"],
+    title: "何时需要勾选「原地直跑」",
+    def: "代码已经在个人电脑现有目录、不想复制到 labmon 工作目录时勾选它。",
+    pts: [
+      "勾上后 labmon queue new 会直接用你的代码目录跑实验，并把状态与日志外置到工作目录 runs/，不污染 Git 仓库；系统敏感目录仍会拦截。",
+    ],
     sec: "standalone",
   },
   ext_lease: {
-    title: "外租到期保护",
-    def: "填好到期时间后临期自动提醒，并提前停放跑不完的新任务。",
-    pts: ["看板绝不登录你的外租账号。"],
+    title: "外租机到期保护怎么用",
+    def: "填好外租平台的到期时间后，临期自动发提醒，并提前停放跑不完的新任务防止白烧钱。",
+    pts: [
+      "看板绝不登录你的外租平台账号，也不代续费；到期前请在对应云平台手动续费或提前迁走产物。",
+    ],
     sec: "standalone",
+  },
+  ai_onboard: {
+    title: "为什么让 AI 引导接入而不是网页填表",
+    def: "labmon 只管算力调度与监控，代码目录、Python 环境与 monitor.toml 由 AI 按 skill 在本机终端自动校验并登记。",
+    pts: [
+      "复制上方提示词粘贴给 AI 助手，按提示本人在终端跑一次 labmon login 即可，省去手工拼路径和查报错。",
+      "安全红线：登录口令、设置码、访问令牌与 SSH 私钥只留自己手里，绝不发给 AI。",
+    ],
+    sec: "quickstart",
+    deep: "quick",
   },
   colab_cu: {
-    title: "我的 Colab 额度",
-    def: "个人余额与在线实例仅本人可见，不存凭据也不替你抢卡。",
-    pts: ["跑 labmon colab sync 同步余额；空转太久会提醒止损。"],
+    title: "我的 Colab 额度怎么同步与防空烧",
+    def: "个人 CU 余额与在线实例仅本人可见，看板不存你的 Google 凭据、也不替你自动抢卡。",
+    pts: [
+      "余额变化后在终端跑 labmon colab sync 同步；若实例长时间空转无任务，看板会主动提醒止损。",
+      "首次记账前的旧余额可手填到期日，之后新增的 CU 批次按 90 天自动推算。",
+    ],
     sec: "standalone",
+    deep: "colab",
   },
   colab_drive: {
-    title: "Google Drive 空间",
-    def: "展示本机同步的 Drive 额度、回收站、30 天走势与按项汇总。",
-    pts: ["本地汇总不传私有路径；重扫跑 labmon colab sync --scan-drive。"],
+    title: "Google Drive 空间怎么更新与清理",
+    def: "展示本机同步上来的 Drive 总量、回收站与 30 天走势，所有明细只在本地汇总、不上传私有文件名。",
+    pts: [
+      "刚清完文件想刷新数据，在终端运行 labmon colab sync --scan-drive；回收站占用过大记得去 Drive 网页彻底清空。",
+    ],
     sec: "standalone",
+    deep: "colab",
+  },
+  colab_instances: {
+    title: "在线 Colab 实例销毁须知",
+    def: "这里列出当前连入看板的本人 Colab 临时实例，不计入课题组公平份额。",
+    pts: [
+      "点击销毁或断开超时后，容器本地盘会立即清空，重要模型和日志务必先同步到 Google Drive。",
+      "已结束实例只留 1–24 小时短期记录，无法重启恢复，再要算力需重新申请新实例。",
+    ],
+    sec: "standalone",
+    deep: "colab",
+  },
+  colab_usage: {
+    title: "Colab 近期用量「卡·时」怎么算",
+    def: "按每日卡·时与 GPU 规格（如 T4 / L4 / A100）汇总本人历史消耗，方便核对个人 CU 账单。",
+    pts: [
+      "卡·时 = 使用 GPU 张数 × 实际运行小时数；仅本人可见，不与课题组 30 天使用记录或公平份额相加。",
+    ],
+    sec: "standalone",
+    deep: "colab",
   },
   scm_ops: {
-    title: "平台服务器管理与核对",
-    def: "定时只读探测状态与本地盘，平台写操作遵守人工节奏。",
-    pts: ["「与平台核对」不打断实验；验证码手动输、出错不重试。"],
+    title: "平台服务器巡检与「与平台核对」",
+    def: "定时只读探测负载与本地盘；点「与平台核对」只同步平台最新列表和开机参数，绝不打断在跑实验。",
+    pts: [
+      "涉及续租、关机、换人等平台写操作时，验证码一律手动输入、出错不重试；动他人正在跑实验的机器前必须先沟通勾「已说好」。",
+    ],
     sec: "scm",
   },
   scm_borrow: {
-    title: "组内服务器借用",
-    def: "说好后临时借用他人空闲或轻用机器，还卡时自动清理。",
-    pts: ["归还只停本次 worker 和保活并清临时目录，不动对方文件。"],
+    title: "借用组内服务器怎么用、怎么还",
+    def: "和机主沟通确认后，可把对方空闲或轻用机器临时借入自己的项目队列，用完一键归还。",
+    pts: [
+      "归还时自动停掉本次借用的 worker 与保活进程，并只清理本次临时目录，绝不动对方原有文件。",
+    ],
     sec: "scm",
   },
   scm_auto: {
-    title: "自动运维",
-    def: "统一管保活守护、自动续租和异常停机自动拉起。",
-    pts: ["见实验立刻让路；登录失效立即告警，绝不自动填验证码。"],
+    title: "自动运维的触发条件与安全边界",
+    def: "集中配置保活守护、自动续租（温和续租 + 临期保卡）与平台异常停机自动拉起。",
+    pts: [
+      "保活见真实实验立刻让路；单台可点「本期不续」豁免本期自动续租；异常停机最多自动拉起 1 次，登录失效立刻告警、绝不自动填验证码。",
+    ],
     sec: "scm",
   },
   acc_tokens: {
-    title: "访问令牌",
-    def: "供命令行访问看板，日常用 labmon login 自动管理。",
-    pts: ["原文只显示一次，怀疑泄露随时吊销。"],
+    title: "访问令牌什么时候需要手动创建",
+    def: "日常本机终端和 AI 助手运行 labmon login 会自动签发并托管令牌，一般无需在这里手动建。",
+    pts: [
+      "只有独立自动化脚本（如部署、备份、Colab 无头接入）才需手动创建；令牌原文只在创建瞬间显示一次，怀疑泄露点「吊销」立即作废。",
+    ],
     sec: "faq",
   },
   acc_push: {
-    title: "手机推送与时段规则",
-    def: "用 Bark 或 ntfy 接收掉线、租期和实验完成提醒。",
-    pts: ["可按类别静音、测试连通，并设实验会话推送时段。"],
+    title: "Bark / ntfy 推送密钥怎么拿",
+    def: "Bark（iOS）填设备 key、ntfy（安卓/多端）填自定义随机主题名，保存后点「测试推送」立刻验证。",
+    pts: [
+      "Bark：打开 App 看首页 https://api.day.app/<这段就是Key>/...，只复制域名后那段字符（不要填整条链接），加密密钥日常可留空。",
+      "ntfy：在 App 点 + 订阅一个不易被猜到的随机主题名（如 labmon-alice-9x4k），把同名填进下方，公开服（ntfy.sh）访问令牌留空即可。",
+    ],
+    sec: "faq",
+    deep: "push",
+  },
+  acc_sess_push: {
+    title: "实验会话主动推送 vs 系统告警",
+    def: "这里只管 AI 实验会话主动发来的阶段提醒，与掉线、租期等系统运维告警完全分开、互不影响。",
+    pts: [
+      "可按「下班后 / 周末 / 全天 / 自定义」设允许时段，并勾选跟随中国法定节假日与调休；非允许时段自动拦截免打扰，每项目 10 分钟冷却 1 条。",
+    ],
+    sec: "faq",
+    deep: "push",
+  },
+  acc_sessions: {
+    title: "浏览器登录态有效期与远程下线",
+    def: "浏览器登录后默认 30 天内免重复输口令，改口令会自动让其他浏览器下线。",
+    pts: [
+      "在实验室公用电脑用完忘退、或看到陌生设备时，直接点对应行右侧「吊销」即可立即强制下线。",
+    ],
     sec: "faq",
   },
-  usage_scopes: {
-    title: "三套按人用量口径",
-    def: "三套统计范围不同，数字不直接相加：",
+  acc_cli: {
+    title: "命令行怎么一次性配好",
+    def: "先按下方命令装好客户端，再在终端运行 labmon login，按提示登录即自动写入看板地址与令牌。",
     pts: [
-      "组内使用记录（30 天）：实验室机、自用机与公共固定机，不含个人机和 Colab。",
-      "公平份额：按任务卡·时；Colab 用量仅本人可见。",
+      "不用手工编辑配置文件；看板升级后提示版本过旧时，直接跑 labmon update 即可同步更新客户端与 skill。",
+    ],
+    sec: "quickstart",
+    deep: "quick",
+  },
+  log_keep: {
+    title: "事件保留期与问题报告怎么用",
+    def: "重要审计事件留 1 年、高频队列事件留 30 天，实验会话报障也会汇总在这里方便追踪。",
+    pts: [
+      "留 1 年：问题报告、掉线恢复、平台操作、登录、权限、租期、保活与共享盘告警；留 30 天：队列与 worker 事件。",
+      "跑实验遇到异常时，在终端运行 labmon report 可直接提交结构化问题报告到此页。",
+    ],
+    sec: "overview",
+  },
+  usage_scopes: {
+    title: "三套按人用量为什么不能直接相加",
+    def: "三个地方的统计机器范围和单位不同，各自用于不同目的：",
+    pts: [
+      "近 30 天使用记录：统计实验室平台机、自用机与公共固定机，不含个人电脑与 Colab。",
+      "公平份额：按调度任务卡·时计（决定排队先后）；Colab 用量：仅本人可见的个人付费算力。",
     ],
     sec: "people",
     userSec: "overview",
@@ -328,79 +528,213 @@ function helpDefaultSection(r) {
   return hit ? hit.id : (vis[0]?.id || "quickstart");
 }
 
-function helpTip(key) {
-  const t = HELP_TIPS[key];
-  if (!t) return "";
-  return `<button type="button" class="htip-btn" data-help="${esc(key)}" aria-label="${esc(t.title)} 说明" aria-expanded="false" aria-haspopup="dialog">?</button>`;
+function helpSecHasDeep(secId, deepKey) {
+  if (!deepKey || !HELP_DEEP_SPECS[deepKey]) return false;
+  if (deepKey === "full") return true;
+  const s = HELP_SECTIONS.find(x => x.id === secId);
+  return !!(s && (s.deeps || []).includes(deepKey));
 }
 
-let HTIP = null;   // 当前打开的问号微提示：{key, btn}
+// 注册到 common.js 唯一微提示引擎（#456、#769）
+helpTipConfig({
+  tips: HELP_TIPS,
+  closeIcon: () => icon("x"),
+  moreHtml: (key, t) => {
+    const sec = helpSecFor(key);
+    if (!sec) return "";
+    const hasDeep = helpSecHasDeep(sec, t.deep);
+    const deep = hasDeep ? ` data-help-deep="${esc(t.deep)}"` : "";
+    const lbl = hasDeep ? "查看图文步骤 →" : "查看详细说明 →";
+    return `<div class="htip-ft"><a class="htip-more" href="${esc(DH.help(sec))}" data-help-go="${esc(sec)}"${deep}>${lbl}</a></div>`;
+  },
+});
 
-function helpTipClose() {
-  const el = document.getElementById("htip");
-  if (el) { el.hidden = true; el.innerHTML = ""; }
-  if (HTIP?.btn) HTIP.btn.setAttribute("aria-expanded", "false");
-  HTIP = null;
+/* ---------- 抽屉内原地按需展开图文教程与架构/算法（#769） ---------- */
+let HELP_INTRO_PROM = null;        // fetch + 解析 Promise 缓存（单会话只拉取一次）
+let HELP_INTRO_DOC = null;         // 解析后的 {css, wrap, sections}
+let HELP_AUTO_DEEP = "";           // 从微提示跳转进帮助抽屉时自动展开的图文块 id
+const HELP_SHADOWS = new Set();    // 已挂载的 ShadowRoot 内嵌容器（用于同步深浅色）
+
+function helpCurrentTheme() {
+  const dt = document.documentElement?.dataset?.theme;
+  if (dt === "dark" || dt === "light") return dt;
+  try { return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light"; } catch (e) { return "light"; }
 }
 
-function helpTipPlace() {
-  if (!HTIP) return;
-  const el = document.getElementById("htip"), btn = HTIP.btn;
-  if (!el || el.hidden || !btn || btn.isConnected === false) return helpTipClose();
-  const vw = window.innerWidth || 1280, vh = window.innerHeight || 900;
-  const pad = 10;
-  if (vw <= 600) {
-    el.style.left = `${pad}px`;
-    el.style.right = `${pad}px`;
-    el.style.top = "";
-    el.style.bottom = "";
-    const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {bottom: 120, top: 96};
-    const h = el.offsetHeight || 180;
-    const below = r.bottom + 8 + h <= vh - pad;
-    const top = below ? Math.max(pad, r.bottom + 8) : Math.max(pad, Math.min(vh - h - pad, r.top - h - 8));
-    el.style.top = `${Math.round(top)}px`;
+function helpPruneShadows() {
+  for (const el of HELP_SHADOWS) {
+    if (!el.isConnected) HELP_SHADOWS.delete(el);
+  }
+}
+
+function helpSyncDeepThemes() {
+  helpPruneShadows();
+  const th = helpCurrentTheme();
+  for (const el of HELP_SHADOWS) el.setAttribute("data-theme", th);
+}
+
+try {
+  const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+  mq?.addEventListener?.("change", helpSyncDeepThemes);
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    new MutationObserver(helpSyncDeepThemes).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+  }
+} catch (e) {}
+
+function helpParseIntro(html) {
+  let css = "", wrap = null;
+  if (typeof DOMParser === "function") {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    css = [...doc.querySelectorAll("style")].map(s => s.textContent || "").join("\n");
+    wrap = doc.querySelector(".wrap") || doc.body;
+  } else {
+    const sm = html.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
+    css = sm ? sm[1] : "";
+    wrap = {innerHTML: html};
+  }
+  return {css, wrap, html};
+}
+
+function helpIntroFetch({retry = false} = {}) {
+  if (retry) { HELP_INTRO_PROM = null; HELP_INTRO_DOC = null; }
+  if (HELP_INTRO_DOC) return Promise.resolve(HELP_INTRO_DOC);
+  if (HELP_INTRO_PROM) return HELP_INTRO_PROM;
+  HELP_INTRO_PROM = api(HELP_INTRO_URL, {credentials: "same-origin"}, {retry: true})
+    .then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.text();
+    })
+    .then(html => {
+      HELP_INTRO_DOC = helpParseIntro(html);
+      return HELP_INTRO_DOC;
+    })
+    .catch(err => {
+      HELP_INTRO_PROM = null;
+      throw err;
+    });
+  return HELP_INTRO_PROM;
+}
+
+function helpBuildAlgoToc(algoSec) {
+  const items = [...algoSec.querySelectorAll(".algo[id]")].map(d => {
+    const h = d.querySelector("h3");
+    const txt = (h?.childNodes?.[0]?.textContent || h?.textContent || d.id).replace(/[：:].*$/, "").trim();
+    return `<a href="#${esc(d.id)}">${esc(txt)}</a>`;
+  });
+  if (!items.length) return null;
+  const nav = document.createElement("nav");
+  nav.className = "algo-toc";
+  nav.setAttribute("aria-label", "算法小节目录");
+  nav.innerHTML = items.join("");
+  return nav;
+}
+
+function helpMountIntro(bodyEl, specKey, parsed) {
+  const spec = HELP_DEEP_SPECS[specKey];
+  if (!spec || !bodyEl) return;
+  bodyEl.dataset.loaded = "1";
+  // 真实浏览器使用 open Shadow DOM 彻底隔离样式与 SVG id；DOM 桩环境优雅降级
+  helpPruneShadows();
+  if (typeof bodyEl.attachShadow === "function" && typeof document.createElement === "function" && parsed.wrap?.cloneNode) {
+    const sr = bodyEl.shadowRoot || bodyEl.attachShadow({mode: "open"});
+    const oldRoot = sr.querySelector?.(".intro-embed");
+    if (oldRoot) HELP_SHADOWS.delete(oldRoot);
+    sr.innerHTML = "";
+    const styleEl = document.createElement("style");
+    styleEl.textContent = parsed.css || "";
+    const root = document.createElement("div");
+    root.className = "intro-embed";
+    root.setAttribute("data-theme", helpCurrentTheme());
+    if (spec.full) {
+      root.appendChild(parsed.wrap.cloneNode(true));
+    } else {
+      for (const id of spec.ids || []) {
+        const node = parsed.wrap.querySelector?.(`#${id}`);
+        if (node) {
+          const clone = node.cloneNode(true);
+          if (spec.algoToc && id === "algos") {
+            const toc = helpBuildAlgoToc(clone);
+            const p = clone.querySelector("p.prose");
+            if (toc) (p ? p.after(toc) : clone.prepend(toc));
+          }
+          root.appendChild(clone);
+        }
+      }
+    }
+    // 外部链接新标签打开；内部 # 锚点在 ShadowRoot 内平滑滚动，绝不改主页面 hash
+    for (const a of root.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href") || "";
+      if (/^https?:\/\//i.test(href)) { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener"); }
+    }
+    root.addEventListener("click", e => {
+      const a = e.target?.closest?.("a[href]");
+      if (!a) return;
+      const href = a.getAttribute("href") || "";
+      if (!href.startsWith("#")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const targetId = href.slice(1);
+      if (!targetId) return;
+      const tgt = sr.getElementById(targetId);
+      if (tgt && typeof tgt.scrollIntoView === "function") tgt.scrollIntoView({behavior: "smooth", block: "start"});
+    });
+    sr.appendChild(styleEl);
+    sr.appendChild(root);
+    HELP_SHADOWS.add(root);
+    bodyEl.innerHTML = "";
+  } else {
+    // 非 Shadow DOM 降级（测试桩等）
+    bodyEl.innerHTML = `<div class="intro-embed" data-theme="${esc(helpCurrentTheme())}">${parsed.html || ""}</div>`;
+  }
+}
+
+function helpDeepLoad(det, {retry = false} = {}) {
+  if (!det) return;
+  const specKey = det.dataset?.helpDeep;
+  const bodyEl = det.querySelector?.(".help-deep-body");
+  if (!specKey || !HELP_DEEP_SPECS[specKey] || !bodyEl) return;
+  if (!retry && bodyEl.dataset?.loaded === "1") return;
+  if (!LIVE) {
+    bodyEl.dataset.loaded = "1";
+    bodyEl.innerHTML = `<div class="help-deep-msg sm mut">离线快照模式无法按需拉取图文指南；请经实时看板打开，或在仓库中直接查看 <code>docs/intro.html</code>。</div>`;
     return;
   }
-  el.style.right = "";
-  el.style.bottom = "";
-  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 120, top: 80, bottom: 100};
-  const w = el.offsetWidth || 320, h = el.offsetHeight || 160;
-  let left = r.left - 8;
-  if (left + w > vw - pad) left = vw - w - pad;
-  if (left < pad) left = pad;
-  let top = r.bottom + 8;
-  if (top + h > vh - pad && r.top - h - 8 >= pad) top = r.top - h - 8;
-  else if (top + h > vh - pad) top = Math.max(pad, vh - h - pad);
-  el.style.left = `${Math.round(left)}px`;
-  el.style.top = `${Math.round(top)}px`;
+  bodyEl.innerHTML = `<div class="help-deep-msg sm mut">正在加载图文说明…</div>`;
+  return helpIntroFetch({retry}).then(parsed => {
+    if (!det.isConnected) return;
+    helpMountIntro(bodyEl, specKey, parsed);
+  }).catch(err => {
+    if (!det.isConnected) return;
+    bodyEl.innerHTML = `<div class="help-deep-msg sm">加载图文说明失败（${esc(err?.message || "网络异常")}）。<button type="button" class="btn mini-btn" data-help-deep-retry="${esc(specKey)}">重试</button></div>`;
+  });
 }
 
-function helpTipToggle(btn) {
-  const key = btn?.dataset?.help;
-  if (!key || !HELP_TIPS[key]) return;
-  if (HTIP && HTIP.btn === btn) return helpTipClose();
-  helpTipClose();
-  const t = HELP_TIPS[key], sec = helpSecFor(key);
-  const el = document.getElementById("htip");
-  if (!el) return;
-  const pts = (t.pts || []).map(x => `<li>${esc(x)}</li>`).join("");
-  const more = sec ? `<div class="htip-ft"><a class="htip-more" href="${esc(DH.help(sec))}" data-help-go="${esc(sec)}">查看详细说明 →</a></div>` : "";
-  el.innerHTML = `<div class="htip-hd"><b>${esc(t.title)}</b><button type="button" class="ib htip-x" data-help-close aria-label="关闭说明">${icon("x")}</button></div>`
-    + `<p class="htip-def">${esc(t.def)}</p>`
-    + (pts ? `<ul class="htip-pts">${pts}</ul>` : "")
-    + more;
-  el.hidden = false;
-  btn.setAttribute("aria-expanded", "true");
-  HTIP = {key, btn};
-  helpTipPlace();
+function helpDeepOnToggle(det) {
+  if (det?.open) helpDeepLoad(det);
 }
 
-function helpIntroLink(hash = "", label = "查看完整架构与算法介绍（图文版）↗") {
-  if (!LIVE) return "";
-  return `<a class="btn mini-btn" href="${esc(HELP_INTRO_URL + hash)}" target="_blank" rel="noopener">${esc(label)}</a>`;
+function helpDrawerSync(pane) {
+  if (!HELP_AUTO_DEEP || !pane) return;
+  const key = HELP_AUTO_DEEP;
+  HELP_AUTO_DEEP = "";
+  const det = pane.querySelector?.(`details.help-deep[data-help-deep="${key}"]`);
+  if (!det) return;
+  det.open = true;
+  helpDeepLoad(det);
+  try { det.scrollIntoView?.({behavior: "smooth", block: "nearest"}); } catch (e) {}
+}
+
+function helpDeepBlock(specKey, {foot = false} = {}) {
+  const spec = HELP_DEEP_SPECS[specKey];
+  if (!spec) return "";
+  return `<details class="help-deep${foot ? " help-deep-foot" : ""}" data-help-deep="${esc(specKey)}">`
+    + `<summary class="help-deep-sum">${icon("chev")}<span>${esc(spec.label)}</span></summary>`
+    + `<div class="help-deep-body" data-own></div>`
+    + `</details>`;
 }
 
 function helpDrawer(secId) {
+  helpPruneShadows();
   const vis = helpVisibleSections();
   const target = HELP_SEC_ALIAS[secId] || secId;
   const cur = vis.find(s => s.id === target) || vis.find(s => s.id === helpDefaultSection(BG || route())) || vis[0];
@@ -410,21 +744,20 @@ function helpDrawer(secId) {
     return `<a class="help-tab${on ? " on" : ""}" href="${esc(DH.help(s.id))}"${on ? ' aria-current="page"' : ""}>${esc(s.short || s.title)}</a>`;
   }).join("");
   const blocks = (cur.blocks || []).map(b => `<section class="help-blk"><h3>${esc(b.h)}</h3><ul>${b.items.map(x => `<li>${esc(x)}</li>`).join("")}</ul></section>`).join("");
+  const deeps = (cur.deeps || []).length
+    ? `<div class="help-deeps">${cur.deeps.map(k => helpDeepBlock(k)).join("")}</div>` : "";
   const secLinks = (cur.links || []).map(([lbl, href]) => `<a class="btn mini-btn" href="${esc(href)}">${esc(lbl)}</a>`);
-  if (cur.id === "overview" && LIVE) secLinks.push(helpIntroLink("#algo"));
-  if (cur.id === "standalone" && LIVE) secLinks.push(helpIntroLink("#colab-guide", "Colab 图文教程 ↗"));
-  if (cur.id === "faq" && LIVE) secLinks.push(helpIntroLink("#push-guide", "手机推送配置图解 ↗"));
   const links = secLinks.length ? `<div class="help-links">${secLinks.join("")}</div>` : "";
   const idx = vis.findIndex(s => s.id === cur.id);
   const prev = idx > 0 ? vis[idx - 1] : null, next = idx >= 0 && idx < vis.length - 1 ? vis[idx + 1] : null;
   const pager = (prev || next)
     ? `<div class="help-pager">${prev ? `<a class="btn mini-btn" href="${esc(DH.help(prev.id))}">← ${esc(prev.short || prev.title)}</a>` : "<span></span>"}${next ? `<a class="btn mini-btn" href="${esc(DH.help(next.id))}">${esc(next.short || next.title)} →</a>` : ""}</div>`
     : "";
-  const foot = LIVE ? `<div class="help-links">${helpIntroLink("")}</div>` : "";
+  const foot = `<div class="help-foot">${helpDeepBlock("full", {foot: true})}</div>`;
   return dHead(`<span class="fav">${icon("help")}</span>`, "使用说明", adm ? "常用指南、算力池与平台运维" : "快速上手、排队状态与常见问题")
     + `<div class="db help-db" id="help-drawer" data-help-sec="${esc(cur.id)}">`
     + `<nav class="help-tabs" aria-label="使用说明目录">${tabs}</nav>`
-    + `<div class="card help-card"><div class="help-chd"><h2>${esc(cur.title)}</h2><p class="sm mut">${esc(cur.intro)}</p></div>${blocks}${links}</div>`
+    + `<div class="card help-card"><div class="help-chd"><h2>${esc(cur.title)}</h2><p class="sm mut">${esc(cur.intro)}</p></div>${blocks}${deeps}${links}</div>`
     + pager
     + foot
     + `</div>`;

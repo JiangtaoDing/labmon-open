@@ -243,7 +243,7 @@ function poolSummaryCard() {
       <td class="r">${q.lists || 0}</td>
       <td class="r">${q.backlog || 0}</td></tr>`;
   }).join("");
-  return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("向算力池提交的清单登记在池的共享队列里，池内各台按人公平份额逐行认领")}>池内各台按人公平份额逐行认领</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
+  return `<div class="card"><div class="chd wrap"><b>共有算力池</b>${helpTip("pool_mode")}<span class="sm mut" ${tip("向算力池提交的清单登记在池的共享队列里，池内各台按人公平份额逐行认领")}>池内各台按人公平份额逐行认领</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
     <div class="scroll"><table class="pooltbl"><tr class="m-hd"><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">共享清单</th><th class="r">积压行</th></tr>${rows}</table></div></div>`;
 }
 
@@ -1008,7 +1008,7 @@ function poolPage() {
   const P = D.pool, admin = LIVE && !!ME?.admin, msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return `<div class="card empty">当前没有可用的共有型算力池（或你的账号不在任何共有池成员列表中）。</div>`;
-    return msg + `<div class="card"><div class="chd wrap"><b>共有型算力池</b><span class="sp"></span>${poolNewBtn("pri")}</div>
+    return msg + `<div class="card"><div class="chd wrap"><b>共有型算力池</b>${helpTip("pool_mode")}<span class="sp"></span>${poolNewBtn("pri")}</div>
       <div class="rn-note">还没有配置共有型算力池。将多台共用同一共享盘的常驻集群主机组成算力池后，组员只需向算力池提交清单，池内各台按人公平份额逐行认领其中的任务。</div>
       ${!canPoolManage() ? `<div class="sm mut" style="margin-top:8px">${POOL_LAN_TIP}</div>` : ""}</div>` + poolCandBar(admin) + schedCard();
   }
@@ -2074,7 +2074,7 @@ function renewCard(h) {
   const lease = h.lease_end ? `${ts(h.lease_end)} 到期（${leaseRem(h.lease_end)}）` : "租期未知";
   const k = P.h.lastIndexOf('<div class="rn">'), go = `<button class="btn pri" data-fop="ka" data-id="${esc(h.id)}" ${tip("只等 ssh、拉起 worker，不碰平台")}>${icon("renew")}继续</button>`;
   const body = !lent && run?.error && run.servers?.[h.id]?.up && k >= 0 ? P.h.slice(0, k + 16) + go + P.h.slice(k + 16) : P.h;     // 「继续」放在「知道了」前面
-  return `<div class="card"><div class="chd"><b style="display:inline-flex;align-items:center;gap:6px">${icon("cloud")}平台续租</b><span class="sm mut">${lease}</span></div>${body}</div>`;
+  return `<div class="card"><div class="chd"><b style="display:inline-flex;align-items:center;gap:6px">${icon("cloud")}平台续租</b>${helpTip("scm_renew")}<span class="sm mut">${lease}</span></div>${body}</div>`;
 }
 async function renewAct(act, id) {               // 预备续租、取消预备（续租本身走组内操作）
   delete RERR[id];

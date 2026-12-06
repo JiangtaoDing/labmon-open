@@ -239,6 +239,18 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 .dline { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .dline .bar.xs { width: 44px; flex: none; }
 .dline .dl-sc { font-size: 10.5px; }
+/* 就地 ? 问号微提示（#769，复用 common.js 唯一引擎） */
+.htip-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin: 0 2px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); color: var(--muted); font: 600 11px/1 inherit; cursor: pointer; vertical-align: middle; flex: none; transition: border-color .15s, color .15s, background .15s; }
+.htip-btn:hover, .htip-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
+.htip-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.htip-pop { position: fixed; z-index: 120; width: min(340px, calc(100vw - 20px)); max-height: calc(100vh - 20px); overflow-y: auto; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); box-shadow: 0 10px 30px rgba(15, 23, 42, .18); font-size: 13px; line-height: 1.55; }
+.htip-pop[hidden] { display: none; }
+.htip-hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.htip-hd b { font-size: 13.5px; flex: 1; min-width: 0; }
+.htip-x { width: 24px; height: 24px; flex: none; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.htip-x:hover { background: var(--soft); color: var(--fg); }
+.htip-def { margin: 0 0 6px; color: var(--fg); }
+.htip-pts { margin: 0; padding-left: 16px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
 </style>
 </head>
 <body>
@@ -253,10 +265,38 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   </div>
 </div>
 <div id="tip"></div>
+<div id="htip" class="htip-pop" role="dialog" aria-label="功能说明" hidden></div>
 <script>
 let ME = /*__ME__*/null;        // 看板账号（#160）：看板服务发页面时填，见 common.js 的 canOps
 let D = /*__DATA__*/null;
 /*__JS:common.js__*/
+// 项目页就地 ? 微提示（#769，复用 common.js 唯一引擎）
+const PAGE_HELP_TIPS = {
+  p_tl: {
+    title: "时间线「按车道 / 按主机」与依赖线",
+    def: "实心为已跑、渐变半透为在跑、浅框为推演排队；可拖动平移、滚轮缩放，点条可跳到明细。",
+    pts: [
+      "有共享清单时：「按车道」把同条共享清单合并在共享池行下看整体排队；「按主机」展开到各物理机查看整机 GPU / CPU 折线。",
+      "淡虚线表示 after= 前置依赖，悬停任意任务条即高亮整条依赖链（右上角可关常驻虚线）。",
+    ],
+  },
+  p_groups: {
+    title: "计划项归组与预计完成时间",
+    def: "按 monitor.toml 里的 groups / 自动前缀规则把任务归组，预计完成取组内最晚推演结束时刻。",
+    pts: [
+      "点任意计划项即可筛选下方明细；已跑完超过 1 天或数量过多时自动收进底部小方块行，点开可展开。",
+    ],
+  },
+  p_running: {
+    title: "运行中进度、速度与超估时",
+    def: "进度条按开始到预计结束的比例推进，速度来自日志最新步数；超估时会以琥珀色标出超出时长。",
+    pts: [
+      "若任务开头加载久还没打步数，会暂用同类历史或清单估时；悬停或点开行看具体估算来源，多任务时可切紧凑视图。",
+    ],
+  },
+};
+helpTipConfig({tips: PAGE_HELP_TIPS});
+helpTipBind();
 // 本机存的设置（common.js 的 mkStore），键名按项目标题分开：SS 只存这一次浏览（滚动位置、展开了什么），LS 长期存（筛选、时间线视图）
 const KEY = "labmon:" + (D && D.title || "");
 const SS = mkStore(KEY, sessionStorage), LS = mkStore(KEY);
@@ -1233,7 +1273,7 @@ function tlItems(c) {
     expiryLegend()];
 }
 function timelineCard() {
-  return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span><span class="sm mut" id="tllegend"></span><span class="sp"></span>
+  return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span>${helpTip("p_tl")}<span class="sm mut" id="tllegend"></span><span class="sp"></span>
     <span id="tlbar" class="row" style="gap:6px"></span></div>
     <div id="tlbox" style="margin-top:6px"></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}"></div></div>`;
 }
@@ -1796,7 +1836,7 @@ function groupsCard() {
   const cal = withR.map(g => `${esc(g.label)} ×${span(g)}`).join(" · ");
   const calTip = "各类任务（去掉种子编号的名字）实际耗时 / 清单估时；排队任务的预计时长已按此折算。同类还没跑完过的依次借同 tag、同名字前缀、同一清单、本项目的比值（各取中位数）\n"
     + withR.map(g => g.label + "\n" + g.ratios.map(x => "  " + ratioText(x) + (x.open ? "" : "（都跑完了）")).join("\n")).join("\n");
-  return `<div class="card"><div class="row"><span class="hd">计划项</span><span class="sp"></span><span class="sm mut">完成数 · 预计完成</span></div>${rows}
+  return `<div class="card"><div class="row"><span class="hd">计划项</span>${helpTip("p_groups")}<span class="sp"></span><span class="sm mut">完成数 · 预计完成</span></div>${rows}
     ${cal ? `<div class="sm mut" style="margin-top:4px" ${tip(calTip)}>实际 / 估时：${cal}</div>` : ""}</div>`;
 }
 
@@ -1810,7 +1850,7 @@ function runningCard() {
   }).join("");
   const run = D.jobs.filter(j => j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
   const sw = many ? `<div class="seg">${[["compact", "紧凑"], ["full", "详细"]].map(([k, v]) => `<button data-rv="${k}" class="${(compact ? "compact" : "full") === k ? "on" : ""}">${v}</button>`).join("")}</div>` : "";
-  return `<div class="card"><div class="row"><span class="hd">运行中</span>${many ? `<span class="sm mut">${run.length} 个</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">进度 · 速度</span>`}</div>
+  return `<div class="card"><div class="row"><span class="hd">运行中</span>${helpTip("p_running")}${many ? `<span class="sm mut">${run.length} 个</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">进度 · 速度</span>`}</div>
     ${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">没有正在运行的任务</div>`}</div>`;
 }
 // 运行中卡详细视图的一条在跑任务

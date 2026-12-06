@@ -1408,6 +1408,31 @@ body.more-open { overflow: hidden; }
 .help-blk ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); line-height: 1.55; }
 .help-links { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .help-pager { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.help-deeps { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.help-deep { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; min-width: 0; }
+.help-deep-foot { background: var(--card); }
+.help-deep-sum { display: flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 13px; font-weight: 600; color: var(--fg); cursor: pointer; list-style: none; user-select: none; }
+.help-deep-sum::-webkit-details-marker { display: none; }
+.help-deep-sum .ico { width: 15px; height: 15px; color: var(--muted); transition: transform .15s; flex: none; transform: rotate(-90deg); }
+.help-deep[open] > .help-deep-sum { border-bottom: 1px solid var(--line); color: var(--accent); }
+.help-deep[open] > .help-deep-sum .ico { transform: rotate(0deg); color: var(--accent); }
+.help-deep-body { padding: 10px 12px; min-width: 0; max-width: 100%; overflow-x: clip; }
+.help-deep-msg { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
+.help-foot { min-width: 0; }
+/* 推送设置弹窗内分步拿值指引（#769） */
+.push-guide { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12px; line-height: 1.55; }
+.push-guide-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }
+.push-guide-hd b { font-size: 12.5px; color: var(--fg); }
+.push-guide-more { font-size: 12px; font-weight: 600; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.push-guide-more:hover { text-decoration: underline; }
+.push-guide-ol { margin: 0; padding-left: 16px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+.push-guide-ol b { color: var(--fg); }
+.push-guide-ol code { font-size: 11.5px; overflow-wrap: anywhere; }
+/* 抽屉返回上一抽屉的显眼胶囊按钮（#769，配合 DSTACK） */
+.dback-btn { display: inline-flex; align-items: center; gap: 3px; max-width: 132px; padding: 3px 8px 3px 5px; font-weight: 600; flex: none; }
+.dback-btn .ico { width: 14px; height: 14px; flex: none; }
+.dback-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 480px) { .dback-btn { max-width: 104px; padding: 3px 7px 3px 4px; } }
 @media (max-width: 860px) {
   body { flex-direction: column; }
   #side { display: none; }                                               /* 侧栏换成底栏 + 「更多」 */

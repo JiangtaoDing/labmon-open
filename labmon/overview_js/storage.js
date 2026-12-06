@@ -505,6 +505,7 @@ function diskTab() {
     const me = (K.owners || [])[0] || null, al = K.alerts || [];
     const s = storageOverviewCard({
       title: "共享盘",
+      help: helpTip("disk_overview"),
       sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量与本人目录用量`,
       card: true,
       kpis: [
@@ -524,6 +525,7 @@ function diskTab() {
   const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
   let s = storageOverviewCard({
     title: "共享盘",
+    help: helpTip("disk_overview"),
     sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；总量与剩余每分钟读 df，按人的用量见下表`,
     card: true,
     kpis: [
