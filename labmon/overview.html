@@ -1355,7 +1355,8 @@ body.more-open { overflow: hidden; }
 .urow.sm-row { padding: 7px 0; }
 
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
-       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
+       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
+#tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 25; }
 /* 前端版本更新待刷新温和提示条（#559，common.js 创建与控制） */
 .ui-reload-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 150; max-width: calc(100vw - 24px);
                  display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-radius: 10px;

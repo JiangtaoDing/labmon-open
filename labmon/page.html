@@ -44,7 +44,14 @@ body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--f
 .alerts div { padding: 2px 0; overflow-wrap: anywhere; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px 9px; min-width: 0; }
-.kpi .k { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi[data-kpi] { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.kpi[data-kpi]:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); box-shadow: 0 2px 8px rgba(15, 23, 42, .06); }
+.kpi[data-kpi]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.kpi[data-kpi].on { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+.kpi .k { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 4px; min-width: 0; }
+.kpi .k .kt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi .k .kh { flex: none; font-size: 10.5px; color: var(--faint); transition: color .15s; }
+.kpi[data-kpi]:hover .k .kh, .kpi[data-kpi].on .k .kh { color: var(--accent); }
 .kpi .v { font-size: 20px; font-weight: 650; line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .kpi .v small { font-size: 12px; font-weight: 400; color: var(--muted); }
 .kpi .s { font-size: 11.5px; color: var(--muted); line-height: 1.4; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
@@ -110,7 +117,32 @@ svg rect.j { cursor: pointer; }
 #tlbox { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
 .ch { width: 100%; cursor: crosshair; }
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
-       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
+       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
+#tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 25; }
+/* 顶部 KPI 卡片完整可滚动详情抽屉（#733）：宽屏右侧抽屉、窄屏底部抽屉，按 viewBand() 落在可见视口内 */
+.kpop-bg { position: fixed; left: 0; right: 0; top: 0; height: 100vh; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: flex-end; align-items: stretch; padding: 0; touch-action: none; }
+.kpop-bg[hidden] { display: none; }
+.kpop { width: min(460px, calc(100vw - 24px)); height: 100%; max-height: 100%; display: flex; flex-direction: column;
+        background: var(--card); color: var(--fg); border-left: 1px solid var(--line); border-radius: 12px 0 0 12px;
+        box-shadow: -8px 0 32px rgba(15, 23, 42, .22); overflow: hidden; }
+.kpop-hd { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); flex: none; touch-action: none; }
+.kpop-t { flex: 1; min-width: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.kpop-x { flex: none; min-width: 28px; min-height: 26px; padding: 1px 8px; font-size: 13px; line-height: 1.2; }
+.kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; padding: 11px 14px 16px; user-select: text; -webkit-user-select: text; min-width: 0; outline: none; }
+.kpop-bd:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.kpop-note { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.kpop-sec { margin-top: 10px; }
+.kpop-sec:first-child { margin-top: 0; }
+.kpop-sh { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
+.kpop-list { display: flex; flex-direction: column; gap: 6px; }
+.kpop-item { padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--soft) 45%, var(--card)); min-width: 0; }
+.kpop-item.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 7%, var(--card)); }
+.kpop-item.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); }
+.kpop-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.kpop-main { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.kpop-val { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.kpop-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; overflow-wrap: anywhere; }
+.kpop-cmd { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--muted); margin-top: 3px; word-break: break-all; line-height: 1.4; }
 /* 前端版本更新待刷新温和提示条（#559，common.js 创建与控制） */
 .ui-reload-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 150; max-width: calc(100vw - 24px);
                  display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-radius: 10px;
@@ -166,6 +198,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .kpi { padding: 7px 9px 8px; }
   .kpi .v { font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
   .kpi .s { font-size: 11px; -webkit-line-clamp: 3; }
+  .kpop-bg { justify-content: stretch; align-items: flex-end; }
+  .kpop { width: 100%; height: auto; max-height: 82%; border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; box-shadow: 0 -8px 28px rgba(15, 23, 42, .24); }
+  .kpop-hd { padding: 10px 12px; }
+  .kpop-bd { padding: 10px 12px 16px; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .hide-sm { display: none; }
   .grow { grid-template-columns: minmax(68px, 8.5em) minmax(0, 1fr) auto auto; gap: 6px; }
@@ -199,6 +235,15 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 </head>
 <body>
 <div id="app"></div>
+<div id="kpi-modal" class="kpop-bg" hidden>
+  <div class="kpop" role="dialog" aria-modal="true" aria-labelledby="kpi-modal-t">
+    <div class="kpop-hd">
+      <div class="kpop-t" id="kpi-modal-t"></div>
+      <button type="button" class="btn kpop-x" data-kpi-close aria-label="关闭">✕</button>
+    </div>
+    <div class="kpop-bd" id="kpi-modal-bd" tabindex="0"></div>
+  </div>
+</div>
 <div id="tip"></div>
 <script>
 let ME = /*__ME__*/null;        // 看板账号（#160）：看板服务发页面时填，见 common.js 的 canOps
@@ -552,29 +597,82 @@ function topline() {
   return s + alertBox(D.alerts, SS.get("agal", false));
 }
 
-/* ---------- 指标块 ---------- */
+/* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
+let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null, KPI_VP = null;
+const kpiTipText = (...parts) => [...parts.filter(Boolean), "点击查看完整明细"].join("\n");
+const kpiCardHtml = (id, titleHtml, valHtml, midHtml, subHtml, hoverText, valStyle = "") =>
+  `<div class="kpi${KPI_OPEN === id ? " on" : ""}" data-kpi="${id}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="${KPI_OPEN === id ? "true" : "false"}" ${tip(hoverText)}>`
+  + `<div class="k"><span class="kt">${titleHtml}</span><span class="kh">明细</span></div>`
+  + `<div class="v"${valStyle ? ` style="${valStyle}"` : ""}>${valHtml}</div>${midHtml}${subHtml ? `<div class="s">${subHtml}</div>` : ""}</div>`;
+const kpiSecHtml = (title, itemsHtml, count = null) =>
+  `<div class="kpop-sec"><div class="kpop-sh">${esc(title)}${count != null ? ` <span class="badge b-mute">${count}</span>` : ""}</div><div class="kpop-list">${itemsHtml}</div></div>`;
+const kpiItemHtml = ({main, val = "", valCls = "", sub = "", cmd = "", level = "", meter = ""}) =>
+  `<div class="kpop-item${level ? " " + level : ""}"><div class="kpop-row"><span class="kpop-main">${main}</span>${val ? `<span class="kpop-val"${valCls ? ` style="color:var(--${valCls})"` : ""}>${val}</span>` : ""}</div>${meter}${sub ? `<div class="kpop-sub">${sub}</div>` : ""}${cmd ? `<div class="kpop-cmd">${cmd}</div>` : ""}</div>`;
+
 function kpis() {
-  const out = [], since = NOW - 6 * 3600;
-  // 全部完成与里程碑余量
+  const out = [], map = {}, since = NOW - 6 * 3600;
+  // 1) 全部完成与里程碑余量
   const next = (D.markers || []).filter(m => m.ts > NOW).sort((a, b) => a.ts - b.ts)[0];
   const end = D.all_done_ts;
   const prepping = D.lanes.some(l => l.prep && l.unfinished && !l.paused);   // 临时主机还在准备（#576）：完成时刻未知
   let meter = "", sub = end ? `剩余约 ${dur(end - NOW)}` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
+  let mileNote = "";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
     meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${ts(end)} → ${next.label} ${ts(next.ts)}`});
     sub = late ? `<span style="color:var(--bad)">晚于${esc(next.label)} ${dur(end - next.ts)}</span>` : `距${esc(next.label)}余 ${dur(next.ts - end)}`;
+    mileNote = late ? `晚于 ${next.label}（${ts(next.ts)}）${dur(end - next.ts)}` : `距 ${next.label}（${ts(next.ts)}）余 ${dur(next.ts - end)}`;
   }
   const busy = D.lanes.filter(l => l.unfinished && l.eta_ts).sort((a, b) => b.eta_ts - a.eta_ts);
-  const lt = busy.map(l => `${ts(l.eta_ts)}  ${laneName(l, D.hosts)}${l.started === false ? "（未启动，按现在开跑估）" : l.has_hold ? "（含暂停）" : ""}${l.overrun ? "（当前任务已超估时，会更晚）" : ""}`).join("\n");
   const paused = D.lanes.filter(l => l.paused), holding = D.lanes.some(l => l.has_hold && l.unfinished);
   const over = busy.filter(l => l.overrun);
   if (over.length) sub += ` · <span style="color:var(--warn)">有任务超估时</span>`;
   if (paused.length) sub += ` · <span style="color:var(--warn)">${paused.length} 条车道暂停，未计入</span>`;
   else if (holding) sub += " · 含暂停";
-  out.push(`<div class="kpi" ${lt ? tip("各车道预计完成：\n" + lt + (paused.length ? "\n已暂停（不计入）：" + paused.map(l => laneName(l, D.hosts)).join("、") : "") + (holding ? "\n含暂停任务，" + (holdGuess(D.jobs) ? "没写 after= 的时长按估时猜" : "按它等的任务预计结束算") : "")) : ""}><div class="k">全部完成${busy.length > 1 ? ` · 最晚 ${esc(laneName(busy[0], D.hosts))}` : ""}</div>
-    <div class="v">${end ? ts(end) : "—"}</div>${meter}<div class="s">${sub}</div></div>`);
-  // GPU 与显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
+  const holdNote = holding ? "含暂停任务，" + (holdGuess(D.jobs) ? "没写 after= 的时长按估时猜" : "按它等的任务预计结束算") : "";
+  const doneNotes = [
+    end ? `预计全部完成：${ts(end)}（剩余约 ${dur(end - NOW)}）` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? noWorkTip(D.no_work_since) : "当前没有未完成的任务",
+    mileNote,
+    busy.length ? `未完成车道 ${busy.length} 条${busy.length > 1 ? `，最晚 ${laneName(busy[0], D.hosts)}（${ts(busy[0].eta_ts)}）` : ""}` : "",
+    paused.length ? `已暂停（不计入）：${paused.length} 条` : "",
+    holdNote,
+  ].filter(Boolean);
+  const doneHover = kpiTipText(doneNotes.join("\n"));
+  const doneSections = [];
+  if (busy.length) {
+    doneSections.push(kpiSecHtml("各车道预计完成", busy.map(l => {
+      const tags = [
+        l.started === false ? "未启动，按现在开跑估" : "",
+        l.has_hold ? "含暂停" : "",
+        l.overrun ? "当前任务已超估时，会更晚" : "",
+      ].filter(Boolean);
+      return kpiItemHtml({
+        main: esc(laneName(l, D.hosts)),
+        val: esc(ts(l.eta_ts)),
+        valCls: l.overrun ? "warn" : "",
+        sub: [l.eta_ts > NOW ? `剩余约 ${dur(l.eta_ts - NOW)}` : "即将完成", ...tags].join(" · "),
+        level: l.overrun ? "warn" : "",
+      });
+    }).join(""), busy.length));
+  }
+  if (paused.length) {
+    doneSections.push(kpiSecHtml("已暂停（不计入）", paused.map(l => kpiItemHtml({
+      main: esc(laneName(l, D.hosts)),
+      val: "已暂停",
+      valCls: "warn",
+      sub: esc(laneState(l)),
+      level: "warn",
+    })).join(""), paused.length));
+  }
+  map.done = {
+    id: "done",
+    title: `全部完成${busy.length > 1 ? ` · 最晚 ${laneName(busy[0], D.hosts)}` : ""}`,
+    body: `<div class="kpop-note">${esc(doneNotes.join("\n"))}</div>${doneSections.join("")}`,
+  };
+  out.push(kpiCardHtml("done", `全部完成${busy.length > 1 ? ` · 最晚 ${esc(laneName(busy[0], D.hosts))}` : ""}`,
+    end ? ts(end) : "—", meter, sub, doneHover));
+
+  // 2) GPU 与 3) 显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
   const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map(g => ({...g, host: h})) : []);
   const hostColorIdx = new Map();
   gl.forEach((g, k) => { if (!hostColorIdx.has(g.host.id)) hostColorIdx.set(g.host.id, k); });
@@ -589,35 +687,45 @@ function kpis() {
     const ut = g => utilText(gpuBusy(g.host, g.index), g.util), U = utilText(utilAvg(gl.map(g => gpuBusy(g.host, g.index)), gl.map(g => g.util)));
     const mine = utilMine(D.gpu_mine);
     // 卡与显存是整台主机的（含同机别的项目与 labmon 之外的进程）：本项目没任务在跑时写明，免得看成自己的
-    const whole = "整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 " + D.jobs.filter(j => j.status === "running" && !j.hold).length + " 个任务\n";
+    const whole = "整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 " + D.jobs.filter(j => j.status === "running" && !j.hold).length + " 个任务";
     // 是不是别人在用按此刻值判（只有保活时按 0）：近 10 分钟平均里可能还有本项目刚跑完的负载（#54 审查）
     const notMine = !D.jobs.some(j => j.status === "running" && !j.hold) && (avg(gl.map(g => gpuBusy(g.host, g.index)?.now ?? g.util)) || 0) > 5;
-    let sub;
+    const gRows = gl.map((g, k) => ({g, k, t: ut(g)}));
+    const gRanked = [...gRows].sort((a, b) => (b.t.v ?? -1) - (a.t.v ?? -1));
+    let gSub;
     if (gpuSum) {
-      const ranked = gl.map(g => { const t = ut(g); return {g, v: t.v, t}; }).filter(x => x.v != null).sort((a, b) => b.v - a.v);
+      const ranked = gRanked.filter(x => x.t.v != null);
       const hi = ranked[0], lo = ranked[ranked.length - 1];
-      const ext = hi && lo ? (hi.g === lo.g || Math.round(hi.v) === Math.round(lo.v)
+      const ext = hi && lo ? (hi.g === lo.g || Math.round(hi.t.v) === Math.round(lo.t.v)
         ? `全卡 ${hi.t.big}`
         : `高 ${esc(gname(hi.g))} ${hi.t.big} · 低 ${esc(gname(lo.g))} ${lo.t.big}`) : "";
       // 多机摘要模式下保底保留「非本项目在跑」与「本项目近 24 小时」，绝不被 2 行截断吞掉
-      sub = notMine
+      gSub = notMine
         ? [`<span style="color:var(--warn)">本项目没有任务在跑：是别的项目或进程在用</span>`, mine ? esc(mine.sub) : ext].filter(Boolean)
         : [ext, mine ? esc(mine.sub) : ""].filter(Boolean);
     } else {
-      sub = [gl.length > 1 ? gl.map((g, k) => dot(k, `${esc(gname(g))} ${ut(g).big}`)).join(" · ") : esc(U.sub), mine ? esc(mine.sub) : "",
+      gSub = [gl.length > 1 ? gRows.map(({g, k, t}) => dot(k, `${esc(gname(g))} ${t.big}`)).join(" · ") : esc(U.sub), mine ? esc(mine.sub) : "",
         notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
     }
-    const gTipItems = gl.map(g => { const t = ut(g); return {
-      val: t.v ?? -1,
-      text: `${g.host.label} GPU${g.index} ${g.name}\n  利用率 ${t.big}（${t.span}）${t.sub ? " · " + t.sub : ""} · ${f1(g.temp, 0)}°C · ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`,
-    }; });
     const gChart = gpuSum
       ? summaryChart(series, {t0: since, t1: NOW, ymax: 100, H: 22, color: "var(--accent)", fmt: v => f1(v, 0) + "%"})
       : chart({series, t0: since, t1: NOW, ymax: 100, H: 22, area: gl.length === 1, fmt: v => f1(v, 0) + "%"});
-    out.push(`<div class="kpi" ${tip(whole + U.tip + "\n\n" + clipTipLines(gTipItems, {sortKey: x => x.val, unit: "卡"}).join("\n") + (mine ? "\n\n" + mine.tip : ""))}>
-      <div class="k">GPU 利用率 · ${gl.length} 卡 · 整机</div><div class="v">${U.big.replace("%", "")}<small>%${U.span && U.span !== "此刻" ? " " + U.span : ""}${gl.length > 1 ? " 平均" : ""}</small></div>
-      ${gChart}
-      ${sub.length ? `<div class="s">${sub.join("<br>")}</div>` : ""}</div>`);
+    const gpuNotes = [whole, U.tip, mine ? mine.tip : "", notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
+    const gpuHover = kpiTipText(gpuNotes.join("\n"));
+    map.gpu = {
+      id: "gpu",
+      title: `GPU 利用率 · ${gl.length} 卡 · 整机`,
+      body: `<div class="kpop-note">${esc(gpuNotes.join("\n\n"))}</div>`
+        + kpiSecHtml("各卡利用率、温度与功耗", gRanked.map(({g, t}) => kpiItemHtml({
+          main: `${esc(g.host.label)} · GPU${g.index} <span class="mut sm">${esc(g.name || "")}</span>`,
+          val: `${esc(t.big)} <span class="mut sm">(${esc(t.span)})</span>`,
+          sub: [t.sub ? esc(t.sub) : "", `温度 ${f1(g.temp, 0)}°C`, `功耗 ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`].filter(Boolean).join(" · "),
+        })).join(""), gRanked.length),
+    };
+    out.push(kpiCardHtml("gpu", `GPU 利用率 · ${gl.length} 卡 · 整机`,
+      `${U.big.replace("%", "")}<small>%${U.span && U.span !== "此刻" ? " " + U.span : ""}${gl.length > 1 ? " 平均" : ""}</small>`,
+      gChart, gSub.join("<br>"), gpuHover));
+
     const used = sum(gl.map(g => g.mem_used)) / 1024, tot = sum(gl.map(g => g.mem_total)) / 1024;     // 显存探针给的是 MiB
     const procs = D.hosts.flatMap(h => (h.gpu_procs || []).map(p => ({...p, host: h})));
     let memFull = 0, memUse = 0, memIdle = 0;
@@ -651,22 +759,37 @@ function kpis() {
       memSub = gl.length > 1 ? gl.map((g, k) => dot(k, `${esc(gname(g))} 余${f1((g.mem_total - g.mem_used) / 1024, 0)}G`)).join(" · ")
         : `${procs.length} 个进程 · 余 ${f1(tot - used, 0)} GiB`;
     }
-    const mCardItems = gl.map(g => ({
-      val: g.mem_total ? g.mem_used / g.mem_total : 0,
-      text: `${g.host.label} GPU${g.index}：已用 ${f1(g.mem_used / 1024)} / ${f1(g.mem_total / 1024, 0)} GiB，余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB`,
-    }));
-    const mProcItems = procs.map(p => ({
-      val: p.mem || 0,
-      text: `${multi ? hostShort(p.host) + " " : ""}PID ${p.pid}  ${f1(p.mem / 1024)} GiB  ${(p.cmd || "").slice(0, 60)}`,
-    }));
-    const mBucketTip = memSum ? `满载(>90%) ${memFull} · 在用 ${memUse} · 空闲 ${memIdle}\n` : "";
-    out.push(`<div class="kpi" ${tip(whole + mBucketTip + clipTipLines(mCardItems, {sortKey: x => x.val, unit: "卡"}).join("\n")
-      + "\n" + (mProcItems.length ? clipTipLines(mProcItems, {sortKey: x => x.val, unit: "个进程"}).join("\n") : "无 GPU 进程"))}>
-      <div class="k">显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机</div><div class="v">${f1(used, 0)}<small> / ${f1(tot, 0)} GiB</small></div>
-      ${memBar}
-      <div class="s">${memSub}</div></div>`);
+    const mCards = [...gl].sort((a, b) => (b.mem_total ? b.mem_used / b.mem_total : 0) - (a.mem_total ? a.mem_used / a.mem_total : 0));
+    const mProcs = [...procs].sort((a, b) => (b.mem || 0) - (a.mem || 0));
+    const mBucketLine = `满载(>90%) ${memFull} · 在用 ${memUse} · 空闲 ${memIdle}`;
+    const memNotes = [whole, `总已用 ${f1(used)} / ${f1(tot, 0)} GiB（余 ${f1(tot - used)} GiB）`, memSum ? mBucketLine : "", `共 ${gl.length} 卡，${mProcs.length} 个 GPU 进程`].filter(Boolean);
+    const memHover = kpiTipText(memNotes.join("\n"));
+    map.mem = {
+      id: "mem",
+      title: `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
+      body: `<div class="kpop-note">${esc(memNotes.join("\n"))}</div>`
+        + kpiSecHtml("各卡显存", mCards.map(g => {
+          const frac = g.mem_total ? g.mem_used / g.mem_total : 0, hi = frac > 0.9;
+          return kpiItemHtml({
+            main: `${esc(g.host.label)} · GPU${g.index}`,
+            val: `${f1(g.mem_used / 1024)} / ${f1(g.mem_total / 1024, 0)} GiB`,
+            valCls: hi ? "bad" : "",
+            meter: segBar([{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : "var(--accent)"}], {cls: "meter"}),
+            sub: `剩余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB（${f1(frac * 100, 0)}%）${hi ? " · 满载" : ""}`,
+            level: hi ? "bad" : "",
+          });
+        }).join(""), mCards.length)
+        + kpiSecHtml("GPU 进程", mProcs.length ? mProcs.map(p => kpiItemHtml({
+          main: `${multi ? esc(hostShort(p.host)) + " · " : ""}PID ${esc(p.pid)}`,
+          val: `${f1((p.mem || 0) / 1024)} GiB`,
+          cmd: esc(p.cmd || "—"),
+        })).join("") : `<div class="kpop-note" style="margin:0">无 GPU 进程</div>`, mProcs.length),
+    };
+    out.push(kpiCardHtml("mem", `显存${memSum ? ` · ${gl.length} 卡` : gl.length > 1 ? " · 逐卡" : ""} · 整机`,
+      `${f1(used, 0)}<small> / ${f1(tot, 0)} GiB</small>`, memBar, memSub, memHover));
   }
-  // CPU 占用：整机容器 CPU 实时核数/配额与百分比，限流或高占用给出清晰颜色提示（#208）；≥ 4 台切换多机摘要模式，异常主机前置（#259）
+
+  // 4) CPU 占用：整机容器 CPU 实时核数/配额与百分比，限流或高占用给出清晰颜色提示（#208）；≥ 4 台切换多机摘要模式，异常主机前置（#259）
   const cl = D.hosts.filter(h => h.ok && !h.pool && !h.returned).map(h => ({h, c: cpuView(h)})).filter(x => x.c.has);
   if (cl.length) {
     const cpuSum = cl.length >= 4;
@@ -692,6 +815,8 @@ function kpis() {
       const txt = `${cl.length > 1 ? esc(hostShort(h)) + " " : "CPU "}<span style="${c.level ? `color:var(--${c.level})` : ""}">${esc(val)}</span>${tag}`;
       return cl.length > 1 ? dot(h, k, txt) : txt;
     };
+    const thrH = cl.filter(x => x.c.alert || x.c.throttled).sort((a, b) => (b.c.alert - a.c.alert) || ((b.c.thr ?? 0) - (a.c.thr ?? 0)));
+    const hiH = cl.filter(x => !x.c.alert && !x.c.throttled && x.c.high).sort((a, b) => (b.c.pct ?? 0) - (a.c.pct ?? 0));
     let cChart, cSub;
     if (cpuSum) {
       const extras = cl.map((x, k) => ({x, se: series[k]}))
@@ -700,8 +825,6 @@ function kpis() {
         .slice(0, 2)
         .map(({x, se}) => ({...se, color: x.c.alert ? "var(--bad)" : "var(--warn)", w: 1.6}));
       cChart = summaryChart(series, {t0: since, t1: NOW, ymax: 100, H: 22, color: "var(--cpu)", extras, fmt: v => f1(v, 0) + "%"});
-      const thrH = cl.filter(x => x.c.alert || x.c.throttled).sort((a, b) => (b.c.alert - a.c.alert) || ((b.c.thr ?? 0) - (a.c.thr ?? 0)));
-      const hiH = cl.filter(x => !x.c.alert && !x.c.throttled && x.c.high).sort((a, b) => (b.c.pct ?? 0) - (a.c.pct ?? 0));
       const fmtNames = xs => xs.slice(0, 2).map(x => esc(hostShort(x.h))).join("、") + (xs.length > 2 ? " 等" : "");
       const warnParts = [];
       if (thrH.length) {
@@ -718,43 +841,214 @@ function kpis() {
       cChart = chart({series, t0: since, t1: NOW, ymax: 100, H: 22, area: cl.length === 1, fmt: v => f1(v, 0) + "%"});
       cSub = cl.map(item).join(" · ");
     }
-    const cTipItems = cl.map(({c}) => ({
-      prio: c.alert ? 3 : c.throttled ? 2 : c.high ? 1 : 0,
-      val: c.pct ?? -1,
-      text: c.tip,
-    }));
-    const ctip = "整台主机的容器 CPU 占用（含同机别的项目与 labmon 之外的进程）；按容器配额换算，无配额时按可用核数换算\n\n"
-      + clipTipLines(cTipItems, {sortKey: x => x.prio * 1000 + x.val, unit: "台"}).join("\n\n");
-    out.push(`<div class="kpi" ${tip(ctip)}>
-      <div class="k">CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机</div>
-      <div class="v" style="${worst ? `color:var(--${worst})` : ""}">${big}</div>
-      ${cChart}
-      <div class="s">${cSub}</div></div>`);
+    const cRanked = [...cl].sort((a, b) => {
+      const pa = a.c.alert ? 3 : a.c.throttled ? 2 : a.c.high ? 1 : 0;
+      const pb = b.c.alert ? 3 : b.c.throttled ? 2 : b.c.high ? 1 : 0;
+      return (pb - pa) || ((b.c.pct ?? -1) - (a.c.pct ?? -1));
+    });
+    const cpuNotes = [
+      "整台主机的容器 CPU 占用（含同机别的项目与 labmon 之外的进程）；按容器配额换算，无配额时按可用核数换算",
+      [
+        `共 ${cl.length} 台`,
+        avgPct != null ? `平均 ${f1(avgPct, 0)}%` : "",
+        thrH.length ? `${thrH.length} 台限流` : "",
+        hiH.length ? `${hiH.length} 台高占用` : "",
+      ].filter(Boolean).join(" · "),
+    ];
+    const cpuHover = kpiTipText(cpuNotes.join("\n"));
+    map.cpu = {
+      id: "cpu",
+      title: `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
+      body: `<div class="kpop-note">${esc(cpuNotes.join("\n"))}</div>`
+        + kpiSecHtml("各主机容器 CPU 与限流", cRanked.map(({h, c}) => {
+          const details = c.tip.split("\n").slice(1);
+          const extraNote = !c.quota && c.cpus ? `无容器配额，按 ${c.cpus} 可用核换算` : "";
+          return kpiItemHtml({
+            main: esc(h.label),
+            val: esc(c.short),
+            valCls: c.level || "",
+            sub: [extraNote, ...details].filter(Boolean).map(esc).join(" · "),
+            level: c.level || "",
+          });
+        }).join(""), cRanked.length),
+    };
+    out.push(kpiCardHtml("cpu", `CPU 占用${cl.length > 1 ? ` · ${cl.length} 台` : ""} · 整机`,
+      big, cChart, cSub, cpuHover, worst ? `color:var(--${worst})` : ""));
   }
-  // 任务
+
+  // 5) 任务
   const real = D.jobs.filter(j => !j.hold);
   const n = s => real.filter(j => j.status === s).length, total = real.length;
   if (total) {
     const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
-    const listL = actL.length || doneL.length > 6 ? actL : D.lanes;
-    const lt2 = [...listL.map(l => `${laneName(l, D.hosts)}：完成 ${l.done ?? 0}/${l.total ?? 0} · ${laneState(l)}`),
-      ...(doneL.length && listL.length < D.lanes.length ? [`另有 ${doneL.length} 条已跑完的车道（共 ${sum(doneL.map(l => l.total || 0))} 个任务，不占车道编号）`] : [])].join("\n");
-    out.push(`<div class="kpi" ${tip(lt2)}><div class="k">任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}</div><div class="v">${n("done")}<small> / ${total} 完成</small></div>
-      ${segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter"})}
-      <div class="s">运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · <span style="color:var(--bad)">失败 ${n("failed")}</span>` : ""}</div></div>`);
+    const jobsNotes = [
+      `共 ${total} 个任务：完成 ${n("done")} · 运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · 失败 ${n("failed")}` : ""}`,
+      `活跃车道 ${actL.length} 条${doneL.length ? ` · 已跑完 ${doneL.length} 条（共 ${sum(doneL.map(l => l.total || 0))} 个任务，不占车道编号）` : ""}`,
+    ];
+    const jobsHover = kpiTipText(jobsNotes.join("\n"));
+    const laneRow = l => {
+      const k = laneKind(l);
+      const lvl = k === "gone" || k === "returned" ? "bad" : k === "paused" || k === "holding" || k === "waiting" ? "warn" : "";
+      return kpiItemHtml({
+        main: esc(laneName(l, D.hosts)),
+        val: `${l.done ?? 0} / ${l.total ?? 0}`,
+        valCls: lvl,
+        sub: esc(laneState(l)),
+        level: lvl,
+      });
+    };
+    const jobSecs = [];
+    if (actL.length) jobSecs.push(kpiSecHtml("活跃车道", actL.map(laneRow).join(""), actL.length));
+    if (doneL.length) jobSecs.push(kpiSecHtml("已跑完车道", doneL.map(laneRow).join(""), doneL.length));
+    map.jobs = {
+      id: "jobs",
+      title: `任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}`,
+      body: `<div class="kpop-note">${esc(jobsNotes.join("\n"))}</div>${jobSecs.join("")}`,
+    };
+    out.push(kpiCardHtml("jobs", `任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}`,
+      `${n("done")}<small> / ${total} 完成</small>`,
+      segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter"}),
+      `运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · <span style="color:var(--bad)">失败 ${n("failed")}</span>` : ""}`,
+      jobsHover));
   }
-  // 磁盘余量：各主机的挂载点（采集给的是 GB，换成 GiB，与主机页同一口径）加上组里共用的共享盘（看板的共享盘统计，项目快照的 storage），显示离告警线最近的一块，悬停列出全部
+
+  // 6) 磁盘余量：各主机的挂载点（采集给的是 GB，换成 GiB，与主机页同一口径）加上组里共用的共享盘（看板的共享盘统计，项目快照的 storage），显示离告警线最近的一块，点击列出全部
   const ms = D.hosts.flatMap(h => (h.mounts || []).map(m => ({label: m.label, avail: m.avail_gb, total: m.total_gb, used_pct: m.used_pct, min: m.min_gb != null ? m.min_gb : null, host: h}))), sd = D.storage || {};
   if (sd.total) ms.push({label: "共享盘", avail: sd.free / GIB, total: sd.total / GIB, used_pct: 100 * (1 - sd.free / sd.total), min: sd.warn_gb ?? null, host: null});
   if (ms.length) {
-    const m = ms.sort((a, b) => (a.avail - (a.min || 0)) - (b.avail - (b.min || 0)))[0];
-    const low = m.min != null && m.avail < m.min;
-    out.push(`<div class="kpi" ${tip(ms.map(x => `${x.host ? x.host.label + " " : ""}${x.label}：剩 ${f1(x.avail)} / ${f1(x.total, 0)} GiB`).join("\n"))}>
-      <div class="k">磁盘余量</div><div class="v" style="${low ? "color:var(--bad)" : ""}">${f1(m.avail)}<small> GiB</small></div>
-      ${segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null ? `<b style="left:${(1 - m.min / m.total) * 100}%"></b>` : ""})}
-      <div class="s">${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}</div></div>`);
+    ms.sort((a, b) => (a.avail - (a.min || 0)) - (b.avail - (b.min || 0)));
+    const m = ms[0], low = m.min != null && m.avail < m.min;
+    const lowCnt = ms.filter(x => x.min != null && x.avail < x.min).length;
+    const diskNotes = [
+      `共 ${ms.length} 个挂载点${lowCnt ? `，${lowCnt} 个低于告警线` : ""}`,
+      `最紧：${m.host ? m.host.label + " " : ""}${m.label} 剩 ${f1(m.avail)} / ${f1(m.total, 0)} GiB${m.min != null ? `（告警线 ${f1(m.min, 0)} GiB）` : ""}`,
+    ];
+    const diskHover = kpiTipText(diskNotes.join("\n"));
+    map.disk = {
+      id: "disk",
+      title: `磁盘余量 · ${ms.length} 个挂载点`,
+      body: `<div class="kpop-note">${esc(diskNotes.join("\n"))}</div>`
+        + kpiSecHtml("各挂载点余量（按紧迫度排序）", ms.map(x => {
+          const xLow = x.min != null && x.avail < x.min;
+          return kpiItemHtml({
+            main: esc(`${x.host ? x.host.label + " " : ""}${x.label}`),
+            val: `剩 ${f1(x.avail)} / ${f1(x.total, 0)} GiB`,
+            valCls: xLow ? "bad" : "",
+            meter: segBar([{w: Math.min(100, x.used_pct || 0), bg: xLow ? "var(--bad)" : "var(--muted)"}], {
+              cls: "meter",
+              marks: x.min != null && x.total ? `<b style="left:${Math.max(0, Math.min(100, (1 - x.min / x.total) * 100))}%"></b>` : "",
+            }),
+            sub: [`已用 ${f1(x.used_pct, 0)}%`, x.min != null ? `告警线 ${f1(x.min, 0)} GiB${xLow ? " · 低于告警线" : ""}` : ""].filter(Boolean).join(" · "),
+            level: xLow ? "bad" : "",
+          });
+        }).join(""), ms.length),
+    };
+    out.push(kpiCardHtml("disk", "磁盘余量", `${f1(m.avail)}<small> GiB</small>`,
+      segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null ? `<b style="left:${(1 - m.min / m.total) * 100}%"></b>` : ""}),
+      `${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}`,
+      diskHover, low ? "color:var(--bad)" : ""));
   }
+  KPI_MAP = map;
   return `<div class="kpis">${out.join("")}</div>`;
+}
+
+function placeKpiModal() {
+  const bg = document.getElementById("kpi-modal");
+  if (!bg || bg.hidden) return;
+  const [vt, vh] = viewBand();
+  const bandH = vh > vt ? Math.round(vh - vt) : (window.innerHeight || 0);
+  bg.style.top = Math.round(vt) + "px";
+  bg.style.height = bandH > 0 ? bandH + "px" : "";
+  const box = bg.querySelector?.(".kpop");
+  if (box) {
+    if (innerWidth <= 760) box.style.maxHeight = bandH > 0 ? Math.max(240, Math.round(bandH * 0.82)) + "px" : "82%";
+    else box.style.maxHeight = "100%";
+  }
+}
+function syncKpiCardState() {
+  for (const el of document.querySelectorAll?.(".kpi[data-kpi]") || []) {
+    const on = el.dataset.kpi === KPI_OPEN;
+    el.classList.toggle("on", on);
+    el.setAttribute("aria-expanded", on ? "true" : "false");
+  }
+}
+function setAppInert(on) {
+  const app = document.getElementById("app");
+  if (!app) return;
+  app.inert = !!on;
+  if (on) app.setAttribute("aria-hidden", "true");
+  else app.removeAttribute("aria-hidden");
+}
+function bindKpiViewport(on) {
+  if (on) {
+    if (KPI_VP) return;
+    const saved = {body: document.body?.style?.overflow ?? "", pWin: null, pHtml: "", pBody: "", onVp: null};
+    if (document.body?.style) document.body.style.overflow = "hidden";
+    try {
+      if (parent && parent !== window) {
+        const pd = parent.document;
+        if (pd?.documentElement?.style) { saved.pHtml = pd.documentElement.style.overflow ?? ""; pd.documentElement.style.overflow = "hidden"; }
+        if (pd?.body?.style) { saved.pBody = pd.body.style.overflow ?? ""; pd.body.style.overflow = "hidden"; }
+        saved.onVp = () => { if (KPI_OPEN) placeKpiModal(); };
+        parent.addEventListener?.("scroll", saved.onVp, {passive: true});
+        parent.addEventListener?.("resize", saved.onVp, {passive: true});
+        saved.pWin = parent;
+      }
+    } catch (e) {}
+    KPI_VP = saved;
+    return;
+  }
+  const s = KPI_VP;
+  if (!s) return;
+  KPI_VP = null;
+  if (document.body?.style) document.body.style.overflow = s.body;
+  try {
+    if (s.pWin) {
+      if (s.onVp) {
+        s.pWin.removeEventListener?.("scroll", s.onVp);
+        s.pWin.removeEventListener?.("resize", s.onVp);
+      }
+      const pd = s.pWin.document;
+      if (pd?.documentElement?.style) pd.documentElement.style.overflow = s.pHtml;
+      if (pd?.body?.style) pd.body.style.overflow = s.pBody;
+    }
+  } catch (e) {}
+}
+function renderKpiModal(keepScroll = false) {
+  const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"), bd = document.getElementById("kpi-modal-bd");
+  if (!bg || !t || !bd) return;
+  const item = KPI_OPEN ? KPI_MAP[KPI_OPEN] : null;
+  if (!item) { closeKpi(); return; }
+  const prevTop = keepScroll ? bd.scrollTop : 0;
+  t.textContent = item.title;
+  bd.innerHTML = item.body;
+  bg.hidden = false;
+  setAppInert(true);
+  bindKpiViewport(true);
+  placeKpiModal();
+  bd.scrollTop = keepScroll ? prevTop : 0;
+  syncKpiCardState();
+}
+function openKpi(id, triggerEl = null) {
+  if (!KPI_MAP[id]) return;
+  hideTip();
+  if (KPI_OPEN === id) { closeKpi(); return; }
+  KPI_OPEN = id;
+  KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
+  renderKpiModal(false);
+  document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
+}
+function closeKpi() {
+  const prev = KPI_OPEN, trig = KPI_TRIGGER;
+  KPI_OPEN = null;
+  KPI_TRIGGER = null;
+  setAppInert(false);
+  bindKpiViewport(false);
+  const bg = document.getElementById("kpi-modal");
+  if (bg) { bg.hidden = true; bg.style.top = ""; bg.style.height = ""; }
+  syncKpiCardState();
+  const ret = (trig && trig.isConnected ? trig : null) || (prev ? document.querySelector?.(`.kpi[data-kpi="${prev}"]`) : null);
+  ret?.focus?.({preventScroll: true});
 }
 
 /* ---------- 时间线（GPU 利用率、主机事件带、车道；可拖动、缩放） ---------- */
@@ -1816,6 +2110,7 @@ function render() {
   h += `<p class="sm mut" style="margin-top:14px">${LIVE ? "每 15 秒取新数据" : `每 ${D.refresh} 秒刷新`} · 采集间隔 ${D.interval} 秒 · labmon</p>`;
   app.innerHTML = h;
   tipCheck();
+  if (KPI_OPEN) renderKpiModal(true);
   drawTimeline();
 }
 
@@ -1850,10 +2145,10 @@ function saveView() {
   const rg = document.querySelectorAll("details.rgrp"); if (rg.length) SS.set("rclosed", [...rg].filter(d => !d.open).map(d => d.dataset.rg));
 }
 function rerender() { const y = window.scrollY; saveView(); render(); window.scrollTo(0, y); }
-// 新数据来了的重画：正在操作（选着日志、曲线上的字、搜索框打字）就先不画，选区取消或失焦再补
+// 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字）就先不画，选区取消或失焦再补
 let PENDING = false;
 function redraw() {
-  if (editing("app")) { PENDING = true; return; }
+  if (editing("app", "kpi-modal")) { PENDING = true; return; }
   PENDING = false; rerender(); lastDraw = Date.now();
 }
 document.addEventListener("selectionchange", () => { if (PENDING) redraw(); });
@@ -1866,6 +2161,9 @@ document.addEventListener("input", e => {
   if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
 document.addEventListener("click", e => {
+  if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
+  const kpiEl = e.target.closest?.("[data-kpi]");
+  if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
@@ -1936,8 +2234,27 @@ document.addEventListener("pointerover", e => {
   const g = e.target.closest?.("#tlbox [data-j]");
   depHover(g ? g.dataset.j : null);
 });
-window.addEventListener("beforeunload", saveView);
-window.addEventListener("resize", tlResize);     // 窗口宽度变着时时间线每帧跟着画（#650）
+document.addEventListener("keydown", e => {
+  if (KPI_OPEN) {
+    if (e.key === "Escape") { closeKpi(); return; }
+    if (e.key === "Tab") {
+      const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      const closeBtn = bg?.querySelector?.("[data-kpi-close]");
+      const focusables = [closeBtn, bd].filter(Boolean);
+      if (focusables.length) {
+        e.preventDefault();
+        const idx = focusables.indexOf(document.activeElement);
+        const next = idx < 0 ? 0 : (idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[next].focus?.();
+      }
+      return;
+    }
+  }
+  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
+});
+window.addEventListener("beforeunload", () => { bindKpiViewport(false); saveView(); });
+window.addEventListener("pagehide", () => bindKpiViewport(false));
+window.addEventListener("resize", () => { tlResize(); placeKpiModal(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
@@ -1947,7 +2264,12 @@ window.setActive = function setActive(on) {
   const next = !!on;
   if (FRAME_ACTIVE === next) return;
   FRAME_ACTIVE = next;
-  if (!next) { POLL_CTL?.stop(); return; }
+  if (!next) {
+    POLL_CTL?.stop();
+    hideTip();
+    if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
+    return;
+  }
   if (Date.now() - lastPollOk >= 15000) poll();
   POLL_CTL?.start();
 };

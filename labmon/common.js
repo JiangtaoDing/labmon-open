@@ -531,7 +531,7 @@ if (LIVE && ME) {
 
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
-const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）
+const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null, pin: false};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）；pin：触屏固定可滚动态（#733）
 // 本页视口里真正看得见的竖向范围 [上, 下]（本页视口坐标）：窄屏项目页的 iframe 跟内容一样高（#660），它的视口就是整页内容，按外层窗口里露出来的那段算。
 // 悬停提示往哪放、时间线拖着时画哪一段都按它
 function viewBand() {
@@ -542,16 +542,21 @@ function viewBand() {
   } catch (e) {}
   return [0, h];
 }
-function placeTip(e, text) {
-  const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.w > 0 && TIPS.h > 0;
+function placeTip(e, text, {pin = false} = {}) {
+  const [vt, vh] = viewBand(), isPin = !!pin;
+  const bandH = vh > vt ? vh - vt - 16 : 0;
+  TIP.style.maxHeight = bandH > 0 ? Math.min(Math.max(120, Math.round(bandH * 0.85)), 560) + "px" : "";
+  const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.pin === isPin && TIPS.w > 0 && TIPS.h > 0;
   if (!same) {
     TIP.textContent = text; TIP.style.display = "block";
-    TIPS.txt = text; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
+    TIP.classList.toggle("pin", isPin);
+    TIP.scrollTop = 0;
+    TIPS.txt = text; TIPS.pin = isPin; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
   }
-  const [vt, vh] = viewBand(), w = TIPS.w, hgt = TIPS.h, vw = innerWidth, pad = 4, dx = 12, dy = 14;
+  const w = TIPS.w, hgt = TIPS.h, vw = innerWidth, pad = 4, dx = 12, dy = 14;
   const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
   const cy = y => Math.max(vt + pad, Math.min(Math.max(vt + pad, vh - hgt - pad), y));
-  const av = TIPS.avoid?.(e, TIPS.el);
+  const av = isPin ? null : TIPS.avoid?.(e, TIPS.el);
   if (!av?.length) {
     TIP.style.left = cx(e.clientX + dx) + "px";
     TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= vt + pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
@@ -580,21 +585,23 @@ function placeTip(e, text) {
   TIP.style.left = best[0] + "px";
   TIP.style.top = best[1] + "px";
 }
-// showTip 显示（el 记下是谁的）；flashTip 显示 3 秒后收起（触屏点一下、不在内网时点了按钮）；hideTip 收起，再做页面自己的收尾（o.hide）
-function showTip(e, text, el = null) { TIPS.el = el; placeTip(e, text); }
+// showTip 显示（el 记下是谁的）；pinTip 固定可滚动（触屏点 [data-tip]，不自动关，#733）；flashTip 短闪 3 秒（不在内网等即时提示）；hideTip 收起，再做页面自己的收尾（o.hide）
+function showTip(e, text, el = null, opt) { TIPS.el = el; placeTip(e, text, opt); }
+function pinTip(e, text, el = null) { clearTimeout(TIPS.t); TIPS.t = 0; showTip(e, text, el, {pin: true}); }
 function flashTip(e, text, el = null) { clearTimeout(TIPS.t); showTip(e, text, el); TIPS.t = setTimeout(hideTip, 3000); }
 function hideTip() {
   clearTimeout(TIPS.t); TIPS.t = 0;
   if (TIPS.raf) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(TIPS.raf); TIPS.raf = 0; }
-  TIPS.ev = null; TIPS.txt = null; TIPS.w = 0; TIPS.h = 0;
+  TIPS.ev = null; TIPS.txt = null; TIPS.w = 0; TIPS.h = 0; TIPS.pin = false;
+  TIP.classList.remove("pin"); TIP.style.maxHeight = ""; TIP.scrollTop = 0;
   if (TIP.style.display === "none") return;
   TIP.style.display = "none"; TIPS.el = null;
   TIPS.hide?.();
 }
 const tipCheck = () => { if (TIPS.el && !TIPS.el.isConnected) hideTip(); };     // 重画后调：悬停着的元素没了就收起
 // 每页绑一次。o.hover(e)：页面自己的悬停，返回 [文字, 元素] 就显示它，返回空再按 [data-tip] 找；o.hide()：收起时的收尾；o.avoid(e, el)：可选避让矩形列表
-// 收起的时机：移出窗口（relatedTarget 为空）或进了嵌入的 iframe、窗口失焦、切走标签页、滚动（快速移到另一块屏幕时浏览器偶尔不发 mouseout）；
-// 触屏没有悬停：忽略兼容 mousemove；点非按钮/链接的 [data-tip] 显示 3 秒，点按钮或链接不弹悬停提示以免操作后闪现/残留
+// 收起的时机：移出窗口（relatedTarget 为空）或进了嵌入的 iframe、窗口失焦、切走标签页、滚动（快速移到另一块屏幕时浏览器偶尔不发 mouseout）、按 Esc；
+// 触屏没有悬停：忽略兼容 mousemove；点非按钮/链接/KPI 卡片的 [data-tip] 固定显示可滚动不自动消失，点 #tip 外区域或再点原元素关闭（#733）
 function tipBind(o = {}) {
   TIPS.hover = o.hover || null; TIPS.hide = o.hide || null; TIPS.avoid = o.avoid || null;
   const mq = typeof matchMedia === "function" ? matchMedia("(hover: none)") : null;
@@ -603,26 +610,34 @@ function tipBind(o = {}) {
   const flushMove = () => {
     TIPS.raf = 0;
     const e = TIPS.ev; TIPS.ev = null;
-    if (!e || noHover) return;
+    if (!e || noHover || TIPS.pin) return;
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
     const t = e.target.closest?.("[data-tip]");
     t ? showTip(e, t.dataset.tip, t) : hideTip();
   };
   document.addEventListener("mousemove", e => {
-    if (noHover) return;
+    if (noHover || TIPS.pin) return;
     TIPS.ev = e;
     if (!TIPS.raf) TIPS.raf = requestAnimationFrame(flushMove);
   });
-  document.addEventListener("mouseout", e => { if (!e.relatedTarget || e.relatedTarget.tagName === "IFRAME") hideTip(); });
-  document.documentElement.addEventListener("mouseleave", hideTip);
+  document.addEventListener("mouseout", e => { if (!TIPS.pin && (!e.relatedTarget || e.relatedTarget.tagName === "IFRAME")) hideTip(); });
+  document.documentElement.addEventListener("mouseleave", () => { if (!TIPS.pin) hideTip(); });
   window.addEventListener("blur", hideTip);
   document.addEventListener("visibilitychange", hideTip);
-  document.addEventListener("scroll", hideTip, true);
+  document.addEventListener("scroll", e => { if (TIPS.pin && (e.target === TIP || TIP.contains?.(e.target))) return; hideTip(); }, true);
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && TIP.style.display === "block") hideTip(); });
   document.addEventListener("click", e => {
-    if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) return;
+    if (TIPS.pin && (e.target === TIP || TIP.contains?.(e.target))) return;
+    if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) {
+      if (TIPS.pin) hideTip();
+      return;
+    }
+    if (e.target.closest?.("[data-kpi], button, a")) return hideTip();
     const t = e.target.closest?.("[data-tip]");
-    t && !e.target.closest?.("button, a") ? flashTip(e, t.dataset.tip, t) : hideTip();
+    if (!t) return hideTip();
+    if (TIPS.pin && TIPS.el === t) return hideTip();
+    pinTip(e, t.dataset.tip, t);
   });
 }
 

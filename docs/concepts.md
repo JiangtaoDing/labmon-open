@@ -176,7 +176,7 @@
 | 167 | 固定配色 | `config.pick_color` |
 | 168 | 页面渲染；往页面里填一块数据；HTTP 外链带哈希静态资源表 | `collect.render_page`（默认 `_inline_js` 单文件内联；传 `asset_prefix` 时拆外链静态 JS/CSS）、`collect.static_assets`（按 `file_sig` 缓存内存白名单与预压缩 gzip）、`collect.write_page`；`collect.fill` |
 | 169 | 页面上的租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，与第 214 条 `expiryOf`/`expiryHtml` 共用唯一格式化与配色实现） |
-| 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`（竖向范围 `viewBand`）、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
+| 170 | 悬停提示与项目页 KPI 卡片点击详情抽屉 | common.js 的 `TIP`、`placeTip`（竖向范围 `viewBand`）、`showTip`、`pinTip`（触屏固定可滚动不自动关，#733）、`flashTip`、`hideTip`、`tipCheck`、`tipBind`；项目页 `KPI_MAP`、`openKpi`、`closeKpi`、`placeKpiModal`、`renderKpiModal`（page.html） |
 | 171 | 工作台的导航与手机端可编辑底栏 | `navModel`、`tabbarCatalog`、`tabbarSlots`、`tabbarEditAct`、`projPop`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画（侧栏分组为「接入与管理」：接入主机 / 平台服务器 / Colab 额度，管理员含人员与账号）；独立主机并入统一主机列表，不再设独立主机专页；Colab 子页、页内选项卡与统一就地详情抽屉 `standaloneHosts`、`standaloneMetaNeed`、`standaloneFeedback`、`colabTab`、`fleetTabs`、`hostDrawer`（overview_js/fleet.js） |
 | 172 | 换地址、浏览器历史与抽屉底页叠加 | `nav`、`route`、`parsePage`、`parseDrw`、`pageHref`、`baseRoute`、`BG`、`closeDrw`（overview_js/core.js），`canOpenDrawer`、`drawer`（overview_js/app.js），链接、抽屉与行的点击都经 `nav`（抽屉就地叠加当前底页、直达无底页回退默认底页、`history.state.bg` 还原前进/后退）；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
 | 173 | 测试里的多主机；不读本机 /proc 与 cgroup；不连 ssh；用闸门看运行中状态；git 不认继承的 `GIT_*` | `tests/fixtures.Hosts`（`Clock`）；`tests/fixtures.no_host`（`worker_env`、`worker_module`）；`tests/bin/ssh`（`fixtures.SSH_GUARD`）；`tests/fixtures.gate`、`release`（`WorkerBase.usage`）；`tests/fixtures.no_git_env`（`setUp`、`setUpModule`） |
@@ -585,8 +585,8 @@
    实现：`collect.render_page`（`_inline_js`）、`collect.write_page`；`collect.fill`
 169. **页面上的租期文字**：页面上的租期文字（都按页面上的“现在”算：剩余秒数、一天内到期或已过、纯文字「剩 X」/「已过」、主机的「租期剩 X」、带配色的唯一出口）
    实现：`leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，供平台页、总览、项目页与 `expiryOf`/`expiryHtml` 唯一共用）
-170. **悬停提示**：悬停提示（显示、3 秒后收起、收起；重画后悬停的元素没了就收起；每页绑一次：移出窗口、失焦、滚动时收起，触屏点一下显示 3 秒）
-   实现：common.js 的 `TIP`、`placeTip`、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind`
+170. **悬停提示与项目页 KPI 卡片点击详情抽屉**：悬停提示外壳放宽高度上限并支持纵向滚动（`overflow-y: auto`），普通鼠标悬停保持 `pointer-events: none` 不阻挡鼠标，移出窗口、失焦、滚动或按 `Esc` 收起；触屏点非按钮/链接/KPI 卡片的 `[data-tip]` 经 `pinTip` 切换为固定可滚动、可选中复制模式（`#tip.pin`，取消 3 秒强制关闭），点外部、再点原元素或按 `Esc` 关闭；`flashTip` 仅保留给显式 3 秒短闪提示。项目页顶部 6 张 `.kpi` 卡片悬停改为精简摘要 +「点击查看完整明细」，点击（宽屏右侧抽屉、窄屏底部抽屉）打开 `#kpi-modal` 可滚动结构化详情抽屉，按 `viewBand()` 停在可见视口内并完整展示全部未截断明细；打开时移焦至抽屉滚动区、锁定背景 `inert` 与 `Tab` 焦点循环，关闭后恢复焦点至原卡片，刷新时保护选区并保留滚动位置（`#733`）
+   实现：common.js 的 `TIP`、`placeTip`、`showTip`、`pinTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind`；page.html 的 `KPI_MAP`、`openKpi`、`closeKpi`、`placeKpiModal`、`renderKpiModal`
 171. **工作台的导航**：工作台的导航（宽屏侧栏、窄屏底栏与「更多」面板）
    实现：`navModel`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画
 172. **换地址与浏览器历史**：换地址与浏览器历史（往里点记一条；换栏目、选项卡、筛选、抽屉不记）

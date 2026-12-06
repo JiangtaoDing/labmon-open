@@ -42,8 +42,8 @@ module.exports = function register(ctx) {
   });
   /* ---------- 第 4 批：两页的平行实现收进 common.js（源码上只定义一次且两页同一行；行为上各一条） ---------- */
   // name 在 src 里的顶层定义行（function / const / let）；common.js 内联进两页，所以两页里的定义行必须一样且只有一行
-  t("common", "悬停提示的外壳只在 common.js：showTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删", () => {
-    for (const n of ["placeTip", "showTip", "hideTip", "flashTip", "tipCheck", "tipBind", "TIP", "TIPS", "clipNames"]) once(n);
+  t("common", "悬停提示的外壳只在 common.js：showTip / pinTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删", () => {
+    for (const n of ["placeTip", "showTip", "pinTip", "hideTip", "flashTip", "tipCheck", "tipBind", "TIP", "TIPS", "clipNames"]) once(n);
     for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) {
       ok(!/tipGuards|\bTIPEL\b|\bTOUCH\b|\btipT\b/.test(src), what + " 还有旧外壳的名字");
       ok((src.match(/addEventListener\("mousemove"/g) || []).length === 1, what + " mousemove 绑了不止一次");
@@ -76,8 +76,31 @@ module.exports = function register(ctx) {
     ok(run(C, "TIP.style.display") === "none", "触屏兼容 mousemove 不应显示 #tip");
 
     fire(C, "click", badge, {clientX: 20, clientY: 20});
-    ok(run(C, 'TIP.style.display === "block" && TIP.textContent === "状态说明"'), "触屏点非按钮 [data-tip] 仍应 flashTip");
+    ok(run(C, 'TIP.style.display === "block" && TIP.textContent === "状态说明" && TIP.classList.contains("pin") && TIPS.pin === true && TIPS.t === 0'), "触屏点非按钮 [data-tip] 应 pinTip 固定可滚动且不设 3 秒自动关闭");
+    ok(run(C, 'TIP.style.maxHeight.endsWith("px")'), "placeTip 应按 viewBand 设置 maxHeight");
 
+    // 固定态下点 #tip 内部或在其内滚动不应关闭；再点同一元素或按 Esc 关闭
+    const tipInner = {closest() { return null; }};
+    run(C, "TIP.contains = x => x === globalThis.__ti");
+    C.__ti = tipInner;
+    fire(C, "click", tipInner, {clientX: 25, clientY: 25});
+    ok(run(C, 'TIP.style.display === "block" && TIPS.pin === true'), "固定态点 #tip 内部不应关闭");
+    fire(C, "scroll", tipInner);
+    ok(run(C, 'TIP.style.display === "block" && TIPS.pin === true'), "固定态在 #tip 内部滚动不应关闭");
+    fire(C, "click", badge, {clientX: 20, clientY: 20});
+    ok(run(C, 'TIP.style.display === "none" && TIPS.pin === false && !TIP.classList.contains("pin")'), "触屏再点同一 [data-tip] 应关闭 #tip");
+
+    // 再次打开后按 Esc 关闭；点 [data-kpi] 卡片不弹 #tip
+    fire(C, "click", badge, {clientX: 20, clientY: 20});
+    ok(run(C, 'TIP.style.display === "block" && TIPS.pin === true'), "重开固定态失败");
+    fire(C, "keydown", badge, {key: "Escape"});
+    ok(run(C, 'TIP.style.display === "none" && TIPS.pin === false'), "按 Esc 应关闭 #tip");
+
+    const kpiCard = {dataset: {kpi: "gpu", tip: "摘要"}, closest(s) { return s.includes("data-kpi") || s.includes("data-tip") ? this : null; }};
+    fire(C, "click", kpiCard, {clientX: 20, clientY: 20});
+    ok(run(C, 'TIP.style.display === "none" && TIPS.el === null'), "触屏点 KPI 卡片不应弹 #tip");
+
+    fire(C, "click", badge, {clientX: 20, clientY: 20});
     fire(C, "click", btn, {clientX: 20, clientY: 20});
     ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0'), "触屏点按钮应隐藏 #tip 且清理定时器");
 
