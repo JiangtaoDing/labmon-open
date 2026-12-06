@@ -176,7 +176,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
 
 ### 使用记录
 
-人员卡与服务器卡的占比条、逐小时条都读 `hours/`（`fleetview._parts`、`_stats`），组内服务器与自用主机同一套：
+人员卡与服务器卡的占比条、逐小时条都读 `hours/`（`fleetview._parts`、`_stats`），组内服务器、SCM 自用主机与公共固定机（基于 `caps.host_caps(h)`：`tenancy == "public"` 且通过 `FEATURE_NEEDS["fleet_usage"]`，含 SSH / Agent / 外租公共机；`holder=None`，按此刻在跑 GPU 任务所属组内人员记入 `bw`，不计为借用）同一套；个人私有/个人共享机（`tenancy` 为 `personal` / `owner_shared`）与 Colab 临时实例（`ephemeral`）在写入与读取两侧均严格隔离，不进入组内公开使用记录，仅本人可见（#716）：
 
 - **借用算给借的人**（Issue #52）：借用中（`fleet.borrowed`）的每次探测样本除了计进这一小时，还计进 `bw[借的人]`（`fleet.borrower`，读借用时记下的人员名）。
   行的总数照旧是整台的，所以服务器卡的逐小时条与 7 / 30 天统计不变（借出的小时只在悬停里写“借给 某某”）。按人统计时拆成两份：

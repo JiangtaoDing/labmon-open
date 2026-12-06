@@ -849,17 +849,20 @@ def _take_acc(sid: str, st: dict, acc: dict, t: float) -> None:
         _roll_hour(sid, {"acc": old}, t)
 
 
-def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
+def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | list[str] | None = None) -> None:
     """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl（_roll_hour）。a 为 None 是掉线。
-    by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
+    by：借用中（单人）或公共固定机此刻在跑 GPU 实验的人（多人列表），这次样本另计进 acc["bw"][人]（行的总数照旧是整台的；按人统计时这部分算给对应的人，见 fleetview._parts）。"""
     _roll_hour(s["id"], st, t)
     acc = st.get("acc")
     if not acc:
-        acc = {"h": int(t // 3600 * 3600), "holder": s["holder"], "c": {}}
-    acc["holder"] = s["holder"]
+        acc = {"h": int(t // 3600 * 3600), "holder": s.get("holder"), "c": {}}
+    acc["holder"] = s.get("holder")
     _add(acc, a)
     if by:
-        _add(acc.setdefault("bw", {}).setdefault(by, {}), a)
+        names = [by] if isinstance(by, str) else list(by)
+        for name in names:
+            if name:
+                _add(acc.setdefault("bw", {}).setdefault(name, {}), a)
     st["acc"] = acc
 
 
@@ -900,7 +903,7 @@ def record_mine(xs: list[dict], t: float, cfg: dict) -> None:
                 fsts.pop(k)
         for x in xs:
             st, a = sts.setdefault(x["id"], {}), None if x.get("state") == "down" else x["sample"]
-            _hour(st, x, a, t)
+            _hour(st, x, a, t, by=x.get("by"))
             if t - st.get("series_t", 0) >= cfg["interval"]:
                 append_row(state_dir() / "series" / f"{x['id']}.jsonl", _series_row(a, t), SERIES_KEEP, t)
                 st["series_t"] = round(t)

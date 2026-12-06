@@ -1250,7 +1250,7 @@ def need_holder(who: Ident, sid: str, cfg: dict | None = None) -> dict:
     person, _ = person_of(who.name)
     s = next((x for x in cfg.get("servers", []) if x["id"] == sid), None)
     if s is None:
-        h = next((x for x in active_hosts() if not x.get("borrow") and str(x.get("id")) == sid), None)
+        h = next((x for x in active_hosts() if not x.get("borrow") and x.get("platform_job") and str(x.get("id")) == sid), None)
         if h is not None:
             s = {**h, "holder": F.host_holder(h, cfg), "mine": True}
     if s is None or not s.get("holder") or s["holder"] != person:

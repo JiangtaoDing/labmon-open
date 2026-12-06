@@ -709,6 +709,20 @@ def _check_worker_ctrl(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, s
     return True, ""
 
 
+def _check_fleet_usage(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
+    if caps.runner != "worker" or caps.tenancy == "ephemeral":
+        return False, "临时实例为个人付费算力，不进入组内使用记录（用量按规格单独记在「我的 Colab」）"
+    if caps.tenancy == "personal":
+        return False, "个人私有主机严格隔离，不进入组内公开使用记录，仅机主本人可见"
+    if caps.tenancy == "owner_shared":
+        return False, "个人共享主机归属机主个人，不进入组内公开使用记录，仅机主本人可见"
+    if caps.tenancy == "member_auto":
+        return False, "组员自动接入主机由组内服务器探测单独记账，不按常规主机重复纳入"
+    if caps.source == "guest":
+        return False, "同盘借用中服务器由组内服务器探测按借用方记账，不重复按常规主机记入"
+    return True, ""
+
+
 FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "queue": FeatureSpec(
         "清单排队与多车道",
@@ -819,6 +833,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "项目可用算力范围管控",
         "在项目「可用算力」中勾选或排除目标主机",
         lambda c, _rt: _need_worker(c, "临时实例按项目临时启动，不通过项目可用算力范围开关控制"),
+    ),
+    "fleet_usage": FeatureSpec(
+        "纳入组内使用记录",
+        "按小时采样记录整机与按人实验占比进组内使用记录（仅公共固定机与 SCM 自用机，严格排除个人机与临时实例）",
+        _check_fleet_usage,
     ),
 }
 

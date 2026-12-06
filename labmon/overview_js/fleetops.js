@@ -449,7 +449,7 @@ function peopleTab() {
   const add = D.fleet && !D.fleet.error && canOps() ? `<button class="fc add" data-fop="padd"><span class="plus">+</span><b>添加组内人员</b><span class="sm mut">登记服务器分配所需资料</span></button>` : "";
   const def = `<div class="pdef sm"><span class="mut">新的人默认</span><span ${tip(d.image || "")}>镜像 <b>${esc(imgTag(d.image) || "—")}</b></span><span>启动命令 <code>${esc(d.run_cmd || "—")}</code></span>
       ${canOps() ? personSettingsPop("pdef", "", "默认", "修改默认设置", "btn mini-btn") : ""}</div>`;
-  return `<div class="card"><div class="chd wrap"><b>人员</b><span class="sm mut">换人、开新的时按这人的设置提交。名字也是平台作业名，同名作业在跑时自动加后缀（如 ALICE-2）</span></div>
+  return `<div class="card"><div class="chd wrap"><b>人员</b>${helpTip("usage_scopes")}<span class="sm mut">换人、开新的时按这人的设置提交。名字也是平台作业名，同名作业在跑时自动加后缀（如 ALICE-2）</span></div>
     ${D.fleet && !D.fleet.error ? def : ""}${feedback}${repair}<div class="fwall people-grid">${current.map(n => personCard(n, ppl[n], hs[n], directoryAccount(n, L))).join("")}${add}</div>
     ${gone.length ? `<div class="pmore sm"><span class="mut">近 30 天还用过</span>${gone.map(n => `<a class="slc" href="${esc(DH.person(n))}" data-drw="${esc(DH.person(n))}" ${tip(`用过 ${hs[n].servers.join("、")}，${hs[n].hours} 小时有数据`)}>${esc(n)}</a>`).join("")}</div>` : ""}</div>`;
 }
@@ -504,9 +504,12 @@ function perHist(pd) {
   const d = pd.d, ks = PKS, tot = v => ks.reduce((s, k) => s + (v.h[k] || 0), 0), mx = Math.max(24, ...d.days.map(tot));
   const cols = d.days.map(v => `<i ${tip(`${tsMD(v.t)}${tot(v) ? "\n" + ks.filter(k => v.h[k]).map(k => `${PSN[k]} ${v.h[k]} 小时`).join("\n") + (v.util_job != null ? `\n实验时利用率 ${Math.round(v.util_job)}%` : "") : "：没有数据"}`)}>${ks.filter(k => v.h[k]).map(k => `<b style="height:${100 * v.h[k] / mx}%;background:${PSC[k]}"></b>`).join("")}</i>`).join("");
   const ax = d.days.map((v, k) => k % 7 === 0 ? `<span style="left:${100 * k / d.days.length}%">${tsMD(v.t)}</span>` : "").join("");
-  const rows = d.servers.map(v => { const x = srvById(v.id), cur = x && (v.from ? borrowOf(x) && x.borrow.by === d.name : x.holder === d.name);
+  const rows = d.servers.map(v => { const x = srvById(v.id), host = !x ? (D.hosts || []).find(e => e.id === v.id) : null;
+    const cur = x && (v.from ? borrowOf(x) && x.borrow.by === d.name : x.holder === d.name);
     const lend = v.from ? `借 ${esc(v.from)} 的` : v.lent ? `<span ${tip((v.lent_to || []).map(b => `借给 ${b.to} ${b.h} 小时`).join("\n"))}>借出 ${v.lent} 小时</span>` : "";
-    return `<tr${x ? ` class="link" tabindex="0" data-drw="${esc(DH.srv(v.id))}"` : ""}><td class="nw"><b>${esc(v.id)}</b>${cur ? "" : ` <span class="sm mut">${!x ? "已不在清单里" : v.from ? "已还" : "已换人"}</span>`}</td>
+    const rowNav = x ? ` class="link" tabindex="0" data-drw="${esc(DH.srv(v.id))}"` : host ? ` class="link" tabindex="0" data-go="#/host/${encodeURIComponent(v.id)}"` : "";
+    const tag = cur ? "" : host ? ' <span class="sm mut">公共固定机</span>' : ` <span class="sm mut">${!x ? "已不在清单里" : v.from ? "已还" : "已换人"}</span>`;
+    return `<tr${rowNav}><td class="nw"><b>${esc(v.id)}</b>${tag}</td>
       <td class="sm nw">${tsMD(v.first)} – ${tsMD(v.last)}</td><td class="sm nw">${lend}</td><td class="r">${v.hours} 小时</td><td class="r">${fpct(v.frac?.job)}</td><td class="r">${fpct(v.frac?.keepalive)}</td><td class="r">${v.util_job != null ? Math.round(v.util_job) + "%" : "—"}</td></tr>`; }).join("");
   const lg = d.total?.frac?.lent ? `<span><span class="dot hatch" style="background:${PSC.lent}"></span>借出</span>` : "";
   return `<div class="sm" style="margin-bottom:8px">${fSum(d.total)}${(d.total?.n && lendLines(d.total).length) ? ` · ${esc(lendLines(d.total).join("、"))}` : ""}</div><div class="dbars" style="--mx:${mx}">${cols}</div><div class="hax">${ax}</div>${fLegend(lg)}
@@ -555,7 +558,7 @@ function personSections(n, p, hasAccount) {
   s += dSec("服务器", (rows.length ? `<div class="drows">${rows.join("")}</div>` : "")
     + (borrowed.length ? `<div class="slcs">${borrowed.join("")}</div>` : "")
     + (!rows.length && !borrowed.length ? '<div class="empty">现在没有服务器。</div>' : ""), give);
-  s += dSec("近 30 天", perHist(pd));
+  s += dSec("近 30 天", perHist(pd), `${helpTip("usage_scopes")}<span class="sm mut">含 SCM 机、自用机与公共固定机，不含个人机与 Colab</span>`);
   if (diskOf(n) || p) s += dSec("共享盘", diskOwner(n, true), diskOf(n) ? `<span class="sm mut">${esc(diskOf(n).dirs.map(d => d + "/").join("、"))}</span>` : "", "pdisk");
   s += dSec("事件", recSlice({who: n}, 15, `还没有和 ${n} 有关的记录。`));
   if (p) s += dSec("设置", kvHtml([

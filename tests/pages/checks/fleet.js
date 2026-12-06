@@ -100,6 +100,21 @@ module.exports = function register(ctx) {
     const po = run(O, `perHist({d: {name: "OWNER", days: [{t: ${NOW - 86400}, h: {keepalive: 8, lent: 16}, util_job: null}], total: {...D.fleet.holders.find(h => h.holder === "OWNER")},
       servers: [{id: "srv-b", first: ${NOW - 86400}, last: ${NOW}, hours: 24, frac: {job: 0, lent: 0.66}, util_job: null, lent: 16, lent_to: [{id: "srv-b", to: "ME", h: 16}]}]}})`);
     has(po, "借出 16 小时"); has(po, "借出</span>", "图例"); clean(po, "主人的近 30 天");
+    // #716：人员页与人员抽屉标注三套按人用量口径；公共固定机在 perHist 中标注「公共固定机」并链向主机页，不误标「已不在清单里」
+    has(p, 'data-help="usage_scopes"', "人员页应挂三套用量口径问号提示");
+    has(page(O, "#/fleet/people/ME"), 'data-help="usage_scopes"', "人员抽屉近 30 天应挂三套用量口径问号提示");
+    const pubHist = run(O, `(() => {
+      const prev = D.hosts.slice();
+      D.hosts.push({id: "pub-4090", label: "公共 4090", standalone: true, host_kind: "public"});
+      const html = perHist({d: {name: "ME", days: [{t: ${NOW - 86400}, h: {job: 6}, util_job: 85}], total: {n: 6, hours: 6, frac: {job: 1}, h: {job: 6}, util_job: 85},
+        servers: [{id: "pub-4090", first: ${NOW - 86400}, last: ${NOW}, hours: 6, frac: {job: 1}, util_job: 85}]}});
+      D.hosts = prev;
+      return html;
+    })()`);
+    has(pubHist, "公共固定机", "在用公共固定机应标注「公共固定机」");
+    has(pubHist, 'data-go="#/host/pub-4090"', "公共固定机行应支持点击跳转主机页");
+    ok(!pubHist.includes("已不在清单里"), "在用公共固定机不应误标「已不在清单里」");
+    clean(pubHist, "公共固定机人员近 30 天明细");
   });
   // 自用主机的抽屉与组内服务器同一套（#58）：节一一对应（借用换成 worker），概况的行同名；按钮按这台能做什么给，续租是主机页那一组（renewBtns）
   t("overview", "自用主机抽屉（#58）：与组内服务器同一套模板；按钮按能力给；三处小问题", () => {

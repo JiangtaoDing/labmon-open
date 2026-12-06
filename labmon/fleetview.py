@@ -8,13 +8,14 @@ from bisect import bisect_right
 import time
 
 from . import borrow as B
+from . import caps as CAP
 from . import disk as DK
 from . import fleet as F
 from . import fleetboot as FB
 from . import fleetops as FO
 from . import lease as LS
 from . import users as U
-from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, fmt_time, hosts_file, member_manage_state, parse_time
+from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, all_hosts, fmt_time, hosts_file, member_manage_state, parse_time
 from .state import iter_rows, load_json, read_rows_since, state_dir
 
 
@@ -47,27 +48,41 @@ def _stats(rows: list[dict], since: float) -> dict:
 
 def _parts(r: dict) -> list[tuple[str, dict]]:
     """一个小时行拆成按人的几份 [(名字, 份)]：份与小时行同形，N 是那一小时整台的样本数（_stats 按它归一）。
-    主人那份：减去借用中的部分，借出的次数记成 c["lent"]（lent_by 按借的人分），n 仍是整台的；借的人那份：bw 里他的计数，from 是主人。"""
+    - 公共固定机（holder 为空）：无个人持有人、不产借出，仅按 bw 生成各实际使用人的份（不带 from，不计入借来/借出，#716）；
+    - 有持有人的服务器：主人那份减去借用中的部分，借出的次数记成 c["lent"]（lent_by 按借的人分），n 仍是整台的；借的人那份：bw 里他的计数，from 是主人。"""
     bw = r.get("bw") or {}
+    holder = r.get("holder")
+    if not holder:
+        return [(m, {**b, "h": r["h"], "N": r["n"]}) for m, b in bw.items() if m]
     if not bw:
-        return [(r["holder"], {**r, "N": r["n"]})]
+        return [(holder, {**r, "N": r["n"]})]
     own = {k: r.get(k, 0) - sum(b.get(k, 0) for b in bw.values()) for k in F.HOUR_NUMS}
     c = {k: r["c"].get(k, 0) - sum(b["c"].get(k, 0) for b in bw.values()) for k in r["c"]}
     lent = {m: b["n"] for m, b in bw.items()}
-    out = [(r["holder"], {**own, "h": r["h"], "N": r["n"], "n": r["n"], "c": {**{k: v for k, v in c.items() if v}, "lent": sum(lent.values())}, "lent_by": lent})]
-    return out + [(m, {**b, "h": r["h"], "N": r["n"], "from": r["holder"]}) for m, b in bw.items()]
+    out = [(holder, {**own, "h": r["h"], "N": r["n"], "n": r["n"], "c": {**{k: v for k, v in c.items() if v}, "lent": sum(lent.values())}, "lent_by": lent})]
+    return out + [(m, {**b, "h": r["h"], "N": r["n"], "from": holder}) for m, b in bw.items()]
 
 
 def _rows(sid: str, acc: dict | None, since: float | None = None) -> list[dict]:
     return _hours(sid, since=since) + ([acc] if acc else [])
 
 
+def _private_usage_host_ids() -> set[str]:
+    """读取侧隔离集合（#716）：当前配置中 tenancy 属个人机或临时实例的主机 id，绝不汇总进组内公开使用记录。"""
+    try:
+        hs = all_hosts()
+    except ConfigError:
+        return set()
+    return {str(h["id"]) for h in hs if h.get("id") and CAP.host_caps(h).tenancy in ("personal", "owner_shared", "ephemeral")}
+
+
 def _by_person(since: float, *, only: str | None = None) -> dict[str, dict[str, list[dict]]]:
-    """近期所有小时行（组内服务器、自用主机，含已换人、已删掉的、已归还的）按人拆开：{名字: {服务器: [份]}}。
+    """近期所有小时行（组内服务器、自用主机、公共固定机，含已换人、已删掉的、已归还的；严格排除个人机与临时实例）按人拆开：{名字: {服务器: [份]}}。
     only 指定时先按 holder / bw 过滤再拆份，避免人员详情页为所有人重复拆分（#518）。"""
     accs, d, out = F.accs(), F.state_dir() / "hours", {}
+    priv_ids = _private_usage_host_ids()
     ids = {f.stem for f in d.glob("*.jsonl")} if d.exists() else set()
-    for sid in sorted(ids | set(accs)):
+    for sid in sorted((ids | set(accs)) - priv_ids):
         for r in _rows(sid, accs.get(sid), since=since):
             if r["h"] < since:
                 continue
@@ -181,7 +196,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     priv = sum(1 for x in allx if x.get("pool") in cfg["private_pools"])
     pub = len(allx) - priv
     unknown = [{"id": x["id"], "holder": x["holder"], **w} for x in servers for w in (x["sample"] or {}).get("work", []) if w["kind"] == "unknown"]
-    holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k}),
+    holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k} | set(v)),
                        **_stats([p for ps in v.values() for p in ps], t - 30 * 86400), **_lending(v)}
                       for k, v in _by_person(t - 30 * 86400).items()), key=lambda x: x["holder"])
     return {"ops": FO.view(cfg, hosts=hosts, t=t), "servers": servers, "mine": mine, "holders": holders, "unknown": unknown,
@@ -191,8 +206,9 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
 
 
 def known(sid: str, cfg: dict | None) -> bool:
-    """组内页能给曲线（detail）的服务器：[[fleet.servers]] 里的与自用主机（fleetboot.mine）。"""
-    return sid in {s["id"] for s in (cfg or {}).get("servers", [])} or sid in {x["id"] for x in FB.mine(cfg)}
+    """组内页能给曲线（detail）的服务器：[[fleet.servers]]、SCM 自用主机（fleetboot.mine）与公共固定机（fleetboot.public_fixed，#716）；个人机与临时实例不认。"""
+    return (sid in {s["id"] for s in (cfg or {}).get("servers", [])}
+            or sid in {x["id"] for x in FB.usage_hosts(cfg)})
 
 
 def detail(sid: str, days: float = 7, t: float | None = None) -> dict:

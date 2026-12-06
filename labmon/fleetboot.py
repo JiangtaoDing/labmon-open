@@ -21,6 +21,7 @@ from collections import Counter
 import socket
 import time
 
+from . import caps as CAP
 from . import fleet as F
 from . import platform as P
 from .config import active_hosts, all_hosts, fmt_dur, fmt_time, parse_time
@@ -100,6 +101,69 @@ def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
                     "since": hl.get("since") if state == "down" else None, "started": (st.get("info") or {}).get("started"),
                     "sample": F.from_worker(st, cfg, name) if fresh else None, "lw": e.get("lw")})
     return out
+
+
+def _active_gpu_people(st: dict, cfg: dict | None) -> list[str]:
+    """从 worker 状态中提取此刻正在占用 GPU 的 labmon 任务所属组内人员名（去重排序）。
+    优先直接读取 worker gpu_owners() 写在每条 gpu_procs 上的 project 字段（避免跨项目同名任务冲突，
+    同时覆盖 external 任务）；仅在缺少 project 字段时回退按 running/external 与任务名前缀反查。"""
+    gp = st.get("gpu_procs") or []
+    runs_by_name: dict[str, set[str]] = {}
+    for bucket in ("running", "external"):
+        for j in st.get(bucket) or []:
+            if isinstance(j, dict) and j.get("name") and j.get("project"):
+                runs_by_name.setdefault(str(j["name"]), set()).add(str(j["project"]))
+    pids: set[str] = set()
+    for p in gp:
+        if not isinstance(p, dict) or p.get("owner") != "job":
+            continue
+        pid = p.get("project")
+        if pid:
+            pids.add(str(pid))
+            continue
+        jname = p.get("job")
+        if isinstance(jname, str) and jname:
+            matched = runs_by_name.get(jname)
+            if matched:
+                pids.update(matched)
+            elif "/" in jname:
+                pids.add(jname.split("/", 1)[0])
+    if not pids:
+        return []
+    people_map = F.project_people(sorted(pids), cfg)
+    return sorted({str(person) for person in people_map.values() if person})
+
+
+def public_fixed(cfg: dict | None, hosts: list[dict] = (), *, skip_ids: set[str] | None = None) -> list[dict]:
+    """除 SCM 自用主机与组内服务器外，基于 host_caps(h) 判定应纳入组内「使用记录」的公共固定机（SSH / Agent / 外租公共机，#716）：
+    严格限定 tenancy == "public" 且 supports(caps, "fleet_usage")，个人私有/个人共享机与临时实例一律不进入。
+    holder 为 None（不经 legacy_person 误归管理员）；此刻在跑 GPU 实验的组内人员写入 by，供 fleet._hour 记入按人统计。"""
+    snap = {e["id"]: e for e in hosts}
+    fleet_ids = {s["id"] for s in (cfg or {}).get("servers") or []}
+    skip = set(skip_ids) if skip_ids is not None else {x["id"] for x in mine(cfg, hosts)}
+    out: list[dict] = []
+    for h in active_hosts():
+        hid = str(h["id"])
+        if hid in skip or hid in fleet_ids:
+            continue
+        c = CAP.host_caps(h)
+        if c.tenancy != "public" or not CAP.supports(c, "fleet_usage")[0]:
+            continue
+        e = snap.get(hid) or {}
+        st = e.get("status") or {}
+        state, work = worker_probe_state(e)
+        fresh = F.worker_fresh(e)
+        sample = F.from_worker(st, cfg, None) if fresh else None
+        by = _active_gpu_people(st, cfg) if (sample and sample.get("state") == "job") else []
+        out.append({"id": hid, "holder": None, "label": h.get("label", hid), "public_fixed": True,
+                    "state": state, "work": work, "sample": sample, "by": by})
+    return out
+
+
+def usage_hosts(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
+    """全部应经 fleet.record_mine 记入组内使用记录的 [[hosts]] 主机：SCM 自用主机 + 公共固定机（#716）。"""
+    mine_rows = mine(cfg, hosts)
+    return mine_rows + public_fixed(cfg, hosts, skip_ids={x["id"] for x in mine_rows})
 
 
 def slots(cfg: dict | None) -> list[dict]:

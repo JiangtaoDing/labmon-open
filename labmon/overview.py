@@ -1032,7 +1032,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
         if cfg_err is not None:
             raise cfg_err
         if cfg:
-            F.record_mine(FB.mine(cfg, hosts), t, cfg)    # 自用主机的使用记录：样本取这一轮的 worker 状态（与组内服务器的小时行同一套）
+            F.record_mine(FB.usage_hosts(cfg, hosts), t, cfg)    # 自用主机与公共固定机的使用记录：样本取这一轮的 worker 状态（与组内服务器的小时行同一套）
     except Exception as x:  # noqa: BLE001
         ops_msgs.append(f"自用主机的使用记录没记上：{x}")
     if groups is not None:
