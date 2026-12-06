@@ -2988,7 +2988,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 r = A.worker(sub, s("host"), args, body.get("gpus") or None, project=body.get("project") or None,
                              stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
-                             may=may, who=who,
+                             may=may, who=who, par=body.get("par"),
                              cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
                              dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
                 what = f"worker {sub} {s('host')} {' '.join(args)}"

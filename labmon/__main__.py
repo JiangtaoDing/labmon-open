@@ -23,7 +23,7 @@
     labmon host edit|test|rm|key <id> [...]                 外部主机双入口：增删改查、连通测试与专用公钥查看/轮换（零私钥上传）
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
     labmon borrow <自用主机> --until … [--from 名字]             换给自己借来的：记下约定还的时间（--until none 去掉）
-    labmon worker start|stop|status <id|pool[:<池id>]> | add|rm <id|pool[:<池id>]> ROOT JOBS [--gpus 0] [--project P] [--stop term] | limit <id> tag=N
+    labmon worker start|stop|status <id|pool[:<池id>]> | add|rm <id|pool[:<池id>]> ROOT JOBS [--gpus 0] [--project P] [--stop term] [--par N] | limit <id> tag=N
     labmon worker clean <主机|pool[:<池id>]> [--project P] [--cache] [--scratch] [--dry-run] [--yes]   仅清理本地自管缓存与已结束临时目录（默认预览，绝不动 projects/ 产物）
     labmon worker fit <id> 任务名… [--project P]               开并行车道前：放不放得下（与真放行同一份准入）、卡吃不满是不是 CPU 受限
     labmon worker fit <id|pool[:<池id>]> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
@@ -93,6 +93,7 @@ from .config import PORT, ConfigError, brief, check_future, fmt_time, parse_time
 from .platform import PlatformError
 from .serve import serve
 from .state import load_json, write_atomic
+from .worker.pure import PAR_MAX
 from .waits import JOB_BAD_RC, HOLD_MAX
 
 GAP = 0              # wait：一轮问下来没有消息时隔多久再问（长轮询已在看板那边等过，0；测试改它的 sleep 推进场景）
@@ -1475,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
     ap.add_argument("--all-tags", dest="all_tags", action="store_true", help="worker reset-hist：按项目一键重置全部历史资源峰值与 OOM 下限（与 --tag/--name 互斥）")
     ap.add_argument("--stop", help="worker add：暂停时怎么停：boundary（缺省）/ term / file:<相对 ROOT 的路径>")
+    ap.add_argument("--par", type=int, help=f"worker add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..{PAR_MAX} 正整数，不读 .env）")
     ap.add_argument("--list", action="store_true", help="worker fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在共用 worker 目录的几台在用主机上再开几条车道（要 --project）")
     ap.add_argument("--cache", action="store_true", help="worker clean：仅清理自管缓存（<LOCAL>/cache）")
     ap.add_argument("--scratch", action="store_true", help="worker clean：仅清理已结束任务的临时目录（<LOCAL>/jobs）")
@@ -1546,7 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "worker":
         if a.sub not in WORKER_ACTS or not a.target:
-            ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0]"
+            ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0] [--par N]"
                      " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
                      " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
                      " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
@@ -1557,6 +1559,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--cache、--scratch、--dry-run、--yes 只用于 worker clean")
         if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
             ap.error("--tag、--name、--all-tags 只用于 worker reset-hist")
+        if a.par is not None:
+            if a.sub != "add":
+                ap.error("--par 只用于 worker add")
+            if a.par < 1 or a.par > PAR_MAX:
+                ap.error(f"--par 必须是 1..{PAR_MAX} 的正整数")
         if a.sub == "clean" and a.rest:
             ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
         if a.sub == "reset-hist":
@@ -1580,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("worker add 需要 --project <项目 id>（monitor.toml 里的 id）")
         use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
         return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
+                                                           **({"par": a.par} if a.par is not None else {}),
                                                            **({"list": True} if a.list else {}),
                                                            **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},
                           admin=use_admin, ap=ap)

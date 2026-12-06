@@ -493,7 +493,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may=None, who: U.Ident | None = None, *,
-           cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
+           par=None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
     hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
@@ -504,6 +504,14 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
     共有池入口按在线在用主机逐台执行并汇总输出，普通用户必须指定本人名下 --project。"""
     if sub not in WORKER_ACTS or not hid:
         return usage(f"不认识的 worker 动作 {sub}")
+    par_val: int | None = None
+    if par is not None:
+        if sub != "add":
+            return usage("--par 只用于 worker add")
+        try:
+            par_val = QCTL.validate_par(par)
+        except QCTL.QueueError as e:
+            return usage(e.msg)
     rm_home: str | None = None          # 经哪个 worker_home 代办（rm 已归还主机与池入口的登记、域的 add 与 rm）
     non_owner_personal = False
     try:
@@ -680,6 +688,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
             if uf:
                 add_fence = {"user_fence": uf, "user_fence_child": uf_child}
+        par_snap: dict | None = None
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
@@ -696,8 +705,15 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and rc == 0 and len(rest) == 2 and project:
                 dom = hid == DOMAIN
                 want_pool = add_pool is not None or dom
+                if par_val is not None:
+                    sn0 = snapshot()
+                    par_snap = {
+                        **(sn0 if isinstance(sn0, dict) else {}),
+                        "regs": [{**x, "queues": list(x.get("queues") or [])} if isinstance(x, dict) else x
+                                 for x in (sn0 or {}).get("regs") or []],
+                    }
                 QCTL.record_reg(
-                    None,
+                    par_snap,
                     host=hid,
                     root=rest[0],
                     jobs=rest[1],
@@ -710,6 +726,17 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
                     stop=stop,
                 )
+        if sub == "add" and rc == 0 and len(rest) == 2 and project and par_val is not None:
+            try:
+                par_res = QCTL.set_par(who, project, hid, rest[1], par_val, root=rest[0], snap=par_snap)
+            except QCTL.QueueError as e:
+                return {
+                    "rc": 2 if e.code == 400 else 3,
+                    "out": out,
+                    "err": f"[labmon] 清单已登记，但设置 --par {par_val} 失败（原清单未修改）：{e.msg}\n",
+                }
+            if par_res.get("out"):
+                out = out.rstrip("\n") + "\n" + par_res["out"]
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""

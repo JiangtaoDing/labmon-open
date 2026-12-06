@@ -12,6 +12,7 @@ import sys
 from . import common as _C
 from . import disk as _D
 from . import osutil as _OS
+from . import ops as _OPS
 from . import pure as _P
 from . import queue as _Q
 from . import measure as _M
@@ -422,6 +423,7 @@ def main(argv=None):
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")
+    ap.add_argument("--par", type=int, help="add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..%d 正整数，不读 .env）" % _P.PAR_MAX)
     ap.add_argument("--until", type=float, help="override add：到期时刻（epoch 秒）")
     ap.add_argument("--now", action="store_true", help="override add pause：立即按停法停下正在跑的")
     ap.add_argument("--once", action="store_true", help="override add pause --now：停完就删掉这条（暂停由看板写来的全局那条挡，不在这台另留）")
@@ -441,6 +443,11 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="clean：仅预览可清理目录与大小（缺省行为）")
     ap.add_argument("--yes", action="store_true", help="clean：确认执行清理（否则仅预览）")
     a = ap.parse_args(argv)
+    if a.par is not None:
+        if a.cmd != "add":
+            ap.error("--par 只用于 add")
+        if a.par < 1 or a.par > _P.PAR_MAX:
+            ap.error("--par 必须是 1..%d 的正整数" % _P.PAR_MAX)
     p = _C.Paths(a.host)
     if a.cmd == "run":
         if a.daemon:
@@ -625,6 +632,12 @@ def main(argv=None):
                                             "project": a.project, "root": root, "queue": a.args[1]})
         print("已登记 %s/%s → 主机 %s" % (root, a.args[1], a.host)
               + ("（从主机 %s 搬过来，那边不再跑它%s）" % ("、".join(moved), "；主机 %s 上正在跑的 %s 跑完后这台接着跑" % (busy, "、".join(n for n, _ in away)) if busy else "") if moved else ""))
+        if a.par is not None:
+            res = _OPS.op_queue_par({"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
+            if not res.get("ok"):
+                print("清单已登记，但设置 --par %d 失败（原清单未修改）：%s" % (a.par, res.get("error") or "未知错误"), file=sys.stderr)
+                return 2
+            print("已将清单 %s 并行数调整为 par=%d（原 par=%d）" % (a.args[1], int(res.get("par") or a.par), int(res.get("old_par") or 1)))
         return 0
     os.makedirs(p.dir, exist_ok=True)
     if a.cmd == "thaw":                           # 还卡时（borrow.finish）恢复暂停的看门狗

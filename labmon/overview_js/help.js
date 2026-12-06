@@ -317,7 +317,7 @@ const HELP_TIPS = {
     def: "上半区勾本项目允许用哪些主机或算力池（硬约束），下半区只读查看已登记的清单与车道。",
     pts: [
       "改完可用算力范围立即同步到 labmon host list 与提交校验；借用机按 borrow_for 自动关联，归还后自动消失。",
-      "增删任务行、改 par 或重跑失败行，请在实验会话用 labmon queue 命令操作。",
+      "增删任务行、重跑失败行或调并发请在实验会话用 labmon queue 命令；并发度只认清单头 # labmon: par=N（不读 .env 的 PAR），推荐用 queue new --par、worker add --par 或 queue par 写入。",
     ],
     sec: "overview",
   },

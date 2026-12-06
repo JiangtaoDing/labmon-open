@@ -132,6 +132,6 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
   同共享盘多机场景默认直接提交到 `pool[:<id>]` / `domain` 共享清单自动认领，仅在同清单插队重排或迁移历史单机清单时使用 `queue move`。
 - **手动登记已有清单（`labmon worker add`）**：
   ```bash
-  labmon worker add <pool[:<池id>]|domain|主机> <目录> <清单> --project <id> [--stop term]
+  labmon worker add <pool[:<池id>]|domain|主机> <目录> <清单> --project <id> [--stop term] [--par N]
   ```
-  日常新建队列统一用 `labmon queue new`（自动生成隔离 `.env` 并完成登记）；仅当仓库/目录里已有手写或外部生成的清单文件需补登，或需变更 `--stop` 选项时使用。注意：**一条非共享清单只归一台**，将已有单机清单 `worker add` 到新主机等于从原主机搬走。
+  日常新建队列统一用 `labmon queue new --par N`（自动生成隔离 `.env` 并完成登记）；仅当仓库/目录里已有手写或外部生成的清单文件需补登，或需变更 `--stop` 选项时使用。需要并发时可顺带传 `--par N`（登记后自动经唯一 `op_queue_par` 写入清单头 `# labmon: par=N`，含清单锁与窗口死锁校验；事后也可随时用 `labmon queue par` 调整）。**labmon 绝不读取 `.env` 中的 `PAR`**（并发度唯一真相源始终是清单头 `# labmon: par=N`）。注意：**一条非共享清单只归一台**，将已有单机清单 `worker add` 到新主机等于从原主机搬走。

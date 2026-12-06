@@ -645,8 +645,8 @@ html { scroll-behavior: smooth; }
 <pre><code>train_s42|$PY train.py --seed 42   # est_min=300 vram=20 ram=30
 eval_s42|$PY eval.py --seed 42     # est_min=30 after=train_s42
 
-labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code></pre>
-    <code>labmon host list</code> 末尾按 worker 目录列出共用同一块共享盘的几台在用主机（<code>labmon worker status</code> 末尾也有一句）：放在那块盘上的代码与数据各台都读得到，排程时这几台都能用，不用 ssh 上去确认。</div></li>
+labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par 2]</code></pre>
+    并发度唯一以清单头 <code># labmon: par=N</code> 为准（不读取 <code>.env</code> 中的 <code>PAR</code>，推荐通过 <code>queue new --par</code>、<code>worker add --par</code> 或 <code>queue par</code> 统一写入）。<code>labmon host list</code> 末尾按 worker 目录列出共用同一块共享盘的几台在用主机（<code>labmon worker status</code> 末尾也有一句）：放在那块盘上的代码与数据各台都读得到，排程时这几台都能用，不用 ssh 上去确认。</div></li>
     <li><div><b>挂上 wait。</b>实验会话持续运行 <code>labmon wait -c monitor.toml</code>（Antigravity / Claude 可用后台任务通知，Codex 等待同一命令会话）：每轮先与看板同步配置，再问看板有没有新告警（看板那边挂着等，有事就回），出现新告警、看板停了才退出；连不上看板时它自己退避重试，连回来报 <code>server_back</code>，连着 1 小时连不上才退出一次（<code>server_unreachable</code>），醒来先重挂、再逐条处理（<a href="#alerts">见下表</a>）。要等某个任务跑完时加 <code>--job 任务名</code>：同样问看板、不连服务器，任务都有结果时退出并写成功或失败与日志位置。命令行做事都经看板接口（#162），第一次先 <code>labmon login</code> 换一个令牌；本人名下独立外部主机可直接用常规令牌自助启停与限流 worker（不限内网/公网入口），而借卡、归还、drain 以及集群机/公共机的拉起、停止或限流 worker 仍需管理员令牌（<code>labmon login --admin</code>）。</div></li>
     <li><div><b>看看板。</b>项目页看进度、时间线与预计全部跑完；工作台看几台主机一起的情况、谁在等、为什么。实验会话不开浏览器，同样的东西用只读命令拿（#52）：<code>labmon status</code> 是项目现状（车道、运行中的进度与预计结束、排队的预计开始、失败、告警；正常且 worker 在跑的主机摘要行在存在其他项目在跑或排队时附极短聚合数如 <code>他项 2 跑/8 排</code>，不暴露他人项目名与任务名，#197；主机行下一句 GPU 保活：在跑的写出它在 nvidia-smi 里的 PID、卡与显存，认得出那是 labmon 的保活而不是别人在用，<code>labmon worker status</code> 也有这句），<code>labmon disk</code> 是本项目在共享盘上各目录的大小与增量、整块盘几天满、各台本地盘上的缓存，<code>labmon records</code> 是与本项目有关的记录（拉起、掉线、续租……）；加 <code>--json</code> 给原始数据。</div></li>
     <li><div><b>让路与插队。</b>把服务器让给别的项目用 <code>labmon pause &lt;项目&gt;</code>（正在跑的自然跑完，急的加 <code>--now</code>）；优先与权重在工作台调度卡上点。不要自己 kill 任务，会记成失败。</div></li>
