@@ -175,15 +175,91 @@ class AutoRenewTest(unittest.TestCase):
         self.assertEqual(r2["action"], "skip")
         self.assertEqual(self.plat.calls, [])
 
-        # 无 ≤ 24h 临期主机：即使 expiring 也不推送
-        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2000), [])
+        # 无 ≤ 24h 临期主机：处于 expiring 时仍应按 until 去重推送一次（#748）
+        msgs0 = FO.session_notices(cfg, hosts=[], t=now + 2000)
+        self.assertEqual(len(msgs0), 1)
+        self.assertIn("续登", msgs0[0])
+        self.assertIn("自动续租", msgs0[0])
+        self.assertNotIn("临期主机", msgs0[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2100), [])
 
-        # 改为 ≤ 24h 临期主机：推送一次，二次调用去重
+        # 新会话且改为 ≤ 24h 临期主机：推送一次并附带临期主机明细，二次调用去重
+        self._login_sess(now + 2200, ttl_s=10 * 3600)
         self._set_fleet_state("a", lease_end=now + 12 * 3600)
-        msgs = FO.session_notices(cfg, hosts=[], t=now + 2000)
+        msgs = FO.session_notices(cfg, hosts=[], t=now + 2300)
         self.assertEqual(len(msgs), 1)
         self.assertIn("续登", msgs[0])
-        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2100), [])
+        self.assertIn("临期主机：", msgs[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2400), [])
+
+    def test_session_notices_without_due_and_auto_modes(self):
+        """Issue #748：expiring 无须临期主机即推；auto_renew/auto_recover 下 expired/none 无须临期主机即推；未开自动化且无临期主机保持静默。"""
+        now = 1_800_000_000.0
+        # 所有主机距到期 > 24h（无临期主机）
+        self._set_fleet_state("a", lease_end=now + 48 * 3600)
+
+        # 1. 未开启任何自动运维 + expiring + 无临期主机：照样推送且同 until 去重
+        self._login_sess(now, ttl_s=8 * 3600)
+        cfg_plain = self._cfg(auto_renew=False, auto_recover=False)
+        m1 = FO.session_notices(cfg_plain, hosts=[], t=now + 60)
+        self.assertEqual(len(m1), 1)
+        self.assertIn("续登", m1[0])
+        self.assertIn("免中断平台操作", m1[0])
+        self.assertNotIn("临期主机", m1[0])
+        self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 120), [])
+
+        # 2. 同时开启 auto_renew + auto_recover + expiring + 无临期主机：文案覆盖两者
+        self._login_sess(now + 200, ttl_s=8 * 3600)
+        cfg_both = self._cfg(auto_renew=True, auto_recover=True)
+        m2 = FO.session_notices(cfg_both, hosts=[], t=now + 260)
+        self.assertEqual(len(m2), 1)
+        self.assertIn("免中断自动续租与自动拉起", m2[0])
+
+        # 3. 仅开启 auto_recover + expiring + 无临期主机：文案写自动拉起
+        self._login_sess(now + 400, ttl_s=8 * 3600)
+        cfg_rec = self._cfg(auto_renew=False, auto_recover=True)
+        m3 = FO.session_notices(cfg_rec, hosts=[], t=now + 460)
+        self.assertEqual(len(m3), 1)
+        self.assertIn("免中断自动拉起", m3[0])
+
+        # 4. expired + 无临期主机：未开自动化保持静默；开启 auto_recover 推送且去重
+        FO.logout("会话已失效", mark_expired=True, lost_why="token expired", t=now + 500)
+        self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 560), [])
+        m4 = FO.session_notices(cfg_rec, hosts=[], t=now + 560)
+        self.assertEqual(len(m4), 1)
+        self.assertIn("自动拉起已暂停", m4[0])
+        self.assertIn("立即登录", m4[0])
+        self.assertNotIn("临期主机", m4[0])
+        self.assertEqual(FO.session_notices(cfg_rec, hosts=[], t=now + 620), [])
+
+        # 5. expired + 有临期主机 + 未开自动化：仍推送并附带临期主机明细
+        F.edit_state("session_probe.json", lambda d: d.pop("notified", None))
+        self._set_fleet_state("a", lease_end=now + 10 * 3600)
+        m5 = FO.session_notices(cfg_plain, hosts=[], t=now + 660)
+        self.assertEqual(len(m5), 1)
+        self.assertIn("临期主机：", m5[0])
+        self.assertIn("立即登录", m5[0])
+
+        # 6. none（从未登录）：未开自动化即使有临期主机仍静默；开 auto_recover 无临期主机即推并去重
+        FO.SESS.update(cli=None, at=None, user=None, pending=None, tried=True)
+        F.edit_state("session_probe.json", lambda d: d.clear())
+        self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 700), [])
+        self._set_fleet_state("a", lease_end=now + 48 * 3600)
+        self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 700), [])
+        m6 = FO.session_notices(cfg_rec, hosts=[], t=now + 700)
+        self.assertEqual(len(m6), 1)
+        self.assertIn("自动拉起已暂停", m6[0])
+        self.assertIn("立即登录", m6[0])
+        self.assertNotIn("临期主机", m6[0])
+        self.assertEqual(FO.session_notices(cfg_rec, hosts=[], t=now + 760), [])
+
+        # 7. none + 开启 auto_recover + 有临期主机：推送并附带临期主机明细
+        F.edit_state("session_probe.json", lambda d: d.pop("notified", None))
+        self._set_fleet_state("a", lease_end=now + 10 * 3600)
+        m7 = FO.session_notices(cfg_rec, hosts=[], t=now + 800)
+        self.assertEqual(len(m7), 1)
+        self.assertIn("临期主机：", m7[0])
+        self.assertIn("立即登录", m7[0])
 
     def test_pure_login_and_skip_renew_routes_and_permissions(self):
         hosts_toml = self.d / "hosts.toml"

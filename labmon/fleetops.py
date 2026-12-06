@@ -59,7 +59,7 @@ PROBE_INTERVAL_S = 5 * 3600      # 平台登录态低频探活间隔（4–6 小
 SESSION_WARN_S = 12 * 3600       # JWT 距到期 ≤ 12 小时标为即将过期（expiring）
 PRE_RENEW_PROBE_S = 6 * 3600     # 开启自动续租且主机将在 6 小时内进入续租窗口时提前探活一次
 PRE_RENEW_MIN_GAP_S = 1800       # 提前预探距上次登录/探活至少隔 30 分钟
-SESSION_NOTIFY_DUE_S = 24 * 3600 # 存在临期（≤ 24h）主机且登录态掉线或快过期时节制推一次提醒
+SESSION_NOTIFY_DUE_S = 24 * 3600 # 提醒附带的临期主机窗口（≤ 24h）；未开自动运维且已失效时仅在此窗口有主机才推送
 LEASE_PERIOD_TOL_S = 600         # 同一租期期号 lease_end 的判定容差（秒，与 renew.py 的 kept 一致）
 RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容差（秒，#321）
 RECOVER_ERR_COOL_S = 300         # 核对平台遇临时网络/5xx 错误时的短冷却（秒），避免每分钟刷故障平台
@@ -1791,7 +1791,10 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
 
 
 def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None) -> list[str]:
-    """推送节制（#319）：仅当存在 ≤ 24h 临期主机且平台登录态已掉线或即将过期时推送一次提醒。"""
+    """平台登录态节制提醒（#319、#748）：
+    - expiring（JWT 距到期 ≤ 12h）：无须存在临期主机，按 expiring:<until> 去重推送管理员提醒；
+    - expired / none：开启 auto_renew 或 auto_recover 时无须临期主机即按既有周期推送；
+      未开自动运维时，仅在 expired 且存在 ≤ 24h 临期主机时推送，避免打扰不启用自动化的部署。"""
     if not LS.primary():
         return []
     cfg = cfg if cfg is not None else F.conf()
@@ -1800,7 +1803,10 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     now = time.time() if t is None else t
     sess = session(now)
     st = sess["state"]
-    if st not in ("expired", "expiring") and not (cfg.get("auto_renew") and st == "none"):
+    auto_renew = bool(cfg.get("auto_renew"))
+    auto_recover = bool(cfg.get("auto_recover"))
+    auto_on = auto_renew or auto_recover
+    if st not in ("expired", "expiring") and not (auto_on and st == "none"):
         return []
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     due = []
@@ -1809,7 +1815,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         if end and 0 < end - now <= SESSION_NOTIFY_DUE_S:
             label = s["label"] if s.get("mine") else f"{s['holder']}（{s['id']}）"
             due.append((end, f"{label} 约剩 {max(0.1, (end - now) / 3600):.1f} 小时"))
-    if not due:
+    if not due and st != "expiring" and not auto_on:
         return []
     due.sort(key=lambda x: x[0])
     ps = _probe_state()
@@ -1823,11 +1829,20 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     if prev.get("key") == nkey and now - (prev.get("t") or 0) < 12 * 3600:
         return []
     F.edit_state("session_probe.json", lambda d: d.update(notified={"key": nkey, "t": round(now)}))
-    names = "、".join(x[1] for x in due[:4]) + (f" 等 {len(due)} 台" if len(due) > 4 else "")
+    if due:
+        names = "、".join(x[1] for x in due[:4]) + (f" 等 {len(due)} 台" if len(due) > 4 else "")
+        if st == "expiring":
+            left_h = max(0.1, ((sess["until"] or now) - now) / 3600)
+            return [f"平台登录将于 {fmt_time(sess['until'])} 过期（约剩 {left_h:.1f} 小时），临期主机：{names}；请到看板首页点「续登」"]
+        return [f"平台登录已失效（未登录），临期主机：{names}；请到看板首页点「立即登录」补登"]
+    auto_label = (
+        "自动续租与自动拉起" if (auto_renew and auto_recover)
+        else ("自动拉起" if auto_recover else ("自动续租" if auto_renew else "平台操作"))
+    )
     if st == "expiring":
         left_h = max(0.1, ((sess["until"] or now) - now) / 3600)
-        return [f"平台登录将于 {fmt_time(sess['until'])} 过期（约剩 {left_h:.1f} 小时），临期主机：{names}；请到看板首页点「续登」"]
-    return [f"平台登录已失效（未登录），临期主机：{names}；请到看板首页点「立即登录」补登"]
+        return [f"平台登录将于 {fmt_time(sess['until'])} 过期（约剩 {left_h:.1f} 小时），可提前到看板首页点「续登」免中断{auto_label}"]
+    return [f"平台登录已失效（未登录），{auto_label}已暂停；请到看板首页点「立即登录」补登"]
 
 
 def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
