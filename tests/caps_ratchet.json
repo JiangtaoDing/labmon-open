@@ -13,12 +13,5 @@
     "member_auto",
     "isColabHost"
   ],
-  "files": {
-    "labmon/overview.py": {
-      "member_auto": 1
-    },
-    "labmon/pool.py": {
-      "member_auto": 1
-    }
-  }
+  "files": {}
 }

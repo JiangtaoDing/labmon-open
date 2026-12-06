@@ -1060,8 +1060,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     pk, standalone = host_platform(h), hc.home[0] == "local"
     is_ma = hc.source == "member"
     e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
-         # 兼容前端 overview_js 尚未迁移的 h.member_auto（#690 U3b/U4 迁完即删，可删）
-         "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto", "member_auto": is_ma,
+         "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
          "host_kind": host_kind(h), "shared_count": len(host_shared_users(h)),

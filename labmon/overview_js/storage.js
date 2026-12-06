@@ -725,7 +725,7 @@ const canEditExt = h => !!(h?.standalone && LIVE && ME && !isOtherPersonalStanda
 const canCtrlOwnExtWorker = h => !!(h && !isEphemeralHost(h) && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
 // 主机页手动拉起 worker（POST /api/worker/start，#445、#483、#481）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !isEphemeralHost(h) && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
+const canStartWorker = h => !!(h && !isEphemeralHost(h) && hostSupports(h, "worker_ctrl").ok && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));
@@ -945,17 +945,17 @@ function hostPage(id) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
     return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/">回总览</a></div>`;
   }
-  const st = h.status, isEph = isEphemeralHost(h), isLoc = isLocalDiskHost(h);
-  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (isEph ? "" : renewCard(h));
+  const st = h.status, canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok, isLoc = isLocalDiskHost(h);
+  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
   const evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
   const opL = hostOpLabel(h);
   if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", [evTab]);
-  s += (isEph ? "" : adoptCard(h)) + resCard(h);
+  s += (canQ ? adoptCard(h) : "") + resCard(h);
   s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
   const done = (h.done || []).slice(-15).reverse(), ho = st.overrides || [], qs = st.queues || [], tags = Object.entries(st.limits?.tags || {});
   const deps = st.local?.jobs || [];
   const tabs = [{id: "done", name: "最近跑完", note: done.length ? `${ts(done[0].t1)} ${esc(done[0].name || "")}` : "无", body: () => doneTable(done.map(r => ({...r, h})), false)}, evTab];
-  if (!isEph) {
+  if (canQ) {
     tabs.push(
       {id: "ovr", name: "临时指令", note: [ho.length ? `${ho.length} 条` : "无", ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join("，"), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
       {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<table>${qs.map(q => queueRow(h, q)).join("")}</table>` : `<div class="empty">没有登记队列。</div>`)

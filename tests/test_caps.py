@@ -320,7 +320,7 @@ class HostCapsTest(unittest.TestCase):
             '[pools.p]\nhosts = ["srv-swap"]\nmembers = ["*"]\n',
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(CF.ConfigError, "借用主机，不能配入共有池"):
+        with self.assertRaisesRegex(CF.ConfigError, "换人借用的主机不可加入共有算力池"):
             CF.pools()
         self.hosts_path.write_text("", encoding="utf-8")
 
@@ -1174,6 +1174,186 @@ class BackendCapsMigrationIntegrationTest(unittest.TestCase):
         w._sched_standalone = False
         w.standalone = True
         self.assertTrue(w.local_home())
+
+    def test_u4_ten_profiles_upstream_unsupported_and_frontend_drawer_equivalence(self):
+        """#690 U4 真实上游集成断言：全部 10 类 CAP_PROFILES 经真实上游构造器（_host_entry / ephemeral.overview_hosts）
+        下发 unsupported，经 users._clean_host 保留，且前端 common.js hostSupports/hostFeatures 与 hostDrawer
+        「这台能做什么」块和后端 caps.supports() 100% 逐字等价。"""
+        import json
+        import re
+        import shutil
+        import subprocess
+        from labmon import collect as COL
+        from labmon import ephemeral as EP
+        from labmon import overview as OV
+        from labmon import users as U
+
+        self.assertIsNotNone(shutil.which("node"), "需要 node 运行真实前端脚本断言")
+        now = 1700003600.0
+        with tempfile.TemporaryDirectory() as td:
+            old_state = os.environ.get("LABMON_STATE")
+            os.environ["LABMON_STATE"] = td
+            try:
+                entries: list[dict] = []
+                expected_by_id: dict[str, dict[str, tuple[bool, str]]] = {}
+                for pname, prof in CP.CAP_PROFILES.items():
+                    if pname == "colab_ephemeral":
+                        from labmon import projects as PJ
+                        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n')
+                        EP.push({
+                            "host_id": prof.cfg["id"],
+                            "project": prof.cfg["project"],
+                            "label": prof.cfg["label"],
+                            "instance_id": "inst-u4-1",
+                            "accel": prof.cfg["accel"],
+                            "cu_rate": prof.cfg["cu_rate"],
+                            "started_at": now - 1200,
+                            "cpu_count": prof.runtime_status["info"]["nproc"],
+                            "mem": {"used_gb": 4.0, "limit_gb": 53.0},
+                            "gpus": [{"index": 0, "uuid": "GPU-C", "name": "NVIDIA L4", "mem_total": 23034, "mem_used": 1000, "util": 50}],
+                            "jobs": [],
+                        }, t=now)
+                        eph_list, _ = EP.overview_hosts([{"id": "proj-a", "title": "A"}], {}, {}, now + 1)
+                        entry = next(e for e in eph_list if e["id"] == prof.cfg["id"])
+                    else:
+                        cfg = CF.host_defaults(dict(prof.cfg))
+                        raw = {"status": prof.runtime_status, "log": [], "usage": [], "events": [], "clock": int(now), "stopped": ""}
+                        entry = OV._host_entry(cfg, raw, None, False, None, Path(td), now, pool_map=prof.pool_map)
+                        # #690 U4：_host_entry 不再产出过渡兼容字段 member_auto
+                        self.assertNotIn("member_auto", entry, f"{pname}: _host_entry 不应再残留 member_auto 字段")
+                        # 同步验证 config 权限/分类函数对配置态与无 member_auto 快照态 100% 等价
+                        self.assertEqual(CF.member_owner(cfg), CF.member_owner(entry), pname)
+                        self.assertEqual(CF.is_personal_host(cfg), CF.is_personal_host(entry), pname)
+                        self.assertEqual(CF.host_kind(cfg), CF.host_kind(entry), pname)
+                        self.assertEqual(CF.is_other_member_auto(cfg, "bob"), CF.is_other_member_auto(entry, "bob"), pname)
+                        self.assertEqual(CF.is_other_private_host(cfg, "bob"), CF.is_other_private_host(entry, "bob"), pname)
+                        self.assertEqual(CF.is_other_private_host(cfg, "carol"), CF.is_other_private_host(entry, "carol"), pname)
+
+                    # 真实上游 unsupported 必须与 host_unsupported() 严格相等
+                    c = CP.caps_of_entry(entry, pool_map=prof.pool_map)
+                    rt = CP.host_runtime(entry)
+                    self.assertEqual(entry.get("unsupported"), CP.host_unsupported(c, runtime=rt), pname)
+                    # users._clean_host 在管理员与普通用户视图均完整保留 unsupported
+                    for adm in (True, False):
+                        cleaned = U._clean_host(entry, ["proj-a"], admin=adm)
+                        self.assertEqual(cleaned.get("unsupported"), entry["unsupported"], f"{pname} admin={adm}")
+
+                    entries.append(entry)
+                    expected_by_id[entry["id"]] = {
+                        fk: CP.supports(c, fk, runtime=rt) for fk in CP.FEATURE_NEEDS
+                    }
+
+                # 渲染真实 overview.html（含 _py_consts 注入的 FEATURE_META），在 Node 中逐一核对 10 档案 × 全量 FEATURE_NEEDS
+                snap = {
+                    "generated": now,
+                    "hosts": entries,
+                    "projects": [],
+                    "regs": [],
+                    "fleet": None,
+                    "disk": None,
+                    "ephemeral_ended": [],
+                }
+                html_text = COL.render_page("overview.html", snap, title="测试工作台")
+                m = re.search(r"<script>([\s\S]*?)</script>", html_text)
+                self.assertIsNotNone(m)
+                js_code = m.group(1)
+                probe_js = (
+                    "const vm = require('vm');\n"
+                    "const exp = " + json.dumps(expected_by_id, ensure_ascii=False) + ";\n"
+                    "const featKeys = " + json.dumps(list(CP.FEATURE_NEEDS.keys()), ensure_ascii=False) + ";\n"
+                    "const sandbox = {\n"
+                    "  console, Date, Math, JSON, Object, Array, Map, Set, RegExp, Number, String, Boolean, Error, Promise, URL, URLSearchParams,\n"
+                    "  encodeURIComponent, decodeURIComponent, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},\n"
+                    "  matchMedia: () => ({matches: false}), getComputedStyle: () => ({overflowY: 'auto'}),\n"
+                    "  localStorage: {getItem: () => null, setItem: () => {}},\n"
+                    "  sessionStorage: {getItem: () => null, setItem: () => {}},\n"
+                    "  location: {protocol: 'file:', hash: '#/', pathname: '/', href: 'file:///overview.html', search: ''},\n"
+                    "  history: {state: null, replaceState: () => {}, pushState: () => {}},\n"
+                    "  document: {\n"
+                    "    title: '', hidden: false, activeElement: null,\n"
+                    "    body: {classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}, appendChild: () => {}},\n"
+                    "    documentElement: {dataset: {}, style: {setProperty: () => {}}, addEventListener: () => {}, classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}},\n"
+                    "    getElementById: () => ({innerHTML: '', children: [], offsetHeight: 48, style: {}, classList: {contains: () => false, toggle: () => {}, add: () => {}, remove: () => {}}, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, setAttribute: () => {}}),\n"
+                    "    querySelector: () => null, querySelectorAll: () => [],\n"
+                    "    addEventListener: () => {},\n"
+                    "    createElement: () => ({style: {}, classList: {add: () => {}, remove: () => {}}, setAttribute: () => {}, appendChild: () => {}}),\n"
+                    "  },\n"
+                    "  addEventListener: () => {},\n"
+                    "};\n"
+                    "sandbox.window = sandbox; sandbox.self = sandbox; sandbox.top = sandbox; sandbox.globalThis = sandbox;\n"
+                    "sandbox.__exp = exp; sandbox.__featKeys = featKeys;\n"
+                    "vm.createContext(sandbox);\n"
+                    "vm.runInContext(" + json.dumps(js_code) + ", sandbox);\n"
+                    "const res = vm.runInContext(`(() => {\n"
+                    "  const errs = [];\n"
+                    "  if (FEATURE_META.length !== __featKeys.length) errs.push('FEATURE_META length mismatch');\n"
+                    "  for (const h of D.hosts) {\n"
+                    "    const ex = __exp[h.id];\n"
+                    "    const feats = hostFeatures(h);\n"
+                    "    if (feats.length !== __featKeys.length) errs.push(h.id + ': hostFeatures len');\n"
+                    "    for (const fk of __featKeys) {\n"
+                    "      const [eOk, eWhy] = ex[fk];\n"
+                    "      const got = hostSupports(h, fk);\n"
+                    "      if (got.ok !== eOk || got.why !== eWhy) errs.push(h.id + '.' + fk + ': got=' + JSON.stringify(got) + ' exp=' + JSON.stringify([eOk, eWhy]));\n"
+                    "    }\n"
+                    "    const drw = hostDrawer(h.id);\n"
+                    "    if (!drw.includes('这台能做什么')) errs.push(h.id + ': drawer missing 这台能做什么');\n"
+                    "    const noCount = feats.filter(x => !x.ok).length;\n"
+                    "    if (!drw.includes('支持 ' + (feats.length - noCount) + ' · 不支持 ' + noCount)) errs.push(h.id + ': drawer summary mismatch');\n"
+                    "    for (const f of feats.filter(x => !x.ok)) {\n"
+                    "      if (!drw.includes(esc(f.why))) errs.push(h.id + ': drawer missing why for ' + f.key);\n"
+                    "    }\n"
+                    "  }\n"
+                    "  return {errs, n: D.hosts.length};\n"
+                    "})()`, sandbox);\n"
+                    "if (res.errs.length) { console.error(res.errs.join('\\n')); process.exit(1); }\n"
+                    "console.log('OK:' + res.n);\n"
+                )
+                r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 0, f"前端 10 档案单源校验失败：\n{r.stderr}\n{r.stdout}")
+                self.assertIn("OK:10", r.stdout)
+            finally:
+                if old_state is None:
+                    os.environ.pop("LABMON_STATE", None)
+                else:
+                    os.environ["LABMON_STATE"] = old_state
+
+    def test_u4_docs_caps_matrix_anti_drift(self):
+        """#690 U4 文档防漂移断言：docs/workbench.md 主机能力对照表必须与 caps.render_caps_matrix_md() 严格一致，
+        文档四件套与 docs/concepts.md 必须同步登记单源能力机制。"""
+        root = Path(__file__).resolve().parent.parent
+        self.assertEqual(set(CP.CAP_PROFILE_SHORT.keys()), set(CP.CAP_PROFILES.keys()))
+        wb = (root / "docs" / "workbench.md").read_text(encoding="utf-8")
+        begin = "<!-- BEGIN:HOST_CAPS_MATRIX -->"
+        end = "<!-- END:HOST_CAPS_MATRIX -->"
+        self.assertIn(begin, wb, "docs/workbench.md 缺少 HOST_CAPS_MATRIX 起始标记")
+        self.assertIn(end, wb, "docs/workbench.md 缺少 HOST_CAPS_MATRIX 结束标记")
+        doc_table = wb.split(begin, 1)[1].split(end, 1)[0].strip()
+        expected = CP.render_caps_matrix_md().strip()
+        self.assertEqual(
+            doc_table,
+            expected,
+            "docs/workbench.md 主机能力对照表已与 labmon/caps.py FEATURE_NEEDS / CAP_PROFILES 漂移，请用 caps.render_caps_matrix_md() 同步更新",
+        )
+        for rel, needle in (
+            ("docs/workbench.md", "这台能做什么"),
+            ("docs/api.md", "pool_join"),
+            ("docs/intro.html", "这台能做什么"),
+            ("labmon/overview_js/help.js", "这台能做什么"),
+            ("docs/schema.md", "unsupported"),
+            ("docs/concepts.md", "host_unsupported"),
+            ("docs/concepts.md", "render_caps_matrix_md"),
+        ):
+            txt = (root / rel).read_text(encoding="utf-8")
+            self.assertIn(needle, txt, f"{rel} 缺少单源能力说明关键字：{needle}")
+
+    def test_u4_ratchet_baseline_is_zero(self):
+        """#690 U4：tests/caps_ratchet.json 非白名单文件基线须彻底清零。"""
+        import json
+
+        root = Path(__file__).resolve().parent.parent
+        raw = json.loads((root / "tests" / "caps_ratchet.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw.get("files"), {}, "tests/caps_ratchet.json 的 files 基线应已彻底清零为空字典")
 
 
 if __name__ == "__main__":

@@ -117,6 +117,16 @@ def shell_path(p: str) -> str:
     return shlex.quote(s)
 
 
+def _is_member_host(h: dict | None) -> bool:
+    """配置态（member_auto=True）与快照态（caps.source == 'member'）统一判是否为组员自动接入主机。"""
+    if not h:
+        return False
+    if h.get("member_auto"):
+        return True
+    c = h.get("caps")
+    return isinstance(c, dict) and c.get("source") == "member"
+
+
 def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None = None) -> str:
     """主机的平台分类（唯一实现）：scm（SCM 平台）/ other（外平台租用，只做租期提醒不做平台操作）/ none（自有机器）。
     显式写了 platform_kind 时校验合法值；未写时按已有字段与组内服务器归属（member_auto 或 fleet_ids）自动推断，确保旧 hosts.toml 零改写。"""
@@ -128,7 +138,7 @@ def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None
         return v
     if any(h.get(k) for k in ("platform_job", "platform", "platform_pool", "platform_holder")):
         return "scm"
-    if h.get("member_auto") or (fleet_ids and str(h.get("id") or "") in fleet_ids):
+    if _is_member_host(h) or (fleet_ids and str(h.get("id") or "") in fleet_ids):
         return "scm"
     if h.get("lease_until") or h.get("lease_days"):
         return "other"
@@ -449,7 +459,7 @@ def _member_account(holder: str | None, links: dict[str, tuple[str | None, str |
 
 def member_owner(h: dict | None) -> str | None:
     """自动接入组员服务器（member_auto，#224/#236）的归属账号名（小写）；非 member_auto 返回 None。"""
-    if not h or not h.get("member_auto"):
+    if not _is_member_host(h):
         return None
     acc = h.get("member_account")
     if isinstance(acc, str) and acc.strip():
@@ -465,7 +475,7 @@ def is_other_member_auto(h: dict | None, who=None) -> bool:
     - 非 member_auto 主机一律返回 False；
     - who 为 None 时（不针对特定本人，即全局管理员自用视角），所有 member_auto 均视为他人私有返回 True；
     - who 为账号名或带 .name 的 Ident 时，归属账号与 who 一致（如普通组员本人，或管理员本人恰好持有该服务器）返回 False，其余返回 True。"""
-    if not h or not h.get("member_auto"):
+    if not _is_member_host(h):
         return False
     if who is None:
         return True
@@ -482,7 +492,7 @@ def host_owner(h: dict | None) -> str | None:
     配置态与 overview._host_entry() 快照态 100% 等价。"""
     if not h:
         return None
-    if h.get("member_auto"):
+    if _is_member_host(h):
         return member_owner(h)
     if is_standalone(h) and not h.get("borrow"):
         return str(h.get("owner") or "").strip().lower() or None
@@ -495,13 +505,13 @@ def is_personal_host(h: dict | None) -> bool:
     配置态与 overview._host_entry() 快照态 100% 等价（不依赖 users 或 user_root_prefix）。"""
     if not h:
         return False
-    return bool(h.get("member_auto")) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
+    return _is_member_host(h) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
 
 
 def host_shared_users(h: dict | None) -> list[str]:
     """个人独立主机已显式共享的他人账号列表（小写去重，不含机主本人，唯一实现，#481）。
     仅对非 member_auto 的个人独立主机返回 [u for u in host_users(h) if u != host_owner(h)]，其余返回 []。"""
-    if not h or h.get("member_auto") or not is_personal_host(h):
+    if not h or _is_member_host(h) or not is_personal_host(h):
         return []
     owner = host_owner(h)
     return [u for u in host_users(h) if u != owner]
@@ -515,7 +525,7 @@ def host_kind(h: dict | None) -> str:
     配置态与 overview._host_entry() 快照态 100% 等价。"""
     if not is_personal_host(h):
         return "public"
-    if h.get("member_auto"):
+    if _is_member_host(h):
         return "personal"
     if host_shared_users(h):
         return "owner_shared"
@@ -535,7 +545,7 @@ def is_other_private_host(h: dict | None, who=None) -> bool:
         return False
     if who is None:
         return is_personal_host(h)
-    if h.get("member_auto"):
+    if _is_member_host(h):
         return is_other_member_auto(h, who)
     if not is_personal_host(h):
         return False
@@ -632,7 +642,7 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
         st_t = (h.get("status") or {}).get("t")
         return {"can_relaunch": False, "blocked": False, "code": "slow",
                 "why": "worker 在但这一轮慢（" + (f"状态停在 {fmt_time(st_t)}" if st_t else "还没写出状态") + "），不替换"}
-    is_ma = bool(h.get("member_auto")) if member_auto is None else bool(member_auto)
+    is_ma = _is_member_host(h) if member_auto is None else bool(member_auto)
     auto = bool(h.get("auto")) if "auto" in h else is_ma
     if not auto:
         return {"can_relaunch": False, "blocked": True, "code": "not_auto", "why": "未开启自动拉起"}
@@ -809,7 +819,7 @@ def home_host(home: str | tuple, hosts: list[dict] | None = None) -> dict | None
     home 可以是 home_key(h) 返回的元组，或共享盘 worker_home 路径字符串（仅匹配非独立主机，防独立主机默认路径撞名）。
     工作台读已归还主机留下的登记、移除已归还主机上的登记（workerctl.run_out 的 rm）都经它：没有就是 None。"""
     cand = [h for h in (active_hosts() if hosts is None else hosts) if _same_home(h, home)]
-    return next((h for h in cand if not h.get("member_auto")), cand[0] if cand else None)
+    return next((h for h in cand if not _is_member_host(h)), cand[0] if cand else None)
 
 
 def _same_home(h: dict, home: str | tuple) -> bool:
@@ -856,7 +866,7 @@ def is_public_standalone(h: dict | None) -> bool:
     """判定是否为公共固定独立主机（唯一实现，#423/#481）：
     独立主机、非借用、非自动接入组员服务器，且 owner 留空（凡填了 owner 的独立机一律为个人独立主机）。
     配置态与 overview._host_entry() 快照态 100% 等价。"""
-    if not h or not is_standalone(h) or h.get("borrow") or h.get("member_auto"):
+    if not h or not is_standalone(h) or h.get("borrow") or _is_member_host(h):
         return False
     return not host_owner(h)
 
@@ -1258,7 +1268,6 @@ def _guest_tpl(hosts: list[dict]) -> dict:
 
 
 POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
-POOL_AGENT_WHY = "出站 Agent 主机不在共享盘上逐行认领，不能入池（按独立主机使用）"   # 池只用共享队列（#671 PR4a）：config.pools 报错与池编辑页候选主机共用
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
@@ -1527,14 +1536,12 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             h = host_by.get(hid)
             if h is None:
                 raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 不在 [[hosts]] 里")
-            if h.get("borrow"):
-                raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是借用主机，不能配入共有池")
             if not share_host(h):
                 raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是看板本机或回环 SSH，不能配入共有池")
-            if is_agent(h):
-                raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid}：{POOL_AGENT_WHY}")
-            if is_standalone(h):
-                raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是独立主机，不共享 worker_home，不能配入共有池")
+            from .caps import host_caps as _host_caps, supports as _supports
+            ok_join, join_why = _supports(_host_caps(h, pool_map={}), "pool_join")
+            if not ok_join:
+                raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid}：{join_why}")
             if hid in seen_host:
                 raise ConfigError(f"{hf} 的主机 {hid} 同时出现在 [pools.{seen_host[hid]}] 与 [pools.{pid}]：一台主机至多属于一个共有池")
             seen_host[hid] = pid
@@ -2650,11 +2657,15 @@ _CAPS_EXPORTS = frozenset({
     "caps_from_dict",
     "caps_of_entry",
     "caps_to_dict",
+    "feature_meta",
     "host_caps",
     "host_env",
     "host_env_sh",
+    "host_features",
     "host_runtime",
     "host_tags",
+    "host_unsupported",
+    "render_caps_matrix_md",
     "supports",
 })
 

@@ -23,7 +23,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags
+from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
@@ -865,7 +865,8 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
                     loc_gang[(g, gn)] = loc_gang.get((g, gn), 0) + 1
             for (g, gn), cnt in loc_gang.items():
                 if gn and cnt < gn:
-                    after.append(f"[labmon] 警告：独立主机 {hid} 的成组 {g} 声明 {gn} 个成员但本机仅 {cnt} 个；独立主机不支持跨主机成组，只支持同机多清单成组")
+                    _, gang_why = supports(caps_of_entry(he), "gang_cross_host")
+                    after.append(f"[labmon] 警告：主机 {hid} 的成组 {g} 声明 {gn} 个成员但本机仅 {cnt} 个；{gang_why}")
     after += [f"[labmon] {m}" for m in told]
     return o.done(0, after=after)
 

@@ -296,7 +296,7 @@ members = ["bob"]
         with self.assertRaises(CF.ConfigError) as e:
             CF.pools()
         self.assertIn("ag1", str(e.exception))
-        self.assertIn(CF.POOL_AGENT_WHY, str(e.exception))
+        self.assertIn(CF.supports(CF.host_caps({"id": "ag1", "transport": "agent", "standalone": True}), "pool_join")[1], str(e.exception))
 
     def test_validation_rejects_bad_configs(self):
         cases = [
@@ -354,7 +354,7 @@ members = ["alice"]
 """)
         with self.assertRaises(CF.ConfigError) as e:
             CF.pools()
-        self.assertIn("独立主机", str(e.exception))
+        self.assertIn(CF.supports(CF.host_caps({"id": "ind1", "standalone": True}), "pool_join")[1], str(e.exception))
 
         # 借用机不能加入共有池
         (self.d / "hosts.toml").write_text("""
@@ -1150,7 +1150,7 @@ pool = "P"
             (dict(pid="p2", hosts=["nohost"], create=True), "不在 [[hosts]]"),
             (dict(pid="p2", hosts=["h1"], create=True), "同时出现"),
             (dict(pid="p2", hosts=["h2", "h3"], create=True), "worker_home"),
-            (dict(pid="p2", hosts=["ind1"], create=True), "独立主机"),
+            (dict(pid="p2", hosts=["ind1"], create=True), "不可加入共有算力池"),
             (dict(pid="p2", hosts=["local1"], create=True), "本机或回环"),
             (dict(pid="p2", hosts=["swp1"], create=True), "借用"),
             (dict(pid="p2", hosts=["ret1"], create=True), "已归还"),
@@ -1199,7 +1199,7 @@ pool = "P"
         self.assertIsNone(by_id["h2"]["pool_id"])
         self.assertEqual(by_id["h3"]["worker_home"], "/data/other/labmon")
         self.assertFalse(by_id["ind1"]["eligible"])
-        self.assertIn("独立主机", by_id["ind1"]["why"])
+        self.assertEqual(by_id["ind1"]["why"], CF.supports(CF.host_caps({"id": "ind1", "standalone": True}), "pool_join")[1])
         self.assertFalse(by_id["local1"]["eligible"])
         self.assertFalse(by_id["ret1"]["eligible"])
         self.assertFalse(by_id["swp1"]["eligible"])
@@ -1209,7 +1209,7 @@ pool = "P"
         self.assertIn("fsrv1", fs_by_id)
         self.assertEqual(fs_by_id["fsrv1"]["holder"], "AA")
         self.assertEqual(fs_by_id["fsrv1"]["pool"], "P")
-        self.assertEqual(fs_by_id["fsrv1"]["state"], "member_auto")
+        self.assertEqual(fs_by_id["fsrv1"]["state"], "member")
         self.assertTrue(fs_by_id["fsrv1"]["can_promote"])
         self.assertIn("尚未登记为常驻主机", fs_by_id["fsrv1"]["why"])
         self.assertNotIn("请先在 hosts.toml 登记", fs_by_id["fsrv1"]["why"])
@@ -1288,12 +1288,15 @@ pool = "P2"
         fs_map = {x["id"]: x for x in data["fleet_servers"]}
         # fsrv_hosted 与 [[hosts]] h1 的 ssh+port 相同，应被 member_manage_state(hosted=True) 去重
         self.assertNotIn("fsrv_hosted", fs_map)
-        self.assertEqual(fs_map["fsrv1"]["state"], "member_auto")
+        self.assertEqual(fs_map["fsrv1"]["state"], "member")
         self.assertIn("仅本人调度", fs_map["fsrv1"]["status"])
         self.assertEqual(fs_map["fsrv_optout"]["state"], "monitor_only")
         self.assertIn("仅监控", fs_map["fsrv_optout"]["why"])
         self.assertEqual(fs_map["fsrv_borrow"]["state"], "borrowed")
-        self.assertIn("借用中，不可入池", fs_map["fsrv_borrow"]["why"])
+        self.assertEqual(
+            fs_map["fsrv_borrow"]["why"],
+            CF.supports(CF.host_caps({"id": "fsrv_borrow", "borrow": {"holder": "BB", "since": 1}}, pool_map={}), "pool_join")[1],
+        )
         self.assertEqual(fs_map["fsrv_noacct"]["state"], "no_account")
         self.assertIn("未开通看板账号", fs_map["fsrv_noacct"]["why"])
 

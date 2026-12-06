@@ -816,14 +816,12 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
         why = ""
         if returned:
             why = "主机已归还"
-        elif borrowed:
-            why = "借用主机不可入池"
         elif not shared_ok:
             why = "本机或回环 SSH 不可入池"
-        elif hc.link == "agent":
-            why = CF.POOL_AGENT_WHY
-        elif standalone:
-            why = "独立主机不共享集群 worker_home，不可入池"
+        else:
+            ok_join, join_why = CP.supports(hc, "pool_join")
+            if not ok_join:
+                why = join_why
         owner_pool = host_to_pool.get(hid)
         fsrc = fleet_by_id.get(hid)
         from_fleet = fsrc is not None
@@ -893,10 +891,12 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             can_promote = False
             if st_code == "borrowed":
                 fstate, fstatus = "borrowed", "借用中"
-                fwhy = "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）"
+                _, fwhy = CP.supports(
+                    CP.host_caps({"id": sid, "borrow": {"holder": s.get("holder"), "since": 1}}, pool_map={}),
+                    "pool_join",
+                )
             elif ms.get("on"):
-                # 兼容前端 overview_js/sched.js 的 fs.state === "member_auto"（#690 U3b/U4 同步后可删）
-                fstate, fstatus = "member_auto", "仅本人调度"
+                fstate, fstatus = "member", "仅本人调度"
                 fwhy = "已接入持有人本人调度，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）"
                 can_promote = bool(s.get("ssh"))
             elif st_code == "opt_out":

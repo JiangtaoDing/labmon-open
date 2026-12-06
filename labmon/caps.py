@@ -191,7 +191,8 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
 
     borrow = h.get("borrow") if isinstance(h.get("borrow"), dict) else None
     direct_borrow = bool(borrow and not borrow.get("swap"))
-    is_ma = bool(h.get("member_auto"))
+    raw_caps = h.get("caps") if isinstance(h.get("caps"), dict) else None
+    is_ma = bool(h.get("member_auto")) or bool(from_entry and raw_caps and raw_caps.get("source") == "member")
     source = "member" if is_ma else "guest" if direct_borrow else "hosts"
 
     tr = CF.host_transport(h)
@@ -544,8 +545,10 @@ def attach_caps(entry: dict, src: dict | None = None, *,
                 pl = hp.get("label")
     borrow = entry.get("borrow") if isinstance(entry.get("borrow"), dict) else None
     who = holder if holder is not None else (borrow.get("holder") if borrow else None)
+    rt = host_runtime(entry)
     entry["caps"] = caps_to_dict(c)
-    entry["tags"] = host_tags(c, runtime=host_runtime(entry), pool_label=pl, holder=who)
+    entry["tags"] = host_tags(c, runtime=rt, pool_label=pl, holder=who)
+    entry["unsupported"] = host_unsupported(c, runtime=rt)
     return c
 
 
@@ -874,6 +877,80 @@ def supports(caps: HostCaps, feature: str, *, runtime: HostRuntime | None = None
     if ok:
         return True, ""
     return False, why or f"当前主机不支持「{spec.label}」"
+
+
+def host_features(caps: HostCaps, *, runtime: HostRuntime | None = None) -> list[dict]:
+    """按 FEATURE_NEEDS 顺序生成主机能力明细列表（唯一实现，#690 U4）：
+    每项为 {key, label, desc, ok, why}，供主机详情「这台能做什么」、API 与集成测试复用。"""
+    out: list[dict] = []
+    for key, spec in FEATURE_NEEDS.items():
+        ok, why = supports(caps, key, runtime=runtime)
+        out.append({
+            "key": key,
+            "label": spec.label,
+            "desc": spec.desc,
+            "ok": ok,
+            "why": why,
+        })
+    return out
+
+
+def host_unsupported(caps: HostCaps, *, runtime: HostRuntime | None = None) -> dict[str, str]:
+    """仅返回不支持项的 {feature_key: 自然中文原因}（唯一实现，#690 U4）：
+    随 attach_caps 写入快照主机条目（不含时间戳、零 ETag 抖动），前端结合 feature_meta() 还原完整能力清单与禁用提示。"""
+    out: dict[str, str] = {}
+    for key in FEATURE_NEEDS:
+        ok, why = supports(caps, key, runtime=runtime)
+        if not ok:
+            out[key] = why
+    return out
+
+
+def feature_meta() -> list[dict]:
+    """返回 FEATURE_NEEDS 的只读元数据列表 [{k, label, desc}, ...]（供 collect._py_consts 一次性注入前端 common.js）。"""
+    return [
+        {"k": key, "label": spec.label, "desc": spec.desc}
+        for key, spec in FEATURE_NEEDS.items()
+    ]
+
+
+# 10 类正交主机档案在文档能力矩阵表头中的短名（顺序与 CAP_PROFILES 严格一致）
+CAP_PROFILE_SHORT: dict[str, str] = {
+    "scm_self": "自用集群机",
+    "member_auto": "组员自动机",
+    "guest_borrow": "同盘借来机",
+    "swap_borrow": "换人借用机",
+    "pub_standalone_ssh": "公共独立 SSH",
+    "personal_agent_mac": "个人 Agent Mac",
+    "personal_agent_win": "个人共享 Win",
+    "leased_other": "外租独立机",
+    "pool_member": "算力池成员",
+    "colab_ephemeral": "Colab 临时机",
+}
+
+
+def render_caps_matrix_md() -> str:
+    """由 FEATURE_NEEDS + CAP_PROFILES + supports() 单源生成 Markdown 主机能力对照表（#690 U4 防漂移）。"""
+    profiles = list(CAP_PROFILES.values())
+    headers = ["功能（`FEATURE_NEEDS`）"] + [CAP_PROFILE_SHORT.get(p.name, p.label) for p in profiles]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| --- | " + " | ".join([":---:"] * len(profiles)) + " |",
+    ]
+    prof_caps = [
+        (
+            host_caps(p.cfg, pool_map=p.pool_map),
+            host_runtime({**p.cfg, "status": p.runtime_status}),
+        )
+        for p in profiles
+    ]
+    for key, spec in FEATURE_NEEDS.items():
+        cells = [f"`{key}` {spec.label}"]
+        for c, rt in prof_caps:
+            ok, _ = supports(c, key, runtime=rt)
+            cells.append("✓" if ok else "—")
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
 
 
 # ---------------- 标准能力档案夹具 CAP_PROFILES ----------------

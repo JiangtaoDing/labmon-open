@@ -316,6 +316,24 @@ const isEphemeralHost = h => hostCaps(h).source === "ephemeral";
 const isLocalDiskHost = h => hostCaps(h).home?.[0] === "local";
 const isAgentHost = h => hostCaps(h).link === "agent";
 const isMemberHost = h => hostCaps(h).source === "member";
+// 主机能力功能元数据由 labmon/caps.py FEATURE_NEEDS 经 collect._read_pkg_js 单源注入（#690 U4）
+const FEATURE_META = /*__PY:feature_meta__*/null || [];
+const FEATURE_META_MAP = Object.fromEntries(FEATURE_META.map(x => [x.k, x]));
+function hostSupports(h, feature) {
+  const meta = FEATURE_META_MAP[feature] || {k: feature, label: feature, desc: ""};
+  const un = h && typeof h === "object" && h.unsupported && typeof h.unsupported === "object" ? h.unsupported : null;
+  if (un && Object.prototype.hasOwnProperty.call(un, feature)) {
+    return {ok: false, why: String(un[feature] || `当前主机不支持「${meta.label}」`), label: meta.label, desc: meta.desc};
+  }
+  return {ok: true, why: "", label: meta.label, desc: meta.desc};
+}
+function hostFeatures(h) {
+  const un = h && typeof h === "object" && h.unsupported && typeof h.unsupported === "object" ? h.unsupported : {};
+  return FEATURE_META.map(m => {
+    const no = Object.prototype.hasOwnProperty.call(un, m.k);
+    return {key: m.k, label: m.label, desc: m.desc, ok: !no, why: no ? String(un[m.k] || `当前主机不支持「${m.label}」`) : ""};
+  });
+}
 const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一台主机，谁能交、能撤按项目（canWrite）判
 // 共享清单（lane.shared 是认领来源：池 id 或 domain，#581、#671）在页面上的说法，顶栏、车道与任务条悬停、登记卡共用一份
 const sharedWhat = src => src === DOMAIN_ID ? {name: "同盘共享清单", who: "同一共享盘上这个项目能用的几台", all: "各台合计"}

@@ -542,7 +542,22 @@ function hostWorkSec(h, {srv = null} = {}) {
   return dSec("在跑什么", items.length ? `<div class="dws">${items.join("")}</div>` : `<div class="empty">当前没有在跑或等待中的任务。</div>`);
 }
 
-// 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a）：
+// 主机详情「这台能做什么」能力区块（#690 U4，全由 labmon/caps.py FEATURE_NEEDS + supports() 单源生成）
+function hostCapsSec(h) {
+  const feats = hostFeatures(h);
+  if (!feats.length) return "";
+  const okList = feats.filter(f => f.ok), noList = feats.filter(f => !f.ok);
+  const okHtml = okList.length
+    ? `<div class="caps-ok">${okList.map(f => `<span class="chip caps-yes" ${tip(f.desc)}>✓ ${esc(f.label)}</span>`).join("")}</div>`
+    : `<div class="sm mut">当前无常规 worker 能力</div>`;
+  const noHtml = noList.length
+    ? `<div class="caps-no-wrap"><div class="sm mut caps-sub">不支持（${noList.length} 项）</div><ul class="caps-no">${noList.map(f =>
+        `<li><span class="caps-no-k" ${tip(f.desc)}>✕ ${esc(f.label)}</span><span class="caps-no-w">${esc(f.why)}</span></li>`
+      ).join("")}</ul></div>`
+    : `<div class="sm mut" style="margin-top:6px">全部能力均支持</div>`;
+  return dSec("这台能做什么", okHtml + noHtml, `<span class="sm mut">支持 ${okList.length} · 不支持 ${noList.length}</span>`, "host-caps");
+}
+// 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
@@ -664,6 +679,7 @@ function hostDrawer(id) {
       ${dSec("概况", kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}
       ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
       ${hostWorkSec(h, {srv: canSrv ? srv : null})}
+      ${hostCapsSec(h)}
     </div>`;
 }
 // 平台服务器 / Colab 额度 / 人员与账号 / 共享盘子页：当前子页写在地址里（#/fleet、#/fleet/colab、#/fleet/people、#/fleet/disk）
