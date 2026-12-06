@@ -940,6 +940,7 @@ def cmd_colab(argv: list[str]) -> int:
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
+    sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
     cp = sub.add_parser("cleanup", help="清理已结束（已释放或已离线）的临时主机看板记录，保留 30 天用量历史")
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
@@ -955,7 +956,7 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote)
+        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
     if a.sub == "keepalive":
         return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
                                 colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
