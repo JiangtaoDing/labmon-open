@@ -131,10 +131,11 @@ class StartTest(unittest.TestCase):
     def test_worker_environment_uses_explicit_host_paths(self):
         """路径可含空格或 shell 字符，按 shell 参数转义。"""
         import shlex
+        from labmon import caps as CP
         h = {"ka_bin": "/data/me/keep alive/$x"}
-        args = shlex.split(workerctl.worker_env(h))
+        args = shlex.split(CP.host_env_sh(h))
         self.assertEqual(args, ["KA_BIN=" + h["ka_bin"]])
-        self.assertEqual(workerctl.worker_env({}), "")
+        self.assertEqual(CP.host_env_sh({}), "")
 
     def test_start_receives_keepalive_path(self):
         h = {"worker_home": "/worker", "python": "python3", "shared": [], "ka_bin": "/shared/ka"}

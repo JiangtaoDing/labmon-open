@@ -2,7 +2,7 @@
 - 主机分类（platform_kind=scm|other|none、share=pool|borrow|private、lease_until、data_root/local_dir/水位缺省值）与旧配置兼容；
 - config.home_key 域隔离（多台独立机默认 worker_home 撞名隔离、home_host/home_peers/_guest_tpl、lease.homes、overview.sched_view、
   overview.check_project_idle、serve.reg_move、disk._df/_ours、pool._self_bar、borrow.begin、renew.check、overview.health）；
-- workerctl.worker_env 透传与 project_init 独立机骨架、worker add 路径边界防污染校验；
+- caps.host_env_sh 透传与 project_init 独立机骨架、worker add 路径边界防污染校验；
 - 多用户零私钥上传 SSH 密钥隔离底座（LABMON_SECRETS/ssh_keys 0700/0600、生成/轮换/删除、lan.ssh_argv/host_ssh_argv 强制 IdentitiesOnly=yes 与按机 ControlPath/known_hosts、
   私钥绝不进冷备包/api.hosts/日志）。
 """
@@ -379,8 +379,9 @@ class WorkerPathAndInitTest(unittest.TestCase):
     def test_worker_env_and_standalone_project_init(self):
         dr = self.d / "work"
         self.hf.write_text(f'[[hosts]]\nid = "mac1"\nplatform_kind = "none"\ndata_root = "{dr}"\n')
+        from labmon import caps as CP
         h = W.host_conf("mac1")
-        env_args = shlex.split(W.worker_env(h))
+        env_args = shlex.split(CP.host_env_sh(h))
         self.assertIn(f"LABMON_DATA_ROOT={dr}", env_args)
         self.assertIn(f"LABMON_LOCAL={dr}/.tmp", env_args)
         self.assertIn("LABMON_STANDALONE=1", env_args)

@@ -501,6 +501,160 @@ class HostCapsTest(unittest.TestCase):
         self.assertEqual(total_checks, 50 * len(CP.FEATURE_NEEDS))
         self.assertLess(elapsed, 0.5, f"50 台全量能力评估过慢：{elapsed:.3f}s")
 
+    def test_host_env_profiles_equivalence_and_agent_pipeline(self):
+        """U5a 真实上游集成断言：CAP_PROFILES 全部档案的 host_env / host_env_sh / _host_cfg_payload / labmon_agent._build_worker_env 严格等价。"""
+        import shlex
+        from labmon import labmon_agent as LA
+
+        # 转发导出一致
+        self.assertIs(CF.host_env, CP.host_env)
+        self.assertIs(CF.host_env_sh, CP.host_env_sh)
+        self.assertIs(CF.ENV_PATH_KEYS, CP.ENV_PATH_KEYS)
+
+        def legacy_env(h: dict) -> dict[str, str]:
+            """改前旧口径参考实现（仅测试对照，验证行为 100% 不变）。"""
+            out: dict[str, str] = {}
+            if not h.get("member_auto") and h.get("ka_bin"):
+                out["KA_BIN"] = str(h["ka_bin"])
+            if h.get("data_root"):
+                out["LABMON_DATA_ROOT"] = str(h["data_root"])
+            if h.get("local_dir"):
+                out["LABMON_LOCAL"] = str(h["local_dir"])
+            if h.get("member_auto"):
+                out["LABMON_NO_KA"] = "1"
+            if h.get("member_restrict") or (CF.is_personal_host(h) and CF.is_standalone(h)):
+                out["LABMON_RESTRICT_PROJECTS"] = "1"
+            if CF.is_standalone(h):
+                out["LABMON_STANDALONE"] = "1"
+                if h.get("allow_outside_root"):
+                    out["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+                if h.get("user_root_prefix"):
+                    out["LABMON_USER_ROOT_PREFIX"] = str(h["user_root_prefix"])
+            if h.get("allow_shared_gpu"):
+                out["LABMON_ALLOW_SHARED_GPU"] = "1"
+            for field, key in (
+                ("cpu_quota", "LABMON_CPU_QUOTA"),
+                ("mem_quota_gb", "LABMON_MEM_QUOTA_GB"),
+                ("vram_quota_gb", "LABMON_VRAM_QUOTA_GB"),
+                ("mps_vram_gb", "LABMON_MPS_VRAM_GB"),
+            ):
+                if h.get(field) is not None:
+                    out[key] = str(h[field])
+            return out
+
+        for pname, prof in CP.CAP_PROFILES.items():
+            cfg = dict(prof.cfg)
+            if not cfg.get("ephemeral"):
+                cfg = CF.host_defaults(cfg)
+            with self.subTest(profile=pname):
+                got = CP.host_env(cfg)
+                self.assertEqual(got, legacy_env(cfg))
+
+                # host_env_sh 与 host_env 一致（无 ~/ 路径时 shlex.split 逐项相等）
+                sh_str = CP.host_env_sh(cfg)
+                expected_sh = " ".join(
+                    f"{k}={CF.shell_path(v) if k in CP.ENV_PATH_KEYS else shlex.quote(v)}"
+                    for k, v in got.items()
+                )
+                self.assertEqual(sh_str, expected_sh)
+
+                if not cfg.get("ephemeral"):
+                    payload = AG._host_cfg_payload(cfg)
+                    self.assertEqual(payload["worker_env"], got)
+                    self.assertEqual(payload["standalone"], CF.is_standalone(cfg))
+                    self.assertEqual(payload["member_auto"], bool(cfg.get("member_auto")))
+                    self.assertEqual(payload["restrict_projects"], "LABMON_RESTRICT_PROJECTS" in got)
+
+                    ag = LA.LabmonAgent(
+                        host_id=str(cfg["id"]), urls=["http://127.0.0.1:1"], token="lma_test",
+                        worker_home=str(self.state / "wh"), data_root=str(self.state / "dr"),
+                    )
+                    ag._host_cfg = payload
+                    built = ag._build_worker_env()
+                    for k, v in got.items():
+                        exp_v = LA._expand(v) if k in CP.ENV_PATH_KEYS else v
+                        self.assertEqual(built.get(k), exp_v)
+                    for absent in ("KA_BIN", "LABMON_NO_KA", "LABMON_RESTRICT_PROJECTS", "LABMON_STANDALONE", "LABMON_ALLOW_SHARED_GPU"):
+                        if absent not in got:
+                            self.assertNotIn(absent, built)
+
+        # 全字段 + user_fence + member_auto 屏蔽 KA_BIN 回归
+        rich = CF.host_defaults({
+            "id": "ext-rich",
+            "transport": "agent",
+            "standalone": True,
+            "platform_kind": "none",
+            "owner": "alice",
+            "users": ["alice", "bob"],
+            "data_root": "~/labmon work",
+            "allow_outside_root": True,
+            "user_root_prefix": "~/team/{user}",
+            "allow_shared_gpu": True,
+            "cpu_quota": 8,
+            "mem_quota_gb": 32,
+            "vram_quota_gb": 12.5,
+            "mps_vram_gb": 10.0,
+            "ka_bin": "/opt/ka/bin",
+        })
+        env_rich = CP.host_env(rich, user_fence="~/team/bob", user_fence_child=True)
+        self.assertEqual(env_rich["KA_BIN"], "/opt/ka/bin")
+        self.assertEqual(env_rich["LABMON_STANDALONE"], "1")
+        self.assertEqual(env_rich["LABMON_RESTRICT_PROJECTS"], "1")
+        self.assertEqual(env_rich["LABMON_ALLOW_OUTSIDE_ROOT"], "1")
+        self.assertEqual(env_rich["LABMON_USER_ROOT_PREFIX"], "~/team/{user}")
+        self.assertEqual(env_rich["LABMON_ALLOW_SHARED_GPU"], "1")
+        self.assertEqual(env_rich["LABMON_CPU_QUOTA"], "8")
+        self.assertEqual(env_rich["LABMON_MEM_QUOTA_GB"], "32")
+        self.assertEqual(env_rich["LABMON_VRAM_QUOTA_GB"], "12.5")
+        self.assertEqual(env_rich["LABMON_MPS_VRAM_GB"], "10.0")
+        self.assertEqual(env_rich["LABMON_USER_FENCE"], "~/team/bob")
+        self.assertEqual(env_rich["LABMON_USER_FENCE_CHILD"], "1")
+        sh_rich = CP.host_env_sh(rich, user_fence="~/team/bob", user_fence_child=True)
+        self.assertIn('LABMON_DATA_ROOT="$HOME"/\'labmon work\'', sh_rich)
+        self.assertIn('LABMON_USER_FENCE="$HOME"/team/bob', sh_rich)
+        self.assertIn("LABMON_USER_FENCE_CHILD=1", sh_rich)
+
+        # member_auto 即使配置了 ka_bin 也必须屏蔽 KA_BIN 并下发 LABMON_NO_KA=1
+        ma = CF.host_defaults({
+            **CP.CAP_PROFILES["member_auto"].cfg,
+            "ka_bin": "/data/labmon/keepalive/bin",
+            "member_restrict": True,
+        })
+        env_ma = CP.host_env(ma)
+        self.assertNotIn("KA_BIN", env_ma)
+        self.assertEqual(env_ma["LABMON_NO_KA"], "1")
+        self.assertEqual(env_ma["LABMON_RESTRICT_PROJECTS"], "1")
+        self.assertNotIn("LABMON_STANDALONE", env_ma)
+
+    def test_workerctl_start_flags_from_caps(self):
+        """workerctl.run_out(start) 的 --shared 与 --standalone 参数消费 caps.disk_scan / caps.home。"""
+        from labmon import workerctl as WCTL
+        cases = [
+            ("scm_self", True, False),
+            ("member_auto", False, False),
+            ("guest_borrow", False, False),
+            ("swap_borrow", True, False),
+            ("pub_standalone_ssh", False, True),
+        ]
+        for pname, want_shared, want_sa in cases:
+            cfg = CF.host_defaults({**CP.CAP_PROFILES[pname].cfg, "shared": ["/data/labmon"]})
+            with self.subTest(profile=pname):
+                with mock.patch.object(WCTL, "host_conf", return_value=cfg), \
+                        mock.patch.object(WCTL.LS, "need"), \
+                        mock.patch.object(WCTL, "worker_bundle", return_value=("e30=", [])), \
+                        mock.patch.object(WCTL, "ssh", return_value=(0, "ok")) as m_ssh, \
+                        mock.patch.object(WCTL.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                    WCTL.run_out("start", str(cfg["id"]), [])
+                cmd = m_ssh.call_args.args[1]
+                if want_shared:
+                    self.assertIn("--shared /data/labmon", cmd)
+                else:
+                    self.assertNotIn("--shared", cmd)
+                if want_sa:
+                    self.assertIn("--standalone", cmd)
+                else:
+                    self.assertNotIn("--standalone", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1179,7 +1179,8 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertIsNone(WCTL._check_standalone_root(custom_urp_host, str(custom_proj)))
         self.assertIsNotNone(WCTL._check_standalone_root(custom_urp_host, str(pub_root / "team")))
         self.assertIsNotNone(WCTL._check_standalone_root(custom_urp_host, str(pub_root / "other" / "amy")))
-        self.assertIn("LABMON_USER_ROOT_PREFIX=", WCTL.worker_env(custom_urp_host))
+        from labmon import caps as CP
+        self.assertIn("LABMON_USER_ROOT_PREFIX=", CP.host_env_sh(custom_urp_host))
         WCOM.queue_root_ok(str(custom_proj), str(pub_root), user_root_prefix=custom_urp_host["user_root_prefix"])
 
         outside = self.base / "outside_repo"

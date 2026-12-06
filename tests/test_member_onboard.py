@@ -135,8 +135,8 @@ class MemberAutoOnboardTest(unittest.TestCase):
         self.assertFalse(sa.get("platform_job"))
         self.assertFalse(sa.get("platform_pool"))
 
-        # worker_env 下发 LABMON_NO_KA=1、LABMON_RESTRICT_PROJECTS=1 且不含 KA_BIN
-        env_str = W.worker_env(sa)
+        # caps.host_env_sh 下发 LABMON_NO_KA=1、LABMON_RESTRICT_PROJECTS=1 且不含 KA_BIN
+        env_str = C.host_env_sh(sa)
         self.assertIn("LABMON_NO_KA=1", env_str)
         self.assertIn("LABMON_RESTRICT_PROJECTS=1", env_str)
         self.assertNotIn("KA_BIN=", env_str)

@@ -31,9 +31,10 @@ import time
 from pathlib import Path
 
 from . import agent as AG
+from . import caps as CP
 from . import lan as L
 from . import lease as LS
-from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_shared_host, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_entry, is_other_private_host, is_pool_id, is_shared_host, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -161,37 +162,6 @@ def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> 
         cmd = ["bash", "-c", remote]     # 没有 ssh：本机（测试用）
     r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout + r.stderr
-
-
-def worker_env(h: dict) -> str:
-    """把主机的部署路径（ka_bin、data_root、local_dir）、独立/自动接入主机标记与外部占卡共享策略交给 worker；取值按 shell 参数安全转义（支持 ~/ 展开）。"""
-    pairs = [
-        ("KA_BIN", None if h.get("member_auto") else h.get("ka_bin")),
-        ("LABMON_DATA_ROOT", h.get("data_root")),
-        ("LABMON_LOCAL", h.get("local_dir")),
-    ]
-    parts = [f"{name}={shell_path(str(value))}" for name, value in pairs if value]
-    if h.get("member_auto"):
-        parts.append("LABMON_NO_KA=1")
-    if h.get("member_restrict") or (is_personal_host(h) and is_standalone(h)):
-        parts.append("LABMON_RESTRICT_PROJECTS=1")
-    if is_standalone(h):
-        parts.append("LABMON_STANDALONE=1")
-        if h.get("allow_outside_root"):
-            parts.append("LABMON_ALLOW_OUTSIDE_ROOT=1")
-        if h.get("user_root_prefix"):
-            parts.append(f"LABMON_USER_ROOT_PREFIX={shell_path(str(h['user_root_prefix']))}")
-    if h.get("allow_shared_gpu"):
-        parts.append("LABMON_ALLOW_SHARED_GPU=1")
-    if h.get("cpu_quota") is not None:
-        parts.append(f"LABMON_CPU_QUOTA={shlex.quote(str(h['cpu_quota']))}")
-    if h.get("mem_quota_gb") is not None:
-        parts.append(f"LABMON_MEM_QUOTA_GB={shlex.quote(str(h['mem_quota_gb']))}")
-    if h.get("vram_quota_gb") is not None:
-        parts.append(f"LABMON_VRAM_QUOTA_GB={shlex.quote(str(h['vram_quota_gb']))}")
-    if h.get("mps_vram_gb") is not None:
-        parts.append(f"LABMON_MPS_VRAM_GB={shlex.quote(str(h['mps_vram_gb']))}")
-    return " ".join(parts)
 
 
 def _ssh_hint(h: dict) -> str:
@@ -336,7 +306,7 @@ def override_each(action: str, kind: str, target: str | None, hosts: list[str], 
         if is_agent(h):
             out.append(AG.override_one(h, action, kind, target, until=until, now=now, at=at, keep=keep, once=once, by=by, expect_by=expect_by))
             continue
-        w = f"env {worker_env(h)} {shlex.quote(h['python'])} {shell_path(h['worker_home'].rstrip('/') + '/labmon_worker.py')}"
+        w = f"env {CP.host_env_sh(h)} {shlex.quote(h['python'])} {shell_path(h['worker_home'].rstrip('/') + '/labmon_worker.py')}"
         args = ["override", action, kind] + ([target] if target else [])
         extra = (f" --until {until}" if until else "") + (" --now" if now else "") + (f" --at {at}" if at else "") \
             + (f" --keep {shlex.quote(json.dumps(keep))}" if keep else "") + (" --once" if once else "") \
@@ -461,7 +431,7 @@ def stop_managed_worker(h: dict, reason: str, *, ssh_fn=None, timeout: float | N
     if ssh_fn is None and is_agent(hc):
         return AG.stop_managed_worker(hc, reason)
     hid = str(hc["id"])
-    we = worker_env(hc)
+    we = CP.host_env_sh(hc)
     w = (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
     sf = shell_path(f"{hc['worker_home'].rstrip('/')}/hosts/{hid}/stopped")
     hd = shell_path(f"{hc['worker_home'].rstrip('/')}/hosts/{hid}")
@@ -775,20 +745,16 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, out
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
-        we = worker_env(hc)
-        if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
-            extra_f = f"LABMON_USER_FENCE={shell_path(user_fence.strip())}"
-            if user_fence_child:
-                extra_f += " LABMON_USER_FENCE_CHILD=1"
-            we = f"{we} {extra_f}".strip()
+        uf = user_fence if sub in ("add", "fit") else None
+        we = CP.host_env_sh(hc, user_fence=uf, user_fence_child=user_fence_child)
         return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
     if sub == "start":
         deploy = opts.pop("deploy", True)
         home = h["worker_home"]
         w = _wcmd(h)
-        guest = (h.get("borrow") and not h["borrow"].get("swap")) or h.get("member_auto")   # 直接借来或自动接入的组员服务器：不在容器里扫全组共享盘
-        sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and not guest and not is_standalone(h) else ""      # 共享盘用量由这台的 worker 统计
-        sa = " --standalone" if is_standalone(h) else ""
+        hcaps = CP.host_caps(h)
+        sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计
+        sa = " --standalone" if hcaps.home[0] == "local" else ""
         # 一条连接：把 main 上已提交的 labmon_worker.py、worker/*.py 与停启保活的 ka.sh 打成 tar.gz 经标准输入送出，
         # 先在 worker_home 下建临时目录解包（失败则清理退出、不破坏现有文件），再替换 worker/*.py、清掉已删模块与旧 __pycache__、替换 ka.sh 与入口脚本，
         # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。

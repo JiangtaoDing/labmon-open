@@ -5,7 +5,7 @@
    多卡隔离、allow_shared_gpu 经 sched.json 免重启切换为按剩余显存共享、真放行 place 与 simulate/forecast/fit 一致、
    独占任务（exclusive=gpu/host）准入拦截与运行中持续 2 轮外部占卡触发 void_check 作废重排、保活自动让路、重启 load_prev 保留滞回；
 3. WSL2 /mnt/[a-z]/ 9p 路径预警：is_wsl_mnt / wsl_mnt_warn 唯一实现，覆盖 worker status、labmon check、exthost.test_external；
-4. 看板后端集成：workerctl.worker_env、overview._to_worker 下发 allow_shared_gpu、exthost 读写校验、collect._hosts 透传
+4. 看板后端集成：caps.host_env_sh、overview._to_worker 下发 allow_shared_gpu、exthost 读写校验、collect._hosts 透传
    unacct_mb/unacct_paused 与 _host_alerts 豁免全卡外部占卡的 gpu_idle 误报、api.status 输出 unacct_lines。
 """
 from __future__ import annotations
@@ -36,7 +36,6 @@ from labmon import exthost as EH  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import users as U  # noqa: E402
-from labmon import workerctl as W  # noqa: E402
 from labmon.worker.pure import is_wsl_mnt, wsl_mnt_warn  # noqa: E402
 
 
@@ -430,10 +429,11 @@ class Wsl2BackendIntegrationTest(unittest.TestCase):
     """看板后端集成：worker_env、_to_worker、exthost、api.check/status、collect._hosts 与 gpu_idle 豁免。"""
 
     def test_worker_env_and_to_worker_allow_shared_gpu(self):
+        from labmon import caps as CP
         h_off = {"id": "wsl-1", "standalone": True, "data_root": "~/.local/share/labmon/work", "allow_shared_gpu": False}
         h_on = {**h_off, "allow_shared_gpu": True}
-        self.assertNotIn("LABMON_ALLOW_SHARED_GPU", W.worker_env(h_off))
-        self.assertIn("LABMON_ALLOW_SHARED_GPU=1", W.worker_env(h_on))
+        self.assertNotIn("LABMON_ALLOW_SHARED_GPU", CP.host_env_sh(h_off))
+        self.assertIn("LABMON_ALLOW_SHARED_GPU=1", CP.host_env_sh(h_on))
 
         with tempfile.TemporaryDirectory() as td:
             hosts_f = Path(td) / "hosts.toml"

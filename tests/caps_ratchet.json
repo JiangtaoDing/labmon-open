@@ -16,8 +16,8 @@
   "files": {
     "labmon/agent.py": {
       "is_agent(": 1,
-      "is_standalone(": 8,
-      "member_auto": 4
+      "is_standalone(": 2,
+      "member_auto": 1
     },
     "labmon/api.py": {
       ".get(\"ephemeral\")": 5,
@@ -56,9 +56,6 @@
     },
     "labmon/fleetops.py": {
       "member_auto": 1
-    },
-    "labmon/labmon_agent.py": {
-      "member_auto": 2
     },
     "labmon/lan.py": {
       "is_standalone(": 1
@@ -139,8 +136,7 @@
     },
     "labmon/workerctl.py": {
       "is_agent(": 9,
-      "is_standalone(": 12,
-      "member_auto": 3
+      "is_standalone(": 8
     }
   }
 }

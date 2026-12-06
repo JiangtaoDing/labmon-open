@@ -46,7 +46,8 @@ from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, state_dir
 from .users import people_of, person_of
-from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out, worker_env
+from . import caps as CP
+from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
 MARGIN_S = 3600                  # 对方租期到期前这么久截止：续租会重启容器，没跑完的白跑
 DUE_WARN_S = 2 * 3600            # 约定时间前这么久提醒一次
@@ -450,7 +451,7 @@ def finish(sid: str, ssh=None, ka=None, wrote: dict | None = None, kill=(), prob
     - "stopped"（#171：link_step 判定掉线且平台核对确认作业不在运行）：容器已没，不 ssh 这台、不 probe，直接经共用 worker_home 的在用主机代办清理并记归还。"""
     cfg, s = _server(sid)
     h = host_conf(sid)
-    w = f"env {worker_env(h)} {shlex.quote(h['python'])} {shlex.quote(h['worker_home'] + '/labmon_worker.py')}"
+    w = f"env {CP.host_env_sh(h)} {shlex.quote(h['python'])} {shlex.quote(h['worker_home'] + '/labmon_worker.py')}"
     ka_cmd = F.ka_cmd(s, cfg)
     theirs = bool((load_json(state_dir() / "borrow.json", {}).get(sid) or {}).get("ka"))
     ovr_file = f"rm -f {shlex.quote(h['worker_home'] + '/hosts/' + sid + '/overrides.json')}"

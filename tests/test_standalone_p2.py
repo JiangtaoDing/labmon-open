@@ -664,12 +664,11 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         with self.assertRaises(U.Denied) as cm:
             EH.edit_external("ext-sys-amy", {"ssh": "u@203.0.113.90"}, self.amy)
         self.assertEqual(cm.exception.code, 403)
-        # 4. 回归：overview._to_worker 与 workerctl.worker_env 均下发 cpu_quota 到独立主机，清空时显式传 null
-        from labmon import workerctl as WC
+        # 4. 回归：overview._to_worker 与 caps.host_env_sh 均下发 cpu_quota 到独立主机，清空时显式传 null
         h_py = next(h for h in CF.all_hosts() if h["id"] == "ext-py")
         _, for_host = O._to_worker([], time.time(), {}, {})
         self.assertEqual(for_host(h_py)["sched.json"].get("cpu_quota"), 6)
-        self.assertIn("LABMON_CPU_QUOTA=6", WC.worker_env(h_py))
+        self.assertIn("LABMON_CPU_QUOTA=6", CF.host_env_sh(h_py))
         # 清空 cpu_quota 后 sched.json 显式包含 cpu_quota: None
         EH.edit_external("ext-py", {"cpu_quota": None}, self.boss)
         h_py2 = next(h for h in CF.all_hosts() if h["id"] == "ext-py")

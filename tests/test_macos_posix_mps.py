@@ -467,7 +467,8 @@ class BoardAndWorkerctlMacosTest(unittest.TestCase):
     def test_workerctl_env_and_portable_daemon_start(self):
         h = {"worker_home": "/Users/u/work/labmon", "data_root": "/Users/u/work", "python": "python3",
              "shared": [], "standalone": True, "mps_vram_gb": 10.5, "cpu_quota": 6}
-        env_s = workerctl.worker_env(h)
+        from labmon import caps as CP
+        env_s = CP.host_env_sh(h)
         self.assertIn("LABMON_MPS_VRAM_GB=10.5", env_s)
         self.assertIn("LABMON_CPU_QUOTA=6", env_s)
         with mock.patch.object(workerctl, "host_conf", return_value=h), \

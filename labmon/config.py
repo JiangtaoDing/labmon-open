@@ -2643,6 +2643,7 @@ def load(path: str | Path, text: str | None = None, files: Path | None = None, o
 
 _CAPS_EXPORTS = frozenset({
     "CAP_PROFILES",
+    "ENV_PATH_KEYS",
     "FEATURE_NEEDS",
     "HostCaps",
     "HostRuntime",
@@ -2650,6 +2651,8 @@ _CAPS_EXPORTS = frozenset({
     "caps_of_entry",
     "caps_to_dict",
     "host_caps",
+    "host_env",
+    "host_env_sh",
     "host_runtime",
     "host_tags",
     "supports",

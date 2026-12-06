@@ -966,6 +966,17 @@ class LabmonAgent:
         env.pop("LABMON_AGENT_TOKEN", None)
         return env
 
+    _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
+
+    def _apply_env_overlay(self, env: Dict[str, str], src: Optional[Dict[str, str]]) -> None:
+        if not isinstance(src, dict):
+            return
+        for k, v in src.items():
+            if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
+                continue
+            if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
+                env[k] = _expand(v) if k in self._ENV_PATH_KEYS else v
+
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = self._clean_child_env()
         with self._cfg_lock:
@@ -976,43 +987,17 @@ class LabmonAgent:
         # 双向锁定 UTF-8 编码契约，防止非中文代码页 Windows（如 cp1252）下 worker 输出中文抛出 UnicodeEncodeError
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        if hc.get("data_root"):
-            env["LABMON_DATA_ROOT"] = _expand(hc["data_root"])
+        # 服务端 _host_cfg_payload 经唯一实现 caps.host_env 下发 worker_env（#714）；
+        # 首次 sync 尚未到达前仅以本机 data_root 与 LABMON_STANDALONE=1 兜底，随后按 extra_env 覆盖
+        if isinstance(hc.get("worker_env"), dict):
+            self._apply_env_overlay(env, hc["worker_env"])
         else:
-            env.setdefault("LABMON_DATA_ROOT", self.data_root)
-        if hc.get("local_dir"):
-            env["LABMON_LOCAL"] = _expand(hc["local_dir"])
-        if hc.get("standalone", True):
-            env["LABMON_STANDALONE"] = "1"
-            if hc.get("allow_outside_root"):
-                env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
-            if hc.get("user_root_prefix"):
-                env["LABMON_USER_ROOT_PREFIX"] = _expand(str(hc["user_root_prefix"]))
-        if hc.get("allow_shared_gpu"):
-            env["LABMON_ALLOW_SHARED_GPU"] = "1"
-        if hc.get("member_auto"):
-            env["LABMON_NO_KA"] = "1"
-        if hc.get("restrict_projects") or hc.get("member_restrict"):
-            env["LABMON_RESTRICT_PROJECTS"] = "1"
-        if hc.get("cpu_quota") is not None:
-            env["LABMON_CPU_QUOTA"] = str(hc["cpu_quota"])
-        if hc.get("mem_quota_gb") is not None:
-            env["LABMON_MEM_QUOTA_GB"] = str(hc["mem_quota_gb"])
-        if hc.get("vram_quota_gb") is not None:
-            env["LABMON_VRAM_QUOTA_GB"] = str(hc["vram_quota_gb"])
-        if hc.get("mps_vram_gb") is not None:
-            env["LABMON_MPS_VRAM_GB"] = str(hc["mps_vram_gb"])
-        if hc.get("ka_bin") and not hc.get("member_auto"):
-            env["KA_BIN"] = _expand(hc["ka_bin"])
-        if extra_env:
-            for k, v in extra_env.items():
-                if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
-                    continue
-                if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
-                    if k in ("LABMON_DATA_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN"):
-                        env[k] = _expand(v)
-                    else:
-                        env[k] = v
+            if hc.get("data_root"):
+                env["LABMON_DATA_ROOT"] = _expand(hc["data_root"])
+            if hc.get("standalone", True):
+                env["LABMON_STANDALONE"] = "1"
+        env.setdefault("LABMON_DATA_ROOT", self.data_root)
+        self._apply_env_overlay(env, extra_env)
         return env
 
     def _effective_python(self, requested: Optional[str] = None) -> str:

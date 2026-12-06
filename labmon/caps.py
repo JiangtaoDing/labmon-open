@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from typing import Callable
 
@@ -268,6 +269,80 @@ def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None
     if isinstance(raw_caps, dict) and pool_map is None and _CAPS_DICT_KEYS.issubset(raw_caps):
         return caps_from_dict(raw_caps)
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
+
+
+# ---------------- 主机配置 → worker 环境变量（唯一实现，#690 U5a / #714） ----------------
+
+ENV_PATH_KEYS: frozenset[str] = frozenset({
+    "KA_BIN",
+    "LABMON_DATA_ROOT",
+    "LABMON_LOCAL",
+    "LABMON_USER_ROOT_PREFIX",
+    "LABMON_USER_FENCE",
+})
+
+
+def host_env(
+    h: dict | None,
+    *,
+    user_fence: str | None = None,
+    user_fence_child: bool = False,
+    caps: HostCaps | None = None,
+) -> dict[str, str]:
+    """主机配置到 worker 环境变量的结构化唯一实现（#690 U5a / #714）：
+    消费 host_caps(h) 推导路径、保活禁用、项目受限、独立机围栏与资源配额；
+    SSH（host_env_sh）、Agent 通道（agent.py）与 Agent 客户端（labmon_agent.py）统一共用此口径。"""
+    h = h or {}
+    c = host_caps(h) if caps is None else caps
+    env: dict[str, str] = {}
+    is_member = c.source == "member"
+    is_local = c.home[0] == "local"
+    if not is_member and h.get("ka_bin"):
+        env["KA_BIN"] = str(h["ka_bin"])
+    if h.get("data_root"):
+        env["LABMON_DATA_ROOT"] = str(h["data_root"])
+    if h.get("local_dir"):
+        env["LABMON_LOCAL"] = str(h["local_dir"])
+    if is_member:
+        env["LABMON_NO_KA"] = "1"
+    if h.get("member_restrict") or (is_local and c.tenancy in ("personal", "owner_shared", "member_auto")):
+        env["LABMON_RESTRICT_PROJECTS"] = "1"
+    if is_local:
+        env["LABMON_STANDALONE"] = "1"
+        if h.get("allow_outside_root"):
+            env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+        if h.get("user_root_prefix"):
+            env["LABMON_USER_ROOT_PREFIX"] = str(h["user_root_prefix"])
+    if h.get("allow_shared_gpu"):
+        env["LABMON_ALLOW_SHARED_GPU"] = "1"
+    if h.get("cpu_quota") is not None:
+        env["LABMON_CPU_QUOTA"] = str(h["cpu_quota"])
+    if h.get("mem_quota_gb") is not None:
+        env["LABMON_MEM_QUOTA_GB"] = str(h["mem_quota_gb"])
+    if h.get("vram_quota_gb") is not None:
+        env["LABMON_VRAM_QUOTA_GB"] = str(h["vram_quota_gb"])
+    if h.get("mps_vram_gb") is not None:
+        env["LABMON_MPS_VRAM_GB"] = str(h["mps_vram_gb"])
+    if isinstance(user_fence, str) and user_fence.strip():
+        env["LABMON_USER_FENCE"] = user_fence.strip()
+        if user_fence_child:
+            env["LABMON_USER_FENCE_CHILD"] = "1"
+    return env
+
+
+def host_env_sh(
+    h: dict | None,
+    *,
+    user_fence: str | None = None,
+    user_fence_child: bool = False,
+    caps: HostCaps | None = None,
+) -> str:
+    """将 host_env(...) 格式化为 SSH `env ...` 安全参数串（路径类键走 config.shell_path 支持 ~/ 展开，其余走 shlex.quote）。"""
+    env = host_env(h, user_fence=user_fence, user_fence_child=user_fence_child, caps=caps)
+    return " ".join(
+        f"{k}={CF.shell_path(v) if k in ENV_PATH_KEYS else shlex.quote(v)}"
+        for k, v in env.items()
+    )
 
 
 def host_runtime(entry: dict | None) -> HostRuntime:

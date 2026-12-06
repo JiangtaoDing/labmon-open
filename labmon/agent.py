@@ -30,10 +30,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import caps as CP
 from . import lease as LS
 from . import users as U
 from .config import (
-    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_personal_host, is_standalone,
+    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_standalone,
 )
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
@@ -800,13 +801,16 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
 
 def _host_cfg_payload(h: dict) -> dict:
     """同步响应里发给 Agent 的主机配置摘要（仅本机所需路径与资源策略，绝不含其他主机或用户私密信息）。"""
+    caps = CP.host_caps(h)
+    wenv = CP.host_env(h, caps=caps)
+    restrict_projects = "LABMON_RESTRICT_PROJECTS" in wenv
     return {
         "id": str(h["id"]),
         "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
         "worker_home": h["worker_home"],
         "local_dir": h.get("local_dir"),
         "python": h.get("python") or "python3",
-        "standalone": is_standalone(h),
+        "standalone": caps.home[0] == "local",
         "auto_worker": h.get("worker") == "auto",
         "allow_outside_root": bool(h.get("allow_outside_root")),
         "user_root_prefix": h.get("user_root_prefix"),
@@ -819,9 +823,10 @@ def _host_cfg_payload(h: dict) -> dict:
         "disk_stop_gb": h.get("disk_stop_gb"),
         "disk_quota_gb": h.get("disk_quota_gb"),
         "ka_bin": h.get("ka_bin"),
-        "member_auto": bool(h.get("member_auto")),
-        "member_restrict": bool(h.get("member_restrict")) or (is_personal_host(h) and is_standalone(h)),
-        "restrict_projects": bool(h.get("member_restrict")) or (is_personal_host(h) and is_standalone(h)),
+        "member_auto": caps.source == "member",
+        "member_restrict": restrict_projects,
+        "restrict_projects": restrict_projects,
+        "worker_env": wenv,
     }
 
 
@@ -1320,54 +1325,24 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
     return out, None
 
 
-def _worker_env_dict(h: dict) -> dict[str, str]:
-    """与 workerctl.worker_env 同口径的结构化环境变量字典（供 Agent 以 shell=False 传给子进程）。"""
-    env: dict[str, str] = {}
-    if not h.get("member_auto") and h.get("ka_bin"):
-        env["KA_BIN"] = str(h["ka_bin"])
-    if h.get("data_root"):
-        env["LABMON_DATA_ROOT"] = str(h["data_root"])
-    if h.get("local_dir"):
-        env["LABMON_LOCAL"] = str(h["local_dir"])
-    if h.get("member_auto"):
-        env["LABMON_NO_KA"] = "1"
-    if h.get("member_restrict") or (is_personal_host(h) and is_standalone(h)):
-        env["LABMON_RESTRICT_PROJECTS"] = "1"
-    if is_standalone(h):
-        env["LABMON_STANDALONE"] = "1"
-        if h.get("allow_outside_root"):
-            env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
-        if h.get("user_root_prefix"):
-            env["LABMON_USER_ROOT_PREFIX"] = str(h["user_root_prefix"])
-    if h.get("allow_shared_gpu"):
-        env["LABMON_ALLOW_SHARED_GPU"] = "1"
-    if h.get("cpu_quota") is not None:
-        env["LABMON_CPU_QUOTA"] = str(h["cpu_quota"])
-    if h.get("mem_quota_gb") is not None:
-        env["LABMON_MEM_QUOTA_GB"] = str(h["mem_quota_gb"])
-    if h.get("vram_quota_gb") is not None:
-        env["LABMON_VRAM_QUOTA_GB"] = str(h["vram_quota_gb"])
-    if h.get("mps_vram_gb") is not None:
-        env["LABMON_MPS_VRAM_GB"] = str(h["mps_vram_gb"])
-    return env
-
-
 def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, **opts) -> tuple[int, str]:
     """供 workerctl.run_out 分发到 Agent 主机的统一实现。"""
     hid = str(h["id"])
-    env = _worker_env_dict(h)
+    caps = CP.host_caps(h)
     user_fence = opts.pop("user_fence", None)
     user_fence_child = bool(opts.pop("user_fence_child", False))
-    if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
-        env["LABMON_USER_FENCE"] = user_fence.strip()
-        if user_fence_child:
-            env["LABMON_USER_FENCE_CHILD"] = "1"
+    env = CP.host_env(
+        h,
+        user_fence=user_fence if sub in ("add", "fit") else None,
+        user_fence_child=user_fence_child,
+        caps=caps,
+    )
     if sub == "start":
         deploy = opts.pop("deploy", True)
         payload = {
             "host": hid,
             "deploy": deploy,
-            "standalone": is_standalone(h),
+            "standalone": caps.home[0] == "local",
             "worker_home": h["worker_home"],
             "python": h.get("python") or "python3",
             "env": env,
@@ -1414,7 +1389,7 @@ def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
         "until": until, "now": bool(now), "at": at, "keep": keep,
         "once": bool(once), "by": by, "expect_by": expect_by,
         "worker_home": h["worker_home"], "python": h.get("python") or "python3",
-        "env": _worker_env_dict(h),
+        "env": CP.host_env(h),
     }
     res = dispatch(hid, "override", payload, timeout=CMD_TIMEOUT_S)
     return {"host": hid, "rc": int(res.get("rc", 0 if res.get("ok") else 1)),
@@ -1491,7 +1466,7 @@ def stop_managed_worker(h: dict, reason: str) -> tuple[int, str]:
     hid = str(h["id"])
     res = dispatch(hid, "worker_stop", {
         "host": hid, "worker_home": h["worker_home"], "python": h.get("python") or "python3",
-        "env": _worker_env_dict(h), "reason": reason,
+        "env": CP.host_env(h), "reason": reason,
     }, timeout=15.0)
     return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
 

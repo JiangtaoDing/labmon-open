@@ -404,7 +404,7 @@ class PersonalHostShareP1Test(unittest.TestCase):
 
     def test_worker_allowed_projects_restrict_env_depchain_and_notify_isolation(self):
         """矩阵 4：_host_allowed_projects / sched.json allowed_projects / LABMON_RESTRICT_PROJECTS / depchain / miss 通知隔离。"""
-        from labmon import agent as AG, labmon_agent as LA, depchain as DC, serve as SV, workerctl as WCTL
+        from labmon import agent as AG, labmon_agent as LA, depchain as DC, serve as SV
         CF, OV, PJ = self.CF, self.OV, self.PJ
 
         self.hosts_path.write_text(
@@ -448,14 +448,15 @@ class PersonalHostShareP1Test(unittest.TestCase):
         self.assertIn("allowed_projects", out_pub_star["sched.json"])
         self.assertIsNone(out_pub_star["sched.json"]["allowed_projects"])
 
-        # 3. 启动环境变量 LABMON_RESTRICT_PROJECTS=1（SSH + Agent + labmon_agent 客户端三处一致）
-        self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["bob-sh"]))
-        self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["boss-priv"]))
-        self.assertNotIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["pub-sa"]))
+        # 3. 启动环境变量 LABMON_RESTRICT_PROJECTS=1（caps.host_env / host_env_sh + Agent + labmon_agent 客户端三处一致）
+        from labmon import caps as CP
+        self.assertIn("LABMON_RESTRICT_PROJECTS=1", CP.host_env_sh(h_map["bob-sh"]))
+        self.assertIn("LABMON_RESTRICT_PROJECTS=1", CP.host_env_sh(h_map["boss-priv"]))
+        self.assertNotIn("LABMON_RESTRICT_PROJECTS=1", CP.host_env_sh(h_map["pub-sa"]))
 
-        self.assertEqual(AG._worker_env_dict(h_map["bob-sh"]).get("LABMON_RESTRICT_PROJECTS"), "1")
-        self.assertEqual(AG._worker_env_dict(h_map["boss-priv"]).get("LABMON_RESTRICT_PROJECTS"), "1")
-        self.assertNotIn("LABMON_RESTRICT_PROJECTS", AG._worker_env_dict(h_map["pub-sa"]))
+        self.assertEqual(CP.host_env(h_map["bob-sh"]).get("LABMON_RESTRICT_PROJECTS"), "1")
+        self.assertEqual(CP.host_env(h_map["boss-priv"]).get("LABMON_RESTRICT_PROJECTS"), "1")
+        self.assertNotIn("LABMON_RESTRICT_PROJECTS", CP.host_env(h_map["pub-sa"]))
 
         cfg_p = AG._host_cfg_payload(h_map["boss-priv"])
         self.assertTrue(cfg_p["restrict_projects"])
