@@ -787,10 +787,18 @@ raise SystemExit(main(["host", "list"]))
         self.assertIn("--ca-file", h.stdout)
         bad = subprocess.run(["bash", str(sh_path), "--unknown-flag"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
-        # install.ps1 关键跨平台契约核对（JSON 传参免疫 PS 5.1 空参数/引号问题，并复用唯一 labmon.dist --bootstrap-json）
-        ps_text = ps_path.read_text(encoding="utf-8")
-        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login"):
+        # install.ps1 关键跨平台契约核对（保留 UTF-8 BOM 兼容 powershell -File，一键命令剥离 BOM 兼容 PS 5.1，JSON 传参并复用唯一 labmon.dist --bootstrap-json）
+        ps_raw = ps_path.read_bytes()
+        self.assertTrue(ps_raw.startswith(b"\xef\xbb\xbf"), "install.ps1 必须保留 UTF-8 BOM 以兼容 PS 5.1 powershell -File 中文读取")
+        ps_text = ps_raw.decode("utf-8-sig")
+        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login", ".TrimStart([char]0xFEFF)"):
             self.assertIn(kw, ps_text)
+        # #818：全仓 [scriptblock]::Create 一键命令均须剥离 UTF-8 BOM
+        for rel in ("install.ps1", "labmon/overview_js/account.js", "docs/api.md"):
+            txt = (repo_root / rel).read_text(encoding="utf-8-sig")
+            self.assertIn("[scriptblock]::Create((irm ", txt, rel)
+            self.assertIn(".TrimStart([char]0xFEFF)))", txt, rel)
+            self.assertNotIn("install.ps1)))", txt, f"{rel} 存在未剥离 BOM 的旧版一键安装命令")
         # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
         home = self.root / "sh_home"
         (home / ".claude").mkdir(parents=True)

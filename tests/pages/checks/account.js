@@ -159,10 +159,10 @@ module.exports = function register(ctx) {
     has(m, 'data-acc="cli-os" data-os="win"');
     ok(!m.includes("公网连接需向管理员申请客户端证书"), "公网入口不应再出现过时的申请客户端证书提示");
     ok(!m.includes("api/client/ca.crt"), "公网入口不应展示内网自签 CA 下载链接");
-    // 切换为 Windows PowerShell 命令
+    // 切换为 Windows PowerShell 命令（#818：剥离 UTF-8 BOM 以兼容 PS 5.1）
     run(U, 'accAct("cli-os", {os: "win"})');
     const mw = page(U, "#/me");
-    has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1");
+    has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1).TrimStart([char]0xFEFF)");
     has(mw, '-Url &quot;http://127.0.0.1:8765/pfx&quot;');
     // 内网入口且 has_ca 时在折叠区展示轻量 ca.crt 下载链接
     const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true});

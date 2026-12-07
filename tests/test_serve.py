@@ -2184,6 +2184,45 @@ class AuthTest(unittest.TestCase):
         self.assertIn("secret-b", out_adm)
         self.assertIn("secret-cmd", out_adm)
 
+    def test_get_project_config_unregistered_404_and_others_403(self):
+        """#819：GET /api/project/<id>/config 对未登记新项目回 404（使 labmon check 给出未登记友好提示），他人已登记项目仍严格 403 不泄配置。"""
+        import contextlib
+        import io
+        from labmon import __main__ as M, client as CL
+        amy = make_token("amy", role="user", scopes=("project",))
+        make_token("bob", role="user", scopes=("project",))
+        PJ.put_config("bob_proj", 'id = "bob_proj"\ntitle = "secret-bob-title"\n', owner="bob")
+        # 1. 未登记新项目：普通用户 GET 返回 404（不误报 403「项目不是你的」）
+        code, _, body = self.call(self.lan + "/api/project/fresh_new/config", tok=amy)
+        self.assertEqual(code, 404, body)
+        self.assertIn("没有项目 fresh_new", json.loads(body)["error"])
+        # 2. 他人已登记项目：严格 403，且绝不泄露配置原文
+        code_other, _, body_other = self.call(self.lan + "/api/project/bob_proj/config", tok=amy)
+        self.assertEqual(code_other, 403, body_other)
+        self.assertNotIn(b"secret-bob-title", body_other)
+        self.assertIn("不是你的", json.loads(body_other)["error"])
+        # 3. 非法项目 id：严格 403
+        code_bad, _, _ = self.call(self.lan + "/api/project/bad!id/config", tok=amy)
+        self.assertEqual(code_bad, 403)
+        # 4. 端到端 labmon check（未登记新项目）：走 POST /check + GET /config，输出友好提示而非「不是你的」
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
+        save_json(state_dir() / "snapshot.json", {"wake": []})
+        cfg_file = Path(self.tmp.name) / "fresh_new.toml"
+        cfg_file.write_text('id = "fresh_new"\n[[hosts]]\nid = "a"\n')
+        cli_conf = Path(self.tmp.name) / "client.toml"
+        cli_conf.write_text(f'[[servers]]\nurl = "{self.lan}"\n')
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cli_conf), "LABMON_TOKEN": amy}), \
+             mock.patch.object(CL, "stale_hint", return_value=""), \
+             contextlib.redirect_stdout(buf):
+            rc = M.cmd_check(str(cfg_file))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("校验通过：fresh_new", out)
+        self.assertIn("看板上还没有项目 fresh_new", out)
+        self.assertIn("labmon project push", out)
+        self.assertNotIn("不是你的", out)
+
     def test_status_clips_running_last_line_and_check_probe_cli(self):
         """#200：api.status 对运行中任务的 last_line 限制单行 <= 100 字符并去换行；check --probe 透传参数。"""
         import contextlib

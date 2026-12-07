@@ -770,7 +770,7 @@ const CLI_REPO_RAW = "https://raw.githubusercontent.com/SmallSpider0/labmon-open
 function clientInstallCmd(base, os = "unix") {
   const b = String(base || "").trim().replace(/\/+$/, "");
   if (os === "win") {
-    return `& ([scriptblock]::Create((irm ${CLI_REPO_RAW}/install.ps1))) -Url "${b}"`;
+    return `& ([scriptblock]::Create((irm ${CLI_REPO_RAW}/install.ps1).TrimStart([char]0xFEFF))) -Url "${b}"`;
   }
   return `curl -fsSL ${CLI_REPO_RAW}/install.sh | bash -s -- --url "${b}"`;
 }

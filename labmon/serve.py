@@ -3769,7 +3769,7 @@ ROUTES = [
     _R("GET", r"/api/disk/detail\.json", "read"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
     _R("GET", r"/api/overview/occ\.json", "read"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
     _R("GET", HOST_SERIES_PATH.pattern, "read"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
-    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="path"),
+    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话

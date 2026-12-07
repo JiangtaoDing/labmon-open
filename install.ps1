@@ -1,7 +1,7 @@
 ﻿# labmon 命令行一键安装脚本（Windows PowerShell）
 # 复用仓库唯一的 dist.bootstrap_install（dist.wheel + dist.install_wheel + dist.upsert_client_toml），兼容 PowerShell 5.1 与 7+。
 # 用法：
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1))) -Url <看板地址> [-CaFile <路径>] [-PublicUrl <地址>] [-Repo <git地址>]
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1).TrimStart([char]0xFEFF))) -Url <看板地址> [-CaFile <路径>] [-PublicUrl <地址>] [-Repo <git地址>]
 [CmdletBinding()]
 param(
     [string]$Url = "",
