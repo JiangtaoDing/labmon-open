@@ -1464,7 +1464,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for u in info["urls"]:
                 print(u)
-            if info["ephemeral_urls"]:
+            suf = f"/p/{ua.project}/" if ua.project else ""
+            local_roots = {
+                (u[:-len(suf)] if suf and u.endswith(suf) else u).rstrip("/")
+                for u in info["urls"]
+            }
+            extra_pub = any(
+                u not in local_roots
+                for u in (info["labmon_url"].split(",") if info["labmon_url"] else [])
+            )
+            if info["ephemeral_urls"] or extra_pub:
                 print(f"推模式入口（Colab LABMON_URL）：{info['labmon_url']}")
         return 0
     ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,

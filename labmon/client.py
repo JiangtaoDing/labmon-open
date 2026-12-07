@@ -293,17 +293,21 @@ class _Down(Exception):
 
 
 def call(method: str, path: str, body=None, *, admin: bool = False, timeout: float = 60, patience: float = PATIENCE, idem: bool | None = None,
-         headers: dict | None = None, token_path: Path | None = None, only: str | None = None) -> dict:
+         headers: dict | None = None, token_path: Path | None = None, only: str | None = None, auth_token: str | None = None) -> dict:
     """发到看板接口，回 JSON。几个地址依次试；连不上按模块说明退避重试到 patience 秒（0 是各试一遍就算）。
     idem：做两遍也没事（缺省 GET 是）；4xx 与别的 5xx 抛 Failed，都不通抛 Unreachable。
-    only：只发到 client.toml 里这一个地址（调用方自己轮换入口时用，如 colab relay 的心跳交给 EphemeralTracker 轮换，#577）。"""
+    only：只发到 client.toml 里这一个地址（调用方自己轮换入口时用，如 colab relay 的心跳交给 EphemeralTracker 轮换，#577）。
+    auth_token：显式覆盖本次请求的 Bearer 令牌（如临时 Agent 预注册失败回滚时使用绑定单实例的 agent_token），绝不打印、不落盘。"""
     idem = method == "GET" if idem is None else idem
     hd = dict(headers or {})
-    if admin and token_path is None and not os.environ.get("LABMON_TOKEN"):
+    if auth_token is None and admin and token_path is None and not os.environ.get("LABMON_TOKEN"):
         if expired := admin_expired_hint():
             raise Failed(401, expired)
     try:
-        tok = token(admin) if token_path is None else token_path.read_text(encoding="utf-8").strip()
+        if auth_token is not None:
+            tok = auth_token.strip()
+        else:
+            tok = token(admin) if token_path is None else token_path.read_text(encoding="utf-8").strip()
     except OSError as e:     # 指定的令牌文件读不了，和看板不认令牌一样是凭据问题（401），调用方按认证失败处理（#658）
         raise Failed(401, f"读不了令牌文件 {token_path}：{e.strerror}") from e
     if tok:
@@ -338,7 +342,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
             msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
-            if code == 401 and token_path is None:
+            if code == 401 and token_path is None and auth_token is None:
                 msg += "；" + login_hint(admin)
             raise Failed(code, msg, js if isinstance(js, dict) else None)
         if standby and len(why) == len(srvs) and all(w.startswith("备用：") for w in why.values()):   # 都连上了、都是备用：再试也一样
@@ -575,6 +579,35 @@ def _is_public_url(url: str) -> bool:
     return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or any(ip in net for net in _PRIVATE_NETS))
 
 
+def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:
+    """校验并规范化可用于 Colab LABMON_URL 的 https:// 入口根地址：
+    拒绝非字符串、空白/控制字符、逗号、query/fragment、userinfo 凭据与非法主机/端口；
+    require_public=True 时另复用 _is_public_url() 排除回环/私网/内网主机名。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw) or "," in raw or "?" in raw or "#" in raw:
+        return None
+    u = raw.rstrip("/")
+    if not u.startswith("https://"):
+        return None
+    sp = urlsplit(u)
+    if sp.scheme != "https" or sp.username is not None or sp.password is not None or sp.query or sp.fragment:
+        return None
+    if {"..", "."} & set(sp.path.split("/")):
+        return None
+    if config.host_pair(sp.netloc, 443) is None:
+        return None
+    try:
+        port = sp.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if require_public and not _is_public_url(u):
+        return None
+    return u
+
+
 def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:
     """看板入口链接的唯一生成实现（每个入口一个，按 client.toml 顺序）：传入 pid 返回项目页链接，省略则返回看板根地址。"""
     items = servers() if srvs is None else srvs
@@ -582,23 +615,28 @@ def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]
 
 
 def url_info(pid: str | None = None) -> dict:
-    """labmon url [project] 的完整入口信息（#435）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与主备 LABMON_URL。
-    若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls；连不上或未登录时静默降级为 []，保持离线可用。
-    labmon_url 按「ephemeral_urls 在前、本地公网 HTTPS 入口根地址在后」保序去重拼接。"""
+    """labmon url [project] 的完整入口信息（#435、#851）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与公网入口。
+    若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls 与 board_urls.public；连不上或未登录时静默降级，保持离线可用。
+    labmon_url 按「ephemeral_urls → 本地公网 HTTPS 入口 → board_urls.public（合法公网 https://）」保序去重拼接。"""
     srvs = servers()
     page_urls = urls(pid, srvs=srvs)
     ephemeral: list[str] = []
+    board_pub: list[str] = []
     if token():
         try:
             me = call("GET", "/api/me", timeout=3, patience=0)
         except (Unreachable, Failed):
             me = {}
-        raw = me.get("ephemeral_urls") if isinstance(me, dict) else None
-        if isinstance(raw, list):
-            ephemeral = list(dict.fromkeys(
-                x.strip().rstrip("/") for x in raw
-                if isinstance(x, str) and x.strip().startswith("https://") and "?" not in x and "#" not in x and "," not in x
-            ))
-    pub_urls = [s["url"].rstrip("/") for s in srvs if _is_public_url(s["url"])]
-    merged = list(dict.fromkeys([*ephemeral, *pub_urls]))
+        if isinstance(me, dict):
+            raw = me.get("ephemeral_urls")
+            if isinstance(raw, list):
+                ephemeral = list(dict.fromkeys(
+                    u for x in raw if (u := _clean_push_url(x)) is not None
+                ))
+            b_urls = me.get("board_urls")
+            if isinstance(b_urls, dict):
+                if (pub := _clean_push_url(b_urls.get("public"), require_public=True)) is not None:
+                    board_pub = [pub]
+    pub_urls = [u for s in srvs if (u := _clean_push_url(s["url"], require_public=True)) is not None]
+    merged = list(dict.fromkeys([*ephemeral, *pub_urls, *board_pub]))
     return {"project": pid, "urls": page_urls, "ephemeral_urls": ephemeral, "labmon_url": ",".join(merged)}

@@ -2348,14 +2348,28 @@ class EphemeralAgent(LabmonAgent):
             if fname == "sched.json":
                 wrote_sched = True
         sf = os.path.join(hdir, "sched.json")
+        local_dl = int(self.started_at + MAX_RUN_S)
         if not wrote_sched and not os.path.isfile(sf):
             sched = {
                 "t": int(self._clock()),
                 "standalone": True,
                 "allowed_projects": [self.project],
-                "lease_deadline": int(self.started_at + MAX_RUN_S),
+                "lease_deadline": local_dl,
             }
             _write_atomic(sf, json.dumps(sched, ensure_ascii=False, separators=(",", ":")) + "\n")
+        elif os.path.isfile(sf):
+            # 预颁发令牌由本机预注册时，服务端初始 lease_deadline 可能按预注册时刻暂算；
+            # 保留服务端下发的完整 pause/focus/weight/allowed_projects，仅在本地实测开机时刻更早时收紧 lease_deadline（#851）
+            try:
+                with open(sf, "r", encoding="utf-8") as fh:
+                    cur = json.loads(fh.read())
+                if isinstance(cur, dict):
+                    cur_dl = cur.get("lease_deadline")
+                    if not isinstance(cur_dl, (int, float)) or isinstance(cur_dl, bool) or cur_dl > local_dl:
+                        cur["lease_deadline"] = local_dl
+                        _write_atomic(sf, json.dumps(cur, ensure_ascii=False, separators=(",", ":")) + "\n")
+            except (OSError, ValueError):
+                pass
 
     def _prepare_initial_queue(self) -> Tuple[str, str]:
         """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
@@ -2714,18 +2728,47 @@ class EphemeralAgent(LabmonAgent):
                 _log("已调用 Colab runtime.unassign() 释放计费实例")
 
     def run_ephemeral(self) -> int:
-        """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
+        """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json，未成功前绝不拉起 worker）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
         pre_registered = self._registered
         self.register()
-        if pre_registered and not self._init_put:
-            # 预颁发 --agent-token 跳过 register() 时，在拉起 worker 前先同步一次以落盘服务端最新 sched.json（含项目 pause 等设置，#739）
-            try:
-                self.sync_once()
-            except Exception as e:  # noqa: BLE001
-                _log("预颁发令牌启动前同步调度配置异常（将继续启动并在后台重试）：%s" % e)
-        self.start_local_worker()
+        if pre_registered:
+            if not self.accel:
+                _, auto_accel = _detect_local_gpus()
+                if auto_accel:
+                    self.accel = auto_accel
+            if not self._init_put:
+                # 预颁发 --agent-token（含本机自动预换与显式传入）跳过 register() 时，
+                # 必须先完成首次同步拿到服务端完整 sched.json（含项目 pause 等设置），
+                # 同步成功前绝不拉起本地 worker，防止网络超时或 5xx 绕过暂停约束抢跑任务（#739、#851）
+                pre_backoff = 1.0
+                while not self._stop.is_set() and not self._remote_stop.is_set():
+                    ok_pre, code_pre = False, 0
+                    try:
+                        ok_pre, code_pre = self.sync_once()
+                    except Exception as e:  # noqa: BLE001
+                        _log("预颁发令牌启动前同步调度配置异常（暂不启动 worker，%.0f 秒后重试）：%s" % (pre_backoff, e))
+                    if code_pre == 401:
+                        _log("预颁发临时 Agent 令牌已失效或已撤销（401），拒绝启动本地 worker")
+                        return 2
+                    if self._remote_stop.is_set() or self._stop.is_set():
+                        _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
+                        self._shutdown(remote_stop=self._remote_stop.is_set(), auth_failed=False)
+                        return 0
+                    if ok_pre:
+                        break
+                    if code_pre:
+                        _log("预颁发令牌启动前同步调度配置未成功（HTTP %s），暂不启动 worker，%.0f 秒后重试" % (code_pre, pre_backoff))
+                    self._stop.wait(pre_backoff)
+                    pre_backoff = min(15.0, pre_backoff * 2.0)
+                if self._stop.is_set() or self._remote_stop.is_set():
+                    _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
+                    self._shutdown(remote_stop=self._remote_stop.is_set(), auth_failed=False)
+                    return 0
         auth_failed = False
         try:
+            # 将 start_local_worker() 纳入 try/finally：即使 --jobs 缺失、worker add/start 抛错，
+            # 也必然经 _shutdown(remote_stop=False) 发 closing=True 主动下线并吊销令牌，不留幽灵在线主机（#851）
+            self.start_local_worker()
             t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
             t_poll.start()
             backoff = 2.0

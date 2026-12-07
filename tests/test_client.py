@@ -850,6 +850,86 @@ class EphemeralUrlsTest(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
         self.assertIn("https://tx.example/pfx/p/p1/", out.getvalue())
 
+    def test_labmon_url_merges_board_urls_public_and_filters_unsafe(self):
+        """#851：client.url_info() 自动合并 /api/me 的合法公网 board_urls.public，保序去重并过滤私网/非法 URL。"""
+        # 1. 本机仅配内网入口，/api/me 下发带子路径前缀的合法公网 board_urls.public
+        self._write_client("https://10.0.0.5:8443", "https://dashboard.local:8443")
+        os.environ["LABMON_TOKEN"] = "tok"
+        fake_me = {
+            "ephemeral_urls": [],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com/prefix/"},
+        }
+        with mock.patch.object(client, "call", return_value=fake_me):
+            info = client.url_info("proj-a")
+            self.assertEqual(info["ephemeral_urls"], [])
+            self.assertEqual(info["labmon_url"], "https://board.example.com/prefix")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(M.main(["url", "proj-a"]), 0)
+            self.assertIn("推模式入口（Colab LABMON_URL）：https://board.example.com/prefix", out.getvalue())
+
+        # 2. 保序去重：ephemeral_urls → 本地公网 servers() → board_urls.public
+        self._write_client("https://10.0.0.5:8443", "https://local-pub.example.com/p/", "https://edge.example.com")
+        fake_me2 = {
+            "ephemeral_urls": ["https://edge.example.com/", "https://edge2.example.com"],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com/prefix"},
+        }
+        with mock.patch.object(client, "call", return_value=fake_me2):
+            info2 = client.url_info("proj-a")
+            self.assertEqual(
+                info2["labmon_url"],
+                "https://edge.example.com,https://edge2.example.com,https://local-pub.example.com/p,https://board.example.com/prefix",
+            )
+        # board_urls.public 与本地公网重复时去重
+        fake_me_dup = {
+            "ephemeral_urls": [],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://local-pub.example.com/p/"},
+        }
+        with mock.patch.object(client, "call", return_value=fake_me_dup):
+            info_dup = client.url_info("proj-a")
+            self.assertEqual(info_dup["labmon_url"], "https://local-pub.example.com/p,https://edge.example.com")
+
+        # 3. 过滤非法、私网、非 https、含凭据/查询串/逗号/空白/越界端口的 board_urls.public
+        self._write_client("https://10.0.0.5:8443")
+        bad_pubs = [
+            None,
+            123,
+            "",
+            "http://board.example.com",
+            "https://127.0.0.1:8443",
+            "https://10.0.0.5:8443",
+            "https://192.168.1.9",
+            "https://172.16.0.1",
+            "https://100.64.0.1",
+            "https://localhost:8443",
+            "https://board.local",
+            "https://board.internal",
+            "https://user:pass@board.example.com",
+            "https://board.example.com?a=1",
+            "https://board.example.com#frag",
+            "https://a.example.com,https://b.example.com",
+            "https://board.example.com/a b",
+            "https://board.example.com\n",
+            "https://board.example.com/../etc",
+            "https://board.example.com/./pfx",
+            "https://board.example.com:70000",
+            "https://",
+        ]
+        for bad in bad_pubs:
+            with mock.patch.object(client, "call", return_value={"ephemeral_urls": [], "board_urls": {"public": bad}}):
+                self.assertEqual(client.url_info("proj-a")["labmon_url"], "", f"应拒收非法/私网公网地址：{bad!r}")
+
+        # 4. 真实上游集成断言：仅配置内网入口 client.toml + 真实 serve.Server 下发 /api/me board_urls.public（含 #852 带路径前缀 public_url）
+        self._write_hosts(
+            '[server]\n'
+            'lan_hosts = ["127.0.0.1"]\n'
+            'public_hosts = ["board.example.com"]\n'
+            'public_url = "https://board.example.com/prefix/"\n'
+        )
+        board(self, scopes=("read", "project"), name="alice", role="user")
+        real_info = client.url_info("proj-a")
+        self.assertEqual(real_info["labmon_url"], "https://board.example.com/prefix")
+
     def test_update_no_false_warning_when_path_entry_equals_fixed(self):
         """#824：Windows 下 path_entry == fixed（非符号链接）时 labmon update 不应误报「仍指向原来的安装」。"""
         from labmon import dist

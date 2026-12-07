@@ -6,12 +6,14 @@
 
 ## Colab 独有红线
 
-- **职责边界与凭据只在本机**：labmon 只负责调度监控、画时间线、唤醒 `labmon wait` 与展示个人 CU 摘要，不代抢卡、不管文件传输、不收 Google OAuth 凭据。`LABMON_TOKEN`、rclone OAuth token 只放本机 `chmod 600` 文件、运行期临时环境变量或 Colab Secrets，不写进仓库、`monitor.toml`、日志或 Drive。
-- **开卡前已登记、降级先问用户**：开卡前先 `labmon project push` 并备好 `LABMON_TOKEN`；目标规格无货是否降级（如 `A100` → `L4`）或回退实验室队列，先问用户并同步发 `labmon notify send`。
+- **职责边界与凭据只在本机**：labmon 只负责调度监控、画时间线、唤醒 `labmon wait` 与展示个人 CU 摘要，不代抢卡、不管文件传输、不收 Google OAuth 凭据。主力模式 `labmon colab launch ... worker` 会用本机 `labmon login` 保存的 `~/.config/labmon/client.token` 自动向看板预换绑定单实例的短寿命 `agent_token`，长期 `client.token` 全程不离本机；若需走兜底 `attach` / Notebook `track()` 导出 `LABMON_TOKEN`，以及 rclone OAuth token，只放本机 `chmod 600` 文件、运行期临时环境变量或 Colab Secrets，不写进仓库、`monitor.toml`、日志或 Drive。
+- **开卡前已登记、降级先问用户**：开卡前先 `labmon project push` 并确认本机已 `labmon login`（无需手动导出 `LABMON_TOKEN`）；目标规格无货是否降级（如 `A100` → `L4`）或回退实验室队列，先问用户并同步发 `labmon notify send`。
 - **只用短 exec，不空烧 CU**：统一走 `labmon colab launch / keepalive / relay / stop`（`labmon` 全部 `colab` 封装调用均已带外层硬超时兜底），**勿在实验会话中裸跑无外层超时的上游 `colab exec` 命令**（更不用 `colab exec --timeout 0` 长连接）。每台队列结束带 `--unassign`（短跑带 `--unassign-delay`）；跑完、放弃或启动失败立刻 `labmon colab stop -s <会话>`；后台抢卡进程每会话最多一个，不用即停。
 - **Drive 两层存储与单包中转**：训练读写在容器热盘 `/content/work/`；Drive 只放打包的数据集、权重、checkpoint 与最终产物，不放 `.git/`、碎文件与高频日志，不直接 mmap Drive FUSE 权重，不对 Drive 跑 `du` / `find`；多个小文件一律打单 `.tar` 经 Drive 中转。
 
 ## 1. 无头 CLI 工作流（`google-colab-cli` + 统一 worker）
+
+> **默认一律走主力 `worker` 模式（已登录开箱即用，无需手动导出 `LABMON_TOKEN`）**：只要本机已完成 `labmon login`，直接运行 `labmon colab launch -s <会话> worker ...` 即可自动由本机预换单实例临时 `agent_token`（长期 `client.token` 不离本机、拉起失败自动撤销清理）并自动获取看板完整公网入口。**现有正在用 `colab relay` 兜底的项目，在 `labmon update` 更新客户端后，新开实例请直接切回主力 `labmon colab launch -s <会话> worker ...`**（原生支持多车道与统一 worker 队列），仅在确认看板无任何公网入口且远端无法回连时才退回 `colab relay` 兜底。
 
 首选官方 `google-colab-cli`（`colab` 命令）搭配 `labmon colab launch worker`（临时出站 Agent 模式运行统一 `labmon/worker/`）；浏览器 Notebook 只作兜底（[附录 B](#附录-b浏览器-notebook-兜底接入)）：
 
@@ -56,9 +58,9 @@
      - 高抢卡成本实例加 `--fail-grace 900`（失败热停保修：保留热盘 15 分钟供原地修 bug 并 `labmon queue retry` 续跑，正常完成走 `--unassign` / `--unassign-delay`）；
      - 队列跑完还想接着追加新任务加 `--keep-vm`（可选 `--handover-grace 600`），交棒待命期内直接 `labmon queue add` 即可续跑；
      - **混合任务显式收尾阶段（防 `gpu_idle` 误报）**：GPU 训练结束后若需 10–15 分钟多核 CPU 核验或打大单包，在脚本进入收尾前于日志行首打印 `PHASE postprocess`（统一 worker 与 `attach`/`track`/`relay` 均自动解析透传），20 分钟硬上限内豁免 `gpu_idle` 并暂停 `noprogress`（超时立刻恢复告警防忘切回空烧；切回训练打印 `PHASE running`；绝不因高 CPU / `PROGRESS` 自动压制 `gpu_idle`）。
-   - **兜底模式（非统一 worker）**：
-     - 补挂已在跑的单进程：`labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> [--unassign]`（自然退出一律报 `rc=0`，成败核产物/日志；不支持 `queue`/`pause`）；
-     - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，并顺带读远端 `boot_id` 与目标进程 `(pid, starttime)` 派生稳定 `instance_id`（同 VM 重连同一在跑进程不误判 `failed`，未传 `--pid` 或读不到时回退随机 ID，支持 `--instance-id` 覆盖），未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）；
+   - **兜底模式（仅在特殊场景使用，常规一律优先主力 `worker`）**：
+     - 补挂已在跑的单进程：`labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> [--unassign]`（`attach` 不静默外传长期 `client.token`，需先显式导出：`export LABMON_TOKEN="$(cat ~/.config/labmon/client.token)"`，该文件即 `labmon login` 保存的 `project` 令牌；自然退出一律报 `rc=0`，成败核产物/日志；不支持 `queue`/`pause`）；
+     - 仅当确认看板无任何公网入口且 Colab 容器无法回连时才退回纯内网中继：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，并顺带读远端 `boot_id` 与目标进程 `(pid, starttime)` 派生稳定 `instance_id`（同 VM 重连同一在跑进程不误判 `failed`，未传 `--pid` 或读不到时回退随机 ID，支持 `--instance-id` 覆盖），未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）；
      - `--log` 仅追读单个主日志文件（`attach --log` 与 `relay --log` 同理）：若用自写并发包装脚本将子进程输出分流到独立子日志，主进程须定期向 `--log` 主日志汇总打印累计 `PROGRESS k/N`（及 `PHASE`）并 flush，避免主日志长期静默触发 `log_silent` / `noprogress` 误判与 ETA 失真。
 5. **收尾、远程停机与清理**：
    - 24h 参考上限前（满 22h 报 `host_expiring:`）：确认 checkpoint 已原子同步至 Drive，脚本循环内可调 `labmon_ephemeral.remaining_seconds(max_hours=24.0)` 提前换实例。

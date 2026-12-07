@@ -28,7 +28,16 @@ BRANCH = "main"
 DOCS = ("docs/", "skills/", ".github/", "tests/", "tools/", ".claude/")    # 加上 *.md：看板服务与 worker 都不 import 它们，改了不用重启
 WORKER = "labmon/labmon_worker.py"
 WORKER_DIR = "labmon/worker/"
-CLI_FILES = ("labmon/__main__.py", "labmon/client.py", "labmon/projsync.py", "labmon/dist.py", "labmon/labmon_ephemeral.py")
+CLI_FILES = (
+    "labmon/__main__.py",
+    "labmon/client.py",
+    "labmon/projsync.py",
+    "labmon/dist.py",
+    "labmon/labmon_ephemeral.py",
+    "labmon/colab_launch.py",
+    "labmon/colab_relay.py",
+    "labmon/labmon_agent.py",
+)
 TELL_COMMITS_MAX = 5
 IDLE_MAX_S = 1800        # 部署后等平台操作做完再重启，最多等这么久
 IDLE_POLL_S = 5

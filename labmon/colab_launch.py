@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+import secrets
 import shlex
 import sys
 import time
@@ -179,18 +180,39 @@ def _strip_secret_opts(
 
 
 def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-    """远端子进程要的 LABMON_TOKEN / LABMON_AGENT_TOKEN / LABMON_URL：
-    - worker 子命令若提供 --agent-token 或本机 LABMON_AGENT_TOKEN，仅下发 LABMON_AGENT_TOKEN，不要求额外提供用户 project 令牌（#739）；
-    - 令牌一律放进远端子进程环境变量，地址取参数、本机环境或 labmon url 现成拼的推模式入口。"""
+    """远端子进程要的 LABMON_TOKEN / LABMON_AGENT_TOKEN / LABMON_URL（#739、#851）：
+    - worker 子命令：
+      1) 若显式提供 --agent-token / LABMON_AGENT_TOKEN，仅下发 LABMON_AGENT_TOKEN；
+      2) 否则若显式提供 --token / LABMON_TOKEN，下发 LABMON_TOKEN；
+      3) 两者均未显式提供时，检查本机 client.token()（labmon login 保存的 project 令牌）：
+         已登录则留待 launch_cli 校验与打包后在本机调 POST /api/ephemeral/register 预换绑定单实例的短寿命 agent_token
+         （此处绝不把长期 client.token 放入 env）；未登录则返回明确报错。
+    - attach 兜底子命令：仍仅认显式 --token / LABMON_TOKEN，绝不静默外传长期 client.token。
+    - 令牌一律放进远端子进程环境变量；地址取参数、本机环境或 client.url_info() 合并后的公网入口。"""
     env: Dict[str, str] = {}
-    ag_tok = ((getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()) if sub == "worker" else ""
-    if ag_tok:
-        env["LABMON_AGENT_TOKEN"] = ag_tok
+    if sub == "worker":
+        ag_tok = (getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()
+        if ag_tok:
+            env["LABMON_AGENT_TOKEN"] = ag_tok
+        else:
+            tok = (getattr(ns, "token", None) or os.environ.get("LABMON_TOKEN") or "").strip()
+            if tok:
+                env["LABMON_TOKEN"] = tok
+            elif not client.token():
+                return None, (
+                    "本机尚未登录看板，也未提供 LABMON_AGENT_TOKEN / LABMON_TOKEN："
+                    "请先在本机运行 `labmon login`（已登录后 worker 会自动由本机预换单实例临时令牌，长期令牌不离本机），"
+                    "或显式提供 --agent-token / LABMON_AGENT_TOKEN"
+                )
     else:
-        tok = ((getattr(ns, "token", None) or os.environ.get("LABMON_TOKEN") or "").strip())
+        tok = (getattr(ns, "token", None) or os.environ.get("LABMON_TOKEN") or "").strip()
         if not tok:
-            hint = "（或为 worker 提供 --agent-token / LABMON_AGENT_TOKEN）" if sub == "worker" else ""
-            return None, "本机没有 LABMON_TOKEN（project 令牌）{}，远端没法上报；先在本机 export LABMON_TOKEN 再 launch".format(hint)
+            tf = client.token_file()
+            return None, (
+                f"本机没有 LABMON_TOKEN（project 令牌），attach 兜底模式不静默外传长期令牌；"
+                f"若已运行 labmon login，本机 {tf} 即 project 令牌（可执行 `export LABMON_TOKEN=\"$(cat {tf})\"` 后重试）。"
+                f"常规运行任务与队列请优先使用主力模式 `labmon colab launch worker`（已登录即可自动预换单实例临时令牌，无需导出 LABMON_TOKEN）"
+            )
         env["LABMON_TOKEN"] = tok
     if not ns.url:
         url = (os.environ.get("LABMON_URL") or "").strip()
@@ -204,6 +226,113 @@ def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[O
                           "`labmon colab launch -- <命令>` 再接 `labmon colab relay --pid … --log …`")
         env["LABMON_URL"] = url
     return env, None
+
+
+def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """本机经 client.token() 调用 POST /api/ephemeral/register 预换绑定 (host_id, instance_id, project) 的临时受限 agent_token（#851）。
+    长期 client.token 全程不离开本机；返回 ({host_id, project, instance_id, agent_token, cancel_unsynced}, err)。"""
+    iid = (getattr(ns, "instance_id", None) or f"inst-{secrets.token_hex(5)}").strip()
+    body: Dict[str, Any] = {
+        "project": ns.project,
+        "host_id": ns.host_id,
+        "instance_id": iid,
+        "label": (getattr(ns, "label", None) or ns.host_id).strip(),
+        "ttl_s": getattr(ns, "ttl", None) or LA.DEFAULT_EPHEMERAL_TTL,
+        "client_t": time.time(),
+    }
+    wdir = getattr(ns, "worker_dir", None)
+    if isinstance(wdir, str) and wdir.strip().startswith("/"):
+        body["data_root"] = wdir.strip().rstrip("/") or "/"
+    whome = getattr(ns, "worker_home", None)
+    if isinstance(whome, str) and whome.strip().startswith("/"):
+        body["worker_home"] = whome.strip().rstrip("/") or "/"
+    py_bin = getattr(ns, "python", None)
+    if isinstance(py_bin, str) and py_bin.strip():
+        body["python"] = py_bin.strip()
+    if getattr(ns, "started_at", None) is not None:
+        body["started_at"] = float(ns.started_at)
+    if getattr(ns, "accel", None):
+        body["accel"] = str(ns.accel).strip()
+    if getattr(ns, "cu_rate", None) is not None:
+        body["cu_rate"] = float(ns.cu_rate)
+    if getattr(ns, "artifact_dir", None):
+        body["artifact_dir"] = str(ns.artifact_dir).strip()
+    try:
+        resp = client.call("POST", "/api/ephemeral/register", body, timeout=30, idem=False)
+    except (client.Failed, client.Unreachable) as e:
+        return None, f"本机预注册临时 Agent 主机失败：{e}"
+    ag_tok = str(resp.get("agent_token") or "").strip() if isinstance(resp, dict) else ""
+    if not ag_tok:
+        return None, "本机预注册临时 Agent 主机失败：看板响应缺少 agent_token"
+    reg_iid = str(resp.get("instance_id") or iid).strip()
+    return {
+        "host_id": ns.host_id,
+        "project": ns.project,
+        "instance_id": reg_iid,
+        "agent_token": ag_tok,
+        "cancel_unsynced": bool(resp.get("cancel_unsynced")),
+    }, None
+
+
+def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str, cancel_if_unsynced: bool = True) -> bool:
+    """远端拉起失败或未上线超时时，用本次绑定的临时 agent_token 原子下线并吊销令牌，随后清理幽灵记录（#851）。
+    - cancel_if_unsynced=True（默认）：由服务端在 ephemeral 互斥锁内原子校验，仅当远端从未完成首次同步（绝未拉起本地 worker）时才下线吊销；
+      若远端已完成首次同步并可能已启动 worker（服务端返回 409），绝不吊销令牌或清理记录，保留远端重试与看板控制能力；
+    - cancel_if_unsynced=False：仅用于已确证远端进程退出（not alive）的硬崩兜底场景，强制吊销已无人持有的旧令牌并清理幽灵记录；
+    - 两种模式下均依赖绑定 (host_id, instance_id) 的令牌鉴权，并发已被新实例接替时服务端必回 401，跳过清理绝不误伤新实例。"""
+    if not pre_reg:
+        return False
+    hid = str(pre_reg["host_id"])
+    pid = str(pre_reg["project"])
+    ag_tok = str(pre_reg["agent_token"])
+    meta: Dict[str, Any] = {
+        "closing": True,
+        "released": False,
+        "release_reason": reason,
+    }
+    if cancel_if_unsynced:
+        meta["cancel_if_unsynced"] = True
+    try:
+        client.call(
+            "POST",
+            "/api/agent/sync",
+            {
+                "clock": int(time.time()),
+                "ephemeral_meta": meta,
+            },
+            auth_token=ag_tok,
+            timeout=10,
+            patience=0,
+            idem=False,
+        )
+    except client.Failed as e:
+        if e.code == 401:
+            return False
+        if e.code == 409 and not e.data.get("standby"):
+            print(
+                f"[labmon] 远端 {hid} 已连上看板完成过首次同步（可能已启动 worker），已保留本次注册与临时令牌供其继续重试上报；"
+                f"请用 `labmon status --project {pid}` 核对",
+                file=sys.stderr,
+            )
+            return False
+        print(f"[labmon] 撤销 {hid} 预注册失败（{e}）；请核对看板或稍后运行 `labmon colab cleanup {hid}`", file=sys.stderr)
+        return False
+    except client.Unreachable as e:
+        print(f"[labmon] 撤销 {hid} 预注册时连不上看板（{e}）；请核对看板或稍后运行 `labmon colab cleanup {hid}`", file=sys.stderr)
+        return False
+    try:
+        client.call(
+            "POST",
+            "/api/ephemeral/cleanup",
+            {"host_id": hid, "project": pid},
+            timeout=10,
+            patience=0,
+            idem=False,
+        )
+    except (client.Failed, client.Unreachable):
+        pass
+    print(f"[labmon] 已撤销 {hid} 的本次预注册并吊销临时令牌（看板不留幽灵在线记录）", file=sys.stderr)
+    return True
 
 
 def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sleep = time.sleep) -> int:
@@ -235,6 +364,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
     remote: Dict[str, Any] = {"cwd": a.cwd}
+    pre_reg: Optional[Dict[str, Any]] = None
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
     else:
@@ -244,8 +374,20 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             return 2
         if sub == "worker":
             clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
-            secrets_to_hide = [v for v in (env.get("LABMON_AGENT_TOKEN"), env.get("LABMON_TOKEN")) if v]
+            zipapp_z = None if a.client else _worker_zipapp_blob()
+            local_tok = None
+            if not env.get("LABMON_AGENT_TOKEN") and not env.get("LABMON_TOKEN"):
+                local_tok = client.token()
+                pre_reg, reg_err = _preregister_worker(ns)
+                if reg_err or pre_reg is None:
+                    print("[labmon] {}".format(reg_err or "本机预注册临时 Agent 主机失败"), file=sys.stderr)
+                    return 3
+                env["LABMON_AGENT_TOKEN"] = pre_reg["agent_token"]
+                if not getattr(ns, "instance_id", None):
+                    clean_rest = [*clean_rest, "--instance-id", pre_reg["instance_id"]]
+            secrets_to_hide = [v for v in (env.get("LABMON_AGENT_TOKEN"), env.get("LABMON_TOKEN"), local_tok) if v]
             if any(s in arg for s in secrets_to_hide for arg in clean_rest):
+                _rollback_pre_reg(pre_reg, reason="检测到明文令牌残留在远端参数中，已拒绝启动并撤销预注册")
                 print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --agent-token / --token 完整选项名或环境变量", file=sys.stderr)
                 return 2
             remote.update(
@@ -253,7 +395,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
                 env=env,
                 log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                 zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
-                zipapp_z=None if a.client else _worker_zipapp_blob(),
+                zipapp_z=zipapp_z,
             )
         else:
             clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
@@ -271,10 +413,16 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     try:
         started = CR.exec_remote(run, exe, "launch_detached", remote, timeout=SPAWN_TIMEOUT_S, **kw)
     except CR.ProbeError as e:
+        if pre_reg:
+            if pre_reg.get("cancel_unsynced"):
+                _rollback_pre_reg(pre_reg, reason="远端 colab exec 启动失败，已撤销预注册", cancel_if_unsynced=True)
+            else:
+                print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能已拉起，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project if ns else ""), file=sys.stderr)
         print("[labmon] 远端启动没成：{}".format(e), file=sys.stderr)
         print("[labmon] 实例已分配却没人连上会一直计费：查好连接（代理要放行 wss://）再重试；不用了就止损：{}".format(hint), file=sys.stderr)
         return 3
     if started.get("error"):
+        _rollback_pre_reg(pre_reg, reason="远端启动返回错误，已撤销预注册", cancel_if_unsynced=False)
         print("[labmon] {}".format(started["error"]), file=sys.stderr)
         print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
         return 3
@@ -301,6 +449,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         if last_err is None and res.get("online"):
             break
         if last_err is None and not res.get("alive"):
+            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
+            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
             print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
             _print_tail(res.get("tail") or "", log)
             print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
@@ -309,13 +459,30 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(a.wait)), file=sys.stderr)
             if last_err:
                 print("[labmon] 最后一次核对连不上远端：{}".format(last_err), file=sys.stderr)
-            elif res.get("alive"):
-                print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
-                      "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
+            rolled = False
+            if pre_reg:
+                if pre_reg.get("cancel_unsynced"):
+                    # 服务端支持原子 cancel_if_unsynced：仅当远端从未完成首次同步（绝未启 worker）时吊销清理，
+                    # 若远端已同步过并可能已启动 worker 则服务端回 409 保留令牌供继续重试上报（#851）
+                    reason = "等待上线超时且核对连不上远端，已撤销预注册" if last_err else "等待上线超时未收到远端同步，已撤销预注册"
+                    rolled = _rollback_pre_reg(pre_reg, reason=reason, cancel_if_unsynced=True)
+                else:
+                    # 兼容旧版看板（不支持 cancel_if_unsynced）：进程可能仍在运行时绝不盲目吊销令牌
+                    print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能仍在运行，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project), file=sys.stderr)
+            if not last_err and res.get("alive"):
+                if rolled:
+                    print("[labmon] 远端进程虽仍在运行但始终未连上看板，已吊销本次临时令牌（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）".format(ns.project), file=sys.stderr)
+                else:
+                    print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
             _print_tail(res.get("tail") or "", log)
             print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
             return 3
-    print("[labmon] {} 已在看板上线（远端 PID {}，日志 {}）".format(ns.host_id, pid, log))
+    if pre_reg is not None:
+        print("[labmon] {} 已在看板上线（远端 PID {}，日志 {}；本机已自动预换单实例临时令牌，长期令牌未离开本机）".format(ns.host_id, pid, log))
+    else:
+        print("[labmon] {} 已在看板上线（远端 PID {}，日志 {}）".format(ns.host_id, pid, log))
     art_dir = getattr(ns, "artifact_dir", None)
     if art_dir:
         print("[labmon] 产物落盘：{}".format(EP.artifact_vol_text(art_dir)))

@@ -1084,6 +1084,7 @@ def register_agent(
             "python": py_bin,
             "ttl_s": ttl_s,
             "state": "online",
+            "synced_once": bool(old.get("synced_once")) if same_inst else False,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
@@ -1155,6 +1156,7 @@ def register_agent(
         "sync_interval": AG.SYNC_INTERVAL_S,
         "agent_token": raw_tok,
         "token_prefix": tok_sum.get("prefix"),
+        "cancel_unsynced": True,
         "init_put": init_put,
     }
     if "hist_shared.json" in init_put:
@@ -1185,6 +1187,8 @@ def sync_agent_state(
         pid = str(rec["project"])
         offset = (t - float(client_clock)) if isinstance(client_clock, (int, float)) else float(rec.get("client_offset") or 0.0)
         closing = bool(meta.get("closing"))
+        if closing and meta.get("cancel_if_unsynced") and rec.get("synced_once"):
+            raise EphemeralError(409, f"临时主机 {hid} 已收到远端同步并可能已启动 worker，保留本次注册与令牌")
         released_raw = meta.get("released")
         release_reason_raw = _clean_text(meta.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True) if meta.get("release_reason") else None
 
@@ -1365,6 +1369,16 @@ def sync_agent_state(
             raw_phase = meta["phase"].strip().lower()
         eff_phase = effective_phase(raw_phase, online=(not closing), grace_until=grace_until)
 
+        old_started_at = rec.get("started_at")
+        started_at = old_started_at
+        if meta.get("started_at") is not None:
+            try:
+                cal_st = _cal_ts(meta.get("started_at"), offset, t)
+            except EphemeralError:
+                cal_st = None
+            if cal_st is not None and (started_at is None or cal_st < float(started_at)):
+                started_at = round(cal_st, 3)
+
         old_state = rec.get("state")
         old_down_at = rec.get("down_at")
         old_phase = rec.get("phase")
@@ -1372,7 +1386,14 @@ def sync_agent_state(
         old_ho = rec.get("handover_until") is not None
         was_down = old_state != "online" or old_down_at is not None
         recovered_from_down = (not closing) and was_down
-        wake = closing or recovered_from_down or (eff_phase != old_phase) or ((grace_until is not None) != old_grace) or ((handover_until is not None) != old_ho)
+        wake = (
+            closing
+            or recovered_from_down
+            or (eff_phase != old_phase)
+            or ((grace_until is not None) != old_grace)
+            or ((handover_until is not None) != old_ho)
+            or (started_at != old_started_at)
+        )
 
         # 超时转 down 后同实例恢复同步（或直接发 closing=True 正常收尾）：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
         # 防止真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
@@ -1420,6 +1441,7 @@ def sync_agent_state(
         rec = dict(rec)
         rec.update({
             "state": state,
+            "synced_once": bool(rec.get("synced_once")) or (not closing),
             "phase": eff_phase,
             "closing": closing,
             "released": released,
@@ -1434,6 +1456,7 @@ def sync_agent_state(
             "lost_jobs": lost_jobs,
             "accel": accel,
             "cu_rate": cu_rate,
+            "started_at": started_at,
             "last_seen": round(t, 3),
             "last_push_t": round(t, 3),
             "client_offset": round(offset, 3),
