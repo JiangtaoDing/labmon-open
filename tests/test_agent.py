@@ -3483,6 +3483,93 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             t1.join(timeout=3)
             t2.join(timeout=3)
 
+    def test_inc_sync_rotates_and_falls_back_to_full_on_502_or_404(self):
+        """#863 同模式回归：增量 sync 锁定 _ack_url 遇到 502/404 时立即轮转并清基线改发全量至健康备入口。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from labmon.worker import pure as WP
+
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+
+        s1_calls: list[dict] = []
+        s2_calls: list[dict] = []
+        s1_code = {"code": 200}
+
+        class _S1(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                s1_calls.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                code = s1_code["code"]
+                if code == 200:
+                    out = json.dumps({
+                        "ok": True, "server_time": now, "sync_interval": 15,
+                        "status_sha": WP.sync_content_hash(st),
+                        "probe_sha": WP.probe_hashes(pr)[0],
+                        "probe_queue_shas": WP.probe_queue_hashes(pr),
+                        "need_full_status": False, "need_full_probe": False,
+                    }).encode("utf-8")
+                else:
+                    out = json.dumps({"error": f"HTTP {code}"}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *_args):
+                pass
+
+        class _S2(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                s2_calls.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                out = json.dumps({"ok": True, "server_time": now, "sync_interval": 15}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *_args):
+                pass
+
+        srv1 = HTTPServer(("127.0.0.1", 0), _S1)
+        srv2 = HTTPServer(("127.0.0.1", 0), _S2)
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            u1 = f"http://127.0.0.1:{srv1.server_address[1]}"
+            u2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+            ag = LA.LabmonAgent(
+                [u1, u2], "ag-rot", self.agent_tok,
+                data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
+            )
+            ag._probe_spec = {"host": "ag-rot", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(ag._ack_url, u1)
+                self.assertEqual((len(s1_calls), len(s2_calls)), (1, 0))
+
+                # u1 变 502：增量 sync 失败后立即轮转，全量直接发往 u2（不再二次撞 u1）
+                s1_code["code"] = 502
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(len(s1_calls), 2)
+                self.assertEqual(len(s2_calls), 1)
+                self.assertIn("status", s2_calls[0])
+                self.assertIn("probe", s2_calls[0])
+                self.assertEqual(ag.http.current_url(), u2)
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+            srv2.shutdown()
+            srv2.server_close()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
     @staticmethod
     def _hash_meter(*mods):
         """把这几个模块里的 sync_content_hash 换成计数版：累计被序列化求哈希的字节数（不依赖机器快慢）。"""
@@ -4386,6 +4473,128 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
         # 令牌只进环境变量，不出现在命令行 --token 参数中
         self.assertNotIn("--token", g["win_install_cmd"])
         self.assertNotIn("--token", g["win_run_cmd"])
+
+    def test_http_client_rotates_on_gateway_and_404_and_preserves_401_403(self):
+        """#863：多入口遇 404/502/503/504 自动轮转自愈，不因瞬断切到失效副入口永久卡死；401/403 与单入口绝不误轮转或死循环。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        def _start_srv(mode: dict):
+            hits: list[str] = []
+
+            class _H(BaseHTTPRequestHandler):
+                def _handle(self):
+                    hits.append(self.path)
+                    st = mode["status"]
+                    if st == "drop":
+                        self.connection.close()
+                        return
+                    body = json.dumps({"ok": st == 200, "from": mode["tag"], "error": f"status {st}"}).encode("utf-8")
+                    self.send_response(st)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                do_GET = _handle
+                do_POST = _handle
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = HTTPServer(("127.0.0.1", 0), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv, th, f"http://127.0.0.1:{srv.server_address[1]}", hits
+
+        m1 = {"status": 404, "tag": "s1"}
+        m2 = {"status": 200, "tag": "s2"}
+        s1, t1, u1, h1 = _start_srv(m1)
+        s2, t2, u2, h2 = _start_srv(m2)
+        try:
+            # 1. 多入口主地址返回 404/502/503/504：单次调用即轮转至健康副入口返回 200
+            for err_code in (404, 502, 503, 504):
+                h1.clear()
+                h2.clear()
+                m1["status"] = err_code
+                m2["status"] = 200
+                hc = LA._HttpClient([u1, u2], "lma_test")
+                code, resp = hc.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0)
+                self.assertEqual(code, 200, f"HTTP {err_code} 未能轮转到健康入口")
+                self.assertEqual(resp.get("from"), "s2")
+                self.assertEqual(hc.current_url(), u2)
+                self.assertEqual((len(h1), len(h2)), (1, 1))
+
+            # 2. 复现 #863：主入口 u1 单次网络断开切到无前缀 404 副入口 u2；主入口恢复后下一轮立即可自愈回到 u1
+            h1.clear()
+            h2.clear()
+            m1["status"] = "drop"
+            m2["status"] = 404
+            hc2 = LA._HttpClient([u1, u2], "lma_test")
+            code1, _ = hc2.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0)
+            self.assertEqual(code1, 404)
+            self.assertEqual((len(h1), len(h2)), (1, 1))
+            # 主入口恢复正常，下一轮立即恢复成功并留在 u1，绝不永久卡死在 404 副入口
+            m1["status"] = 200
+            code2, resp2 = hc2.request("POST", "/api/agent/sync", body={"clock": 2}, timeout=5.0)
+            self.assertEqual(code2, 200)
+            self.assertEqual(resp2.get("from"), "s1")
+            self.assertEqual(hc2.current_url(), u1)
+
+            # 3. 全入口均返回 503：各试一次即返回，绝不死循环
+            h1.clear()
+            h2.clear()
+            m1["status"] = 503
+            m2["status"] = 503
+            hc_all_bad = LA._HttpClient([u1, u2], "lma_test")
+            code_bad, _ = hc_all_bad.request("GET", "/api/agent/poll", timeout=5.0)
+            self.assertEqual(code_bad, 503)
+            self.assertEqual((len(h1), len(h2)), (1, 1))
+
+            # 4. 单入口遇 404/502/503/504：只请求 1 次直接返回，绝不死循环
+            for err_code in (404, 502, 503, 504):
+                h1.clear()
+                m1["status"] = err_code
+                hc_one = LA._HttpClient([u1], "lma_test")
+                code_one, _ = hc_one.request("GET", "/api/agent/poll", timeout=5.0)
+                self.assertEqual(code_one, err_code)
+                self.assertEqual(len(h1), 1)
+
+            # 5. 真鉴权失败 401 / 403：绝不轮转到备用入口，也不误吞错误码
+            for auth_code in (401, 403):
+                h1.clear()
+                h2.clear()
+                m1["status"] = auth_code
+                m2["status"] = 200
+                hc_auth = LA._HttpClient([u1, u2], "lma_test")
+                code_auth, _ = hc_auth.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0)
+                self.assertEqual(code_auth, auth_code)
+                self.assertEqual(len(h1), 1)
+                self.assertEqual(len(h2), 0, f"HTTP {auth_code} 不应轮转到第二个入口")
+
+            # 6. 显式锁定 base_url 时遇 502/404 不轮转
+            h1.clear()
+            h2.clear()
+            m1["status"] = 502
+            m2["status"] = 200
+            hc_pin = LA._HttpClient([u1, u2], "lma_test")
+            code_pin, _ = hc_pin.request("POST", "/api/agent/sync", body={"clock": 1}, timeout=5.0, base_url=u1)
+            self.assertEqual(code_pin, 502)
+            self.assertEqual((len(h1), len(h2)), (1, 0))
+            self.assertEqual(hc_pin.current_url(), u1)
+
+            # 7. Compare-And-Rotate：若指针已由另一线程切到健康入口 u2，旧线程以 failed_base=u1 调用 _rotate 绝不拨回坏入口 u1
+            hc_cas = LA._HttpClient([u1, u2], "lma_test")
+            hc_cas._rotate(u1)
+            self.assertEqual(hc_cas.current_url(), u2)
+            hc_cas._rotate(u1)
+            self.assertEqual(hc_cas.current_url(), u2)
+        finally:
+            s1.shutdown()
+            s1.server_close()
+            s2.shutdown()
+            s2.server_close()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
 
 
 if __name__ == "__main__":

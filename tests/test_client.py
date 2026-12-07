@@ -930,6 +930,79 @@ class EphemeralUrlsTest(unittest.TestCase):
         real_info = client.url_info("proj-a")
         self.assertEqual(real_info["labmon_url"], "https://board.example.com/prefix")
 
+    def test_url_info_skips_inexact_public_url_when_local_has_same_host_prefix(self):
+        """#863：board_urls.public_exact 为假且本地 client.toml 已有同主机带路径前缀公网入口时，不拼残缺无前缀地址（含真实上游断言）。"""
+        os.environ["LABMON_TOKEN"] = "tok"
+
+        # 1. 同域名（含大小写与显式 :443 归一化）且本地已有前缀：不拼入无前缀残缺地址
+        for local_pub in (
+            "https://board.example.com/prefix/",
+            "https://Board.Example.Com:443/prefix",
+        ):
+            self._write_client("https://10.0.0.5:8443", local_pub)
+            fake_me = {
+                "ephemeral_urls": ["https://edge.example.com"],
+                "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com", "public_exact": False},
+            }
+            with mock.patch.object(client, "call", return_value=fake_me):
+                info = client.url_info("proj-a")
+            self.assertEqual(info["labmon_url"], f"https://edge.example.com,{local_pub.rstrip('/')}")
+
+        # 2. 同 IPv6 且本地已有前缀：同样不拼入无前缀残缺地址
+        self._write_client("https://10.0.0.5:8443", "https://[2001:db8::10]/pfx")
+        fake_v6 = {
+            "ephemeral_urls": [],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://[2001:db8::10]", "public_exact": False},
+        }
+        with mock.patch.object(client, "call", return_value=fake_v6):
+            self.assertEqual(client.url_info("proj-a")["labmon_url"], "https://[2001:db8::10]/pfx")
+
+        # 3. 不同端口或不同主机或本地无公网入口：仍正常合入 board_urls.public
+        self._write_client("https://10.0.0.5:8443", "https://board.example.com:8443/prefix")
+        fake_port = {
+            "ephemeral_urls": [],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com", "public_exact": False},
+        }
+        with mock.patch.object(client, "call", return_value=fake_port):
+            self.assertEqual(
+                client.url_info("proj-a")["labmon_url"],
+                "https://board.example.com:8443/prefix,https://board.example.com",
+            )
+        self._write_client("https://10.0.0.5:8443", "https://other.example.com/prefix")
+        with mock.patch.object(client, "call", return_value=fake_port):
+            self.assertEqual(
+                client.url_info("proj-a")["labmon_url"],
+                "https://other.example.com/prefix,https://board.example.com",
+            )
+
+        # 4. public_exact 为真时（服务端显式配置完整 public_url）：照常合并
+        self._write_client("https://10.0.0.5:8443", "https://board.example.com/old")
+        fake_exact = {
+            "ephemeral_urls": [],
+            "board_urls": {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com/new", "public_exact": True},
+        }
+        with mock.patch.object(client, "call", return_value=fake_exact):
+            self.assertEqual(
+                client.url_info("proj-a")["labmon_url"],
+                "https://board.example.com/old,https://board.example.com/new",
+            )
+
+        # 5. 真实上游集成断言：serve.Server 仅配 public_hosts（无 public_url => public_exact=False），
+        #    本地 client.toml 含内网入口 + 同主机带前缀公网入口，labmon_url 绝不拼入残缺 https://board.example.com
+        self._write_hosts(
+            '[server]\n'
+            'lan_hosts = ["127.0.0.1"]\n'
+            'public_hosts = ["board.example.com"]\n'
+        )
+        board(self, scopes=("read", "project"), name="alice", role="user")
+        cf = client.conf_file()
+        cf.write_text(
+            cf.read_text(encoding="utf-8") + '\n[[servers]]\nurl = "https://board.example.com/secret-prefix/"\n',
+            encoding="utf-8",
+        )
+        real_info = client.url_info("proj-a")
+        self.assertEqual(real_info["labmon_url"], "https://board.example.com/secret-prefix")
+
     def test_update_no_false_warning_when_path_entry_equals_fixed(self):
         """#824：Windows 下 path_entry == fixed（非符号链接）时 labmon update 不应误报「仍指向原来的安装」。"""
         from labmon import dist

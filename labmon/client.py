@@ -608,6 +608,21 @@ def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:
     return u
 
 
+def _has_same_host_prefixed(pub: str, local_urls: list[str]) -> bool:
+    """判断 local_urls 中是否已有与 pub 同 scheme + 同 (host, port) 且带非空路径前缀的入口（#863）。"""
+    sp_pub = urlsplit(pub)
+    if sp_pub.path:
+        return False
+    pub_hp = config.host_pair(sp_pub.netloc, 443)
+    if pub_hp is None:
+        return False
+    for u in local_urls:
+        sp = urlsplit(u)
+        if sp.scheme == sp_pub.scheme and sp.path and config.host_pair(sp.netloc, 443) == pub_hp:
+            return True
+    return False
+
+
 def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:
     """看板入口链接的唯一生成实现（每个入口一个，按 client.toml 顺序）：传入 pid 返回项目页链接，省略则返回看板根地址。"""
     items = servers() if srvs is None else srvs
@@ -615,11 +630,14 @@ def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]
 
 
 def url_info(pid: str | None = None) -> dict:
-    """labmon url [project] 的完整入口信息（#435、#851）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与公网入口。
-    若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls 与 board_urls.public；连不上或未登录时静默降级，保持离线可用。
+    """labmon url [project] 的完整入口信息（#435、#851、#863）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与公网入口。
+    若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls 与 board_urls；连不上或未登录时静默降级，保持离线可用。
+    当 board_urls.public_exact 为假（仅域名/IP 缺子路径前缀）且本地 client.toml 已有同主机（同 scheme+netloc）带路径前缀的公网入口时，
+    不将缺前缀的残缺地址拼入 labmon_url。
     labmon_url 按「ephemeral_urls → 本地公网 HTTPS 入口 → board_urls.public（合法公网 https://）」保序去重拼接。"""
     srvs = servers()
     page_urls = urls(pid, srvs=srvs)
+    pub_urls = [u for s in srvs if (u := _clean_push_url(s["url"], require_public=True)) is not None]
     ephemeral: list[str] = []
     board_pub: list[str] = []
     if token():
@@ -636,7 +654,8 @@ def url_info(pid: str | None = None) -> dict:
             b_urls = me.get("board_urls")
             if isinstance(b_urls, dict):
                 if (pub := _clean_push_url(b_urls.get("public"), require_public=True)) is not None:
-                    board_pub = [pub]
-    pub_urls = [u for s in srvs if (u := _clean_push_url(s["url"], require_public=True)) is not None]
+                    pub_exact = bool(b_urls.get("public_exact"))
+                    if pub_exact or not _has_same_host_prefixed(pub, pub_urls):
+                        board_pub = [pub]
     merged = list(dict.fromkeys([*ephemeral, *pub_urls, *board_pub]))
     return {"project": pid, "urls": page_urls, "ephemeral_urls": ephemeral, "labmon_url": ",".join(merged)}

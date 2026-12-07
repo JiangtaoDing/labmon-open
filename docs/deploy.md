@@ -188,22 +188,25 @@ dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` �
    `tools/wsl/labmon-tunnel.service` 拷到 `~/.config/systemd/user/`，`systemctl --user enable --now labmon-tunnel`（要 `loginctl enable-linger` 才开机即起）。名字不要改：体检按它看隧道断没断（总览「看板服务」小卡的“隧道”一格）。
 3. **nginx**（TX）：`tools/tx/nginx-labmon.conf` 分三段放：http 级的两个 `limit_req_zone`；现有 443 `server` 块里加 `ssl_client_certificate`、`ssl_verify_client optional` 两行（nginx 只认 server 级）；同一个 `server` 块 `include` 各 `location`（限速返回码 `limit_req_status 429` 写在 labmon 的 `location` 里，不放 http 级：那会改到同一台上别的站）。
    `nginx -t` 后 reload。浏览器开 `https://<TX>/<前缀>`：没有客户端证书 403，有证书跳到登录页。`[server]` 的 `public_hosts` 写 TX 的 IP 或域名（nginx 原样传 `Host`）。
-   - **Colab 临时实例接入与 mTLS 边界（#281）**：若公网反代启用了客户端证书（mTLS），**绝不要把客户端私钥上传到 Colab 或 Google Drive**。模板已默认在 nginx 仅对 `/<前缀>/api/ephemeral/push`、`/<前缀>/api/ephemeral/colab` 和 `/<前缀>/api/client/ephemeral.py` 这 3 条精确路径放开 mTLS 校验（`location =` 块内跳过 `$ssl_client_verify != SUCCESS` 的 403 拦截，仍保留限速；不需要临时实例接入时可注释删去），仅凭 `Authorization: Bearer <令牌>` 由看板鉴权，确保客户端私钥始终不离开本机；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
-   - **可选：海外边缘反代 / Cloudflare Tunnel（仅放行 ephemeral 3 路径，#427）**：当海外临时实例（如 Colab）直连国内 TX 公网入口存在跨境丢包或连接超时时，可另配一个海外 443 边缘反代或 Cloudflare Tunnel 指向看板公网入口（回源 `http://127.0.0.1:LABMON_PORT`），并在客户端传入多 `--url`（或逗号分隔 `LABMON_URL`）实现“边缘入口优先、原公网入口兜底”的主备自动回退。配置时必须严守以下安全边界，**绝不扩大看板管理面暴露**：
-     1. **精准 3 路径白名单，其余一律拦截**：边缘入口只放行 `/api/ephemeral/push`、`/api/ephemeral/colab`、`/api/client/ephemeral.py`（带前缀时为 `/<前缀>/api/ephemeral/push` 等精确匹配），其余一切路径（网页 `/`、登录 `/api/login`、设口令 `/api/setup`、平台操作 `/fleet/*`、管理/部署 `/api/admin/*`、`/api/worker/*` 等）必须在边缘层直接返回 `404` 或 `403`，禁止透传到看板；
-     2. **不削弱鉴权与 Host 校验**：这 3 条路径仍由看板服务端强制校验 `Authorization: Bearer <令牌>`（`project` / `read` 作用域）与 `[server].public_hosts`（需将边缘域名加入 `public_hosts`，或由反代改写 `Host` 头为已登记的公网主机名），并保留速率限制；同样绝不将 mTLS 客户端私钥上传到临时实例。
+   - **Colab 临时实例与出站 Agent 接入及 mTLS 边界（#281、#863）**：若公网反代启用了客户端证书（mTLS），**绝不要把客户端私钥上传到 Colab 或 Google Drive**。模板已默认在 nginx 仅对推模式 3 条精确路径（`/<前缀>/api/ephemeral/push`、`/<前缀>/api/ephemeral/colab`、`/<前缀>/api/client/ephemeral.py`）与 C4 统一 worker 模式 / 出站 Agent 5 条精确路径（`/<前缀>/api/ephemeral/register`、`/<前缀>/api/agent/sync`、`/<前缀>/api/agent/poll`、`/<前缀>/api/agent/ack`、`/<前缀>/api/agent/bundle`，其中 `/api/agent/sync` 放宽 `client_max_body_size 16m` 对齐服务端 `SYNC_MAX_BYTES`）放开 mTLS 校验（`location =` 块内跳过 `$ssl_client_verify != SUCCESS` 的 403 拦截，仍保留限速；不需要对应接入时可按需注释删去），仅凭 `Authorization: Bearer <令牌>` 由看板鉴权（`/api/agent/*` 绑定单台 `host_id` 受限令牌），确保客户端私钥始终不离开本机；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
+   - **可选：海外边缘反代 / Cloudflare Tunnel（仅放行临时实例与出站 Agent 精确路径，#427、#863）**：当海外临时实例（如 Colab）直连国内 TX 公网入口存在跨境丢包或连接超时时，可另配一个海外 443 边缘反代或 Cloudflare Tunnel 指向看板公网入口（回源 `http://127.0.0.1:LABMON_PORT`），并在客户端传入多 `--url`（或逗号分隔 `LABMON_URL`）实现“边缘入口优先、原公网入口兜底”的主备自动回退。配置时必须严守以下安全边界，**绝不扩大看板管理面暴露**：
+     1. **精准路径白名单，其余一律拦截**：边缘入口只放行推模式 `/api/ephemeral/push`、`/api/ephemeral/colab`、`/api/client/ephemeral.py` 与统一 worker 模式 `/api/ephemeral/register`、`/api/agent/sync`、`/api/agent/poll`、`/api/agent/ack`、`/api/agent/bundle`（带前缀时为 `/<前缀>/...` 精确匹配），其余一切路径（网页 `/`、登录 `/api/login`、设口令 `/api/setup`、平台操作 `/fleet/*`、管理/部署 `/api/admin/*`、`/api/worker/*` 等）必须在边缘层直接返回 `404` 或 `403`，禁止透传到看板；
+     2. **不削弱鉴权与 Host 校验**：上述精确路径仍由看板服务端强制校验 `Authorization: Bearer <令牌>`（`project`/`read` 或绑定单台 `host_id` 的 `agent` 作用域）与 `[server].public_hosts`（需将边缘域名加入 `public_hosts`，或由反代改写 `Host` 头为已登记的公网主机名），并保留速率限制；同样绝不将 mTLS 客户端私钥上传到临时实例。
      3. **Cloudflare Tunnel `ingress` 脱敏示例**（`cloudflared` 跑在看板常驻机，回源本机公网回环端口；无需路径前缀或配合反代剥离前缀均可）：
         ```yaml
         ingress:
           - hostname: edge.example.com
-            path: ^/api/ephemeral/(push|colab)$
+            path: ^/api/ephemeral/(push|colab|register)$
+            service: http://127.0.0.1:LABMON_PORT
+          - hostname: edge.example.com
+            path: ^/api/agent/(sync|poll|ack|bundle)$
             service: http://127.0.0.1:LABMON_PORT
           - hostname: edge.example.com
             path: ^/api/client/ephemeral\.py$
             service: http://127.0.0.1:LABMON_PORT
           - service: http_status:404
         ```
-     4. **向实验会话自动下发边缘入口（#435）**：在看板主机清单 `[server]` 增加 `ephemeral_urls = ["https://edge.example.com"]`（合法 `https://` URL 列表，重启看板后生效；该入口只走推模式 3 条路径，**不要**写入客户端 `client.toml` 的 `[[servers]]`）。服务端经 `GET /api/me` 下发该列表后，成员或实验会话执行 `labmon url [project]`（或 `labmon url --json`）即可自动拿到按「边缘入口在前、原公网入口在后」拼接好的 Colab `LABMON_URL`。
+     4. **向实验会话自动下发边缘入口（#435）**：在看板主机清单 `[server]` 增加 `ephemeral_urls = ["https://edge.example.com"]`（合法 `https://` URL 列表，重启看板后生效；该入口只走上述受限路径，**不要**写入客户端 `client.toml` 的 `[[servers]]`）。服务端经 `GET /api/me` 下发该列表后，成员或实验会话执行 `labmon url [project]`（或 `labmon url --json`）即可自动拿到按「边缘入口在前、原公网入口在后」拼接好的 Colab `LABMON_URL`。
 4. **fail2ban**（TX）：`tools/tx/fail2ban-labmon.conf` 拆成 filter 与 jail 两个文件（注释里写着放哪），日志路径按 TX 的 nginx 改（jail 里的 `backend = auto` 不能删：Debian/Ubuntu 缺省读 journal）；10 分钟里同一 IP 被拒 10 次封 1 小时。
 5. **看门狗**（TX，要 Python 3.11 起，TX 自带 3.12）：
    ```bash
@@ -216,6 +219,7 @@ dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` �
    systemctl start labmon-watch.service && journalctl -u labmon-watch -n 5     # 立即探一次：应写“正常”
    ```
    每 5 分钟探一次 `/healthz`：连不上、`primary` 为 `false`、最后一次采集超过 15 分钟，持续 15 分钟推一条（哪一种、从几点起），恢复再推一条；异常中途换了种类不重推；推送失败下一轮再推。
+   - **可选：公网 443 TLS 证书临期/过期巡检（#863）**：看门狗默认只探本机明文隧道 `/healthz`，推荐在 `labmon-watch.service` 的 `ExecStart` 中追加 `--tls-target 127.0.0.1:443 --tls-sni <TX 公网域名或公网 IP> [--tls-warn-hours 36] [--tls-ca <CA 公钥>]`（`tools/tx/labmon-watch.service` 已附注释示例）。开启后每轮另用纯标准库 `ssl` + `socket` 对 443 做只读 TLS 握手并解析服务端证书 `notAfter`（不接触私钥或 ACME 签发；`ssl_verify_client optional` 下无需客户端证书）：剩余有效期不足 `--tls-warn-hours`（缺省 36 小时，兼容 6 天短周期 IP 证书）推临期提醒并按同证书 12 小时防刷屏去重，证书已过期或握手/校验失败立即推紧急告警（同类不刷屏），续期并 reload nginx 恢复后推恢复通知；同样尊重 `maint_until` 计划维护静默。未配 `--tls-target` 时保持原行为不变。
    这台还是备用时（`/healthz` 的 `primary` 为 `false`）先不启用定时器：上面 `enable --now` 那句先不跑（手动探一次照样可以，写的是“不是主”），否则 15 分钟后就推“不是主”；当上主那天再 `systemctl enable --now labmon-watch.timer`（#170）。
    改了仓库里的 `labmon-watch.py` 或 `push.py`，重拷这两个文件即可（下一轮就用新的）。
 6. **核对**：dashboard-host 上 `systemctl --user stop labmon-tunnel`，15 分钟后手机收到“连不上”，再 start 收到“已恢复”；先开计划维护（下节）、等看门狗探到再停，就不推。

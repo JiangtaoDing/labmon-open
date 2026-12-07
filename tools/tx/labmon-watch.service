@@ -8,6 +8,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I /opt/labmon-watch/labmon-watch.py --url http://127.0.0.1:LABMON_PORT/healthz --name "DASHBOARD-HOST 看板"
+# 可选：同时对本机 443 发起只读 TLS 证书有效期巡检（推荐在使用 6 天短周期 IP/域名证书时启用；将 TX_HOST 替换为公网域名或公网 IP，--tls-warn-hours 缺省 36 小时）：
+# ExecStart=/usr/bin/python3 -I /opt/labmon-watch/labmon-watch.py --url http://127.0.0.1:LABMON_PORT/healthz --name "DASHBOARD-HOST 看板" --tls-target 127.0.0.1:443 --tls-sni TX_HOST --tls-warn-hours 36
 # 推送配置：与 dashboard-host 上 ~/.config/labmon/notify.toml 同一种写法；放在 /etc/labmon-watch/notify.toml（root、600），由 systemd 交给它（$CREDENTIALS_DIRECTORY）
 LoadCredential=notify.toml:/etc/labmon-watch/notify.toml
 # 状态：/var/lib/labmon-watch/state.json（$STATE_DIRECTORY）

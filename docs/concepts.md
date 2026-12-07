@@ -29,7 +29,7 @@
 | 20 | 服务租约（这台是主还是备用；备用时不做的主动动作都先过它） | `lease.remote_sh`（`overview.fetch`、`overview.lease_part`）、`lease.decide`、`lease.tick`、`lease.release`、`lease.take`、`lease.set_marker`；门 `lease.primary`（`fleet.tick`、`labmon fleet probe`）、`lease.need`（`collect.collect`、`labmon collect`、`workerctl.run_out`、`CHANGE`、`override_each`、`borrow.begin`）；看板的写请求 `serve.Handler._standby`、`lease.flag`（`/healthz`）；页面与快照的 `lease.view`、那句话 `lease.text`（`standbyBar`、overview_js/app.js）；备用时照收的写请求 `serve.standby_ok`、发页面时现填 `serve.live_snapshot` |
 | 21 | 冷备与恢复 | `backup.make`、`backup.make_bytes`、`backup.pull`、`backup.schedule`、`backup.restore`（`labmon backup`、`labmon server restore`、`config.keep_section`、`backup.MINE`；SQLite 热库走 `store.backup_to` / `store.check_db_file` / `store.restore_from` 在线一致备份校验与恢复，跳过 `-wal`/`-shm`/`*.migrated`；打包前先 `store.migrate_all`、已迁进库的旧 JSONL 经 `store.is_legacy_file` 不再进包，旧纯 JSONL 冷备恢复后自动 `store.migrate_all`） |
 | 22 | 看板服务的两个入口绑哪、内网入口的 TLS、各认哪些 `Host`、`Host` 写法的解析、双入口根地址组装与可选推模式边缘入口 | `config.server`（含 `ephemeral_urls`）；`config.host_pair`；本机命令行与部署脚本怎么连内网入口`config.lan_url`（`config.pinned`、`ca`）；`serve.allowed_hosts`、`serve.host_ok`、`serve.tls_wrap`（`Handler.setup`）、`serve.board_urls`（`/api/me`、`/api/users` 与 `_client_dist` 共用） |
-| 23 | 探活；TX 上探它、异常 15 分钟推、恢复再推的看门狗 | `serve.health`；`tools/tx/labmon-watch.py`（`judge`、`step`、`commit`） |
+| 23 | 探活；TX 上探它与可选 443 TLS 证书有效期的看门狗 | `serve.health`；`tools/tx/labmon-watch.py`（`judge`、`step`、`commit`、`probe_tls`、`judge_tls`、`step_tls`、`commit_tls`） |
 | 24 | 服务端写的跳转与链接回看板根的相对地址 | `serve.root_rel`（`serve.login_url`） |
 | 25 | PID 文件；状态目录的 `current`；别的主机放的这台不动 | worker 的 `read_pid`、`read_current`、`drop_current`、`run_elsewhere`（`requests`、`worker add` 调）；探针另读一份 `current`（probe.py） |
 | 26 | overrides.json、events.jsonl 读改写的互斥 | worker 的 `flock`（底层跨平台锁在 `worker.osutil.lock_file` / `unlock_file`） |
@@ -292,8 +292,8 @@
    实现：`backup.make`、`backup.make_bytes`、`backup.pull`、`backup.schedule`、`backup.restore`、`store.backup_to`、`store.check_db_file`、`store.restore_from`、`store.migrate_all`（命令行 `labmon backup`、`labmon server restore`；换回这台的那一段 `config.keep_section`，`backup.MINE`）
 22. **看板服务的两个入口绑哪、内网入口的 TLS、各认哪些 `Host`；`Host` 写法的解析**：看板服务的两个入口绑哪、内网入口的 TLS、各认哪些 `Host`（主机清单的 `[server]`，#165；端口只在命令行）；`Host` 写法的解析（`主机[:端口]`，不带端口按缺省端口）
    实现：`config.server`；`config.host_pair`；本机命令行与部署脚本怎么连内网入口（HTTPS 时只信那张证书）`config.lan_url`（只信一张证书的 TLS 上下文 `config.pinned`，部署脚本远端模式的 `ca` 也用它）；`serve.allowed_hosts`、`serve.host_ok`、`serve.tls_wrap`（握手在 `Handler.setup`）
-23. **探活；TX 上探它、异常 15 分钟推、恢复再推的看门狗**：探活（`GET /healthz`，不要登录，只回 `ok`、`primary`、`last_collect`、`maint_until`）；TX 上探它、异常 15 分钟推、恢复再推的看门狗
-   实现：`serve.health`；`tools/tx/labmon-watch.py`（`judge`、`step`、`commit`）
+23. **探活；TX 上探它与可选 443 TLS 证书有效期的看门狗**：探活（`GET /healthz`，不要登录，只回 `ok`、`primary`、`last_collect`、`maint_until`）；TX 上探它（异常 15 分钟推、恢复再推）与可选 443 TLS 证书临期/过期巡检（临期去重提醒、过期/握手失败立即报、恢复再推，尊重 `maint_until`）
+   实现：`serve.health`；`tools/tx/labmon-watch.py`（`judge`、`step`、`commit`、`probe_tls`、`judge_tls`、`step_tls`、`commit_tls`）
 24. **服务端写的跳转与链接回看板根的相对地址**：服务端写的跳转与链接回看板根的相对地址（反代加了路径前缀也对；页面上的请求与链接同样只写相对地址，`test_pages.test_urls_relative` 扫模板）
    实现：`serve.root_rel`（`serve.login_url` 用它）
 25. **PID 文件；状态目录的 `current`；别的主机放的这台不动**：PID 文件（lock、worker.pid、保活登记；没有或写坏了当作没有）；状态目录的 `current`（一行一个在跑的任务：名称、PID、开始时刻、放行的主机（11-10 起，#88）；并行清单有几行，#147；开跑追加一行、收尾删自己那行；接管、旁观旧 `gpu_queue.sh` 共用）；别的主机放的这台不动（#88）

@@ -427,6 +427,7 @@ def _load_worker_ops(worker_home: Optional[str] = None):
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
 TLS_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
+_ROTATE_HTTP_CODES = (404, 502, 503, 504)  # 多入口下表示网关/路由不可用的 HTTP 状态码，允许轮转其余入口（#863）
 
 
 def _validate_tls_server_name(name: Optional[str]) -> Optional[str]:
@@ -540,15 +541,17 @@ class _HttpClient:
         """本线程最近一次拿到 HTTP 响应（含错误码）的入口；另一线程轮转入口不影响它。"""
         return getattr(self._tl, "base", None)
 
-    def _rotate(self) -> None:
+    def _rotate(self, failed_base: Optional[str] = None) -> None:
+        """轮转至下一个入口；传入 failed_base 时仅当当前指针仍指向该失败入口才推进（避免 Sync/Poll 并发把指针拨回坏入口，#863）。"""
         with self._lock:
             if len(self.urls) > 1:
-                self._idx = (self._idx + 1) % len(self.urls)
+                if failed_base is None or self.urls[self._idx % len(self.urls)] == failed_base:
+                    self._idx = (self._idx + 1) % len(self.urls)
 
     def request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 30.0,
                 base_url: Optional[str] = None) -> Tuple[int, dict]:
         """发送 JSON 请求；sync/ack 大载荷超过 SYNC_GZIP_THRESHOLD 时自动 gzip（遇旧服务端 400/415 自动禁用 gzip 并明文重试一次）；
-        遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。
+        遇 409 standby、网关/路由不可用类状态码（404/502/503/504）或网络错误且有多地址时自动轮转（#863）；遇 401 尝试从 token_file 热重载一次。
         base_url 给出时只发往这个入口、不轮转（增量 sync 只发给确认过基线的那个入口，#572）。"""
         tried = 0
         reloaded = False
@@ -605,15 +608,25 @@ class _HttpClient:
                     reloaded = True
                     tried -= 1
                     continue
-                if e.code == 409 and j.get("standby") and not base_url and len(self.urls) > 1 and tried < len(self.urls):
-                    self._rotate()
-                    continue
+                can_rotate = (
+                    not base_url
+                    and len(self.urls) > 1
+                    and (
+                        e.code in _ROTATE_HTTP_CODES
+                        or (e.code == 409 and j.get("standby"))
+                    )
+                )
+                if can_rotate:
+                    self._rotate(base)
+                    if tried < n_urls:
+                        continue
                 return e.code, j
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e
-                if not base_url and len(self.urls) > 1 and tried < len(self.urls):
-                    self._rotate()
-                    continue
+                if not base_url and len(self.urls) > 1:
+                    self._rotate(base)
+                    if tried < n_urls:
+                        continue
                 raise
         if last_err is not None:
             raise last_err
@@ -1231,8 +1244,12 @@ class LabmonAgent:
             except (urllib.error.URLError, OSError, ValueError):
                 code = 0
             if code != 200:
-                if (code == 0 or (code == 409 and resp.get("standby"))) and self.http.current_url() == self._ack_url:
-                    self.http._rotate()   # 那个入口不可用：全量直接从下一个入口发起，不再先撞它一次
+                if (
+                    code == 0
+                    or code in _ROTATE_HTTP_CODES
+                    or (code == 409 and resp.get("standby"))
+                ):
+                    self.http._rotate(self._ack_url)   # 那个入口不可用：原子 CAS 推进，全量直接从下一个入口发起，不再先撞它一次
                 self._clear_sync_ack()
         if code != 200:
             code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=30.0)

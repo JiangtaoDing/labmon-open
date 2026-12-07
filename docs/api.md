@@ -315,7 +315,7 @@ key = "~/.config/labmon/tx-client.key"
 ```bash
 labmon login                 # 问名字与口令（不回显），建一个 project 令牌存进 client.toml 旁边的 client.token（600）
 labmon login --admin         # 另建 1 小时的 admin 令牌存进 admin.token（不覆盖 client.token）
-labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；服务端配置了 ephemeral_urls 时自动拼接输出 Colab LABMON_URL（连不上静默降级离线可用，#435）
+labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；合并服务端 ephemeral_urls、本地公网入口与 board_urls.public 拼出 Colab LABMON_URL（board_urls.public_exact 为假且本地已有同主机带路径前缀公网入口时不拼残缺地址；连不上静默降级离线可用，#435、#851、#863）
 ```
 
 - 用哪个令牌：环境变量 `LABMON_TOKEN` › 要管理员的命令（与 `labmon project push --admin`）先用 `admin.token` › `client.token`。令牌只放在 `Authorization` 头里。
