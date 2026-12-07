@@ -724,9 +724,85 @@ def scope_info() -> dict:
     return {s: [SCOPES[s], SCOPE_HELP[s]] for s in SCOPES}
 
 
+def is_lab_ssh_host(h: dict | None, *, pool_map: dict | None = None) -> bool:
+    """主机是否为活跃实验室 SSH 主机（配置态与 overview._host_entry() 快照态严格等价的唯一判定，#861）：
+    仅放行未归还、非借用、SSH 通道且归属 public 或自动接入组员机（source == 'member'）的主机；
+    排除个人电脑/个人独立机（personal / owner_shared）、借用机、出站 Agent 机与临时机。
+    配置态另有 ssh 键时，同步核验远端非回环 SSH 地址（share_host）。"""
+    if not h or h.get("returned") or h.get("borrow"):
+        return False
+    if "ssh" in h and not share_host(h):
+        return False
+    hcaps = CP.caps_of_entry(h) if isinstance(h.get("caps"), dict) else CP.host_caps(h, pool_map=pool_map)
+    return hcaps.link == "ssh" and (hcaps.tenancy == "public" or hcaps.source == "member")
+
+
+def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_map: dict | None = None) -> list[dict]:
+    """返回当前登录用户 who 有权使用的活跃实验室 SSH 主机轻量列表（唯一实现，#861）：
+    - 仅放行通过 is_lab_ssh_host 门禁且具有有效非回环远端 SSH 地址的活跃主机；
+    - 管理员可见全部活跃公共实验室 SSH 主机及本人持有的组员自动接入主机（不含他人组员机）；
+    - 普通用户仅可见所属共有算力池主机、已显式分配给本人的公共主机（host_users）及本人持有的组员自动接入主机；
+    - 不泄露无权池名、他人 member_owner 或任何私钥路径/凭据。"""
+    from . import pool as PO
+    hs = user_hosts() if hosts is None else hosts
+    pm = pools() if pool_map is None else pool_map
+    who_low = who.name.lower()
+    is_admin = who.role == "admin"
+    u_pools = PO.user_pools(who, pm)
+    u_pool_ids = set(u_pools)
+    pool_host_ids = {
+        str(hid)
+        for pcfg in u_pools.values()
+        for hid in (pcfg.get("hosts") or [])
+        if str(hid)
+    }
+    out = []
+    for h in hs:
+        hid = str(h.get("id") or "")
+        ssh_str = str(h.get("ssh") or "").strip()
+        if not hid or not ssh_str or not is_lab_ssh_host(h, pool_map=pm):
+            continue
+        hcaps = CP.host_caps(h, pool_map=pm)
+        if hcaps.source == "member":
+            if member_owner(h) != who_low:
+                continue
+            tier, tag, visible_pool = 1, "可用主机", None
+        else:
+            in_pool = hid in pool_host_ids or bool(hcaps.pool and hcaps.pool in u_pool_ids)
+            assigned = who_low in host_users(h)
+            if not is_admin and not in_pool and not assigned:
+                continue
+            visible_pool = hcaps.pool if (is_admin or (hcaps.pool and hcaps.pool in u_pool_ids)) else None
+            if in_pool:
+                tier, tag = 0, "所属算力池"
+            elif assigned:
+                tier, tag = 1, "可用主机"
+            elif hcaps.home[0] == "shared":
+                tier, tag = 2, "实验室主机"
+            else:
+                tier, tag = 3, "SSH 主机"
+        try:
+            port = int(h.get("port") or 22)
+        except (TypeError, ValueError):
+            port = 22
+        if not (1 <= port <= 65535):
+            port = 22
+        out.append({
+            "id": hid,
+            "label": str(h.get("label") or hid),
+            "ssh": ssh_str,
+            "port": port,
+            "pool": visible_pool,
+            "tier": tier,
+            "tag": tag,
+        })
+    out.sort(key=lambda x: (x["tier"], x["id"]))
+    return out
+
+
 def me(who: Ident, entry: str) -> dict:
     """GET /api/me 与页面上的 ME（看板服务发页面时填进去）：谁、角色、实际作用域、从哪个入口来、能不能做平台操作（ops）与项目的写操作（write）；
-    浏览器会话另给自己的会话与令牌（「我的账号」页）。"""
+    浏览器会话另给自己的会话与令牌（「我的账号」页），并附权限过滤后的活跃实验室 SSH 入口 ssh_hosts（#861）。"""
     d = _read()
     u = d["users"].get(who.name) or {}
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
@@ -738,8 +814,10 @@ def me(who: Ident, entry: str) -> dict:
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)
     from .pool import member, user_pools             # pool 在顶层 import 本模块
     from . import queuectl as QCTL
+    pm: dict[str, dict] = {}
     try:
-        u_pools = user_pools(who)
+        pm = pools()
+        u_pools = user_pools(who, pm)
         my_pools = [p["host_id"] for p in u_pools.values() if p.get("hosts")]
         out["pools"] = my_pools
         out["pool_info"] = [
@@ -750,11 +828,15 @@ def me(who: Ident, entry: str) -> dict:
             }
             for p in u_pools.values()
         ]
-        out["pool_member"] = member(who) if who.role == "admin" else bool(my_pools)
+        out["pool_member"] = member(who, pool_map=pm) if who.role == "admin" else bool(my_pools)
     except ConfigError:
         out["pools"] = []
         out["pool_info"] = []
         out["pool_member"] = who.role == "admin"
+    try:
+        out["ssh_hosts"] = accessible_ssh_hosts(who, pool_map=pm)
+    except ConfigError:
+        out["ssh_hosts"] = []
     if out["account"]:
         out["sessions"] = sorted(({**_sess_view(k, r), "this": k == who.key} for k, r in d["sessions"].items() if r.get("user") == who.name),
                                  key=lambda x: -(x["seen"] or 0))
@@ -1241,30 +1323,8 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         }
         for pid, pcfg in pm.items()
     }
-    ssh_hosts = []
-    for h in hs:
-        hid = str(h.get("id") or "")
-        ssh_str = str(h.get("ssh") or "").strip()
-        if not hid or not ssh_str or h.get("returned") or h.get("borrow") or is_personal_host(h):
-            continue
-        hcaps = CP.host_caps(h, pool_map=pm)
-        if hcaps.link != "ssh" or hcaps.tenancy in ("personal", "owner_shared", "borrowed", "ephemeral"):
-            continue
-        try:
-            port = int(h.get("port") or 22)
-        except (TypeError, ValueError):
-            port = 22
-        ssh_hosts.append({
-            "id": hid,
-            "label": str(h.get("label") or hid),
-            "ssh": ssh_str,
-            "port": port,
-            "pool": hcaps.pool,
-            "member_owner": member_owner(h) if hcaps.source == "member" else None,
-            "shared": hcaps.home[0] == "shared",
-        })
     result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick,
-              "pools": pool_summary, "ssh_hosts": ssh_hosts}
+              "pools": pool_summary}
     if directory:
         from . import fleet as F
         roster = set(F.registered_people())

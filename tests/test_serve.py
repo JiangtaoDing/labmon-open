@@ -6825,8 +6825,9 @@ class UiVersionHeader559Test(unittest.TestCase):
                 self.assertIn("pool_holds", snap["hosts"][0]["status"])
 
     def test_onboard_guide_dual_urls_and_users_summary(self):
-        """#822 真实上游集成断言：serve.board_urls、/api/me 双入口防串缓存（双序）及 /api/users 的 board/pools/ssh_hosts/root_prefixes。"""
+        """#822/#861 真实上游集成断言：serve.board_urls、/api/me 双入口与按权限严格过滤的 ssh_hosts（防串缓存/未登录 401/配置态与快照态分类等价）、以及 /api/users 删旧 ssh_hosts 后保留 board/pools/root_prefixes。"""
         from labmon import fleetboot as FB
+        from labmon import overview as OV
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
             "LABMON_STATE": td + "/state",
             "LABMON_HOSTS": td + "/hosts.toml",
@@ -6842,13 +6843,19 @@ class UiVersionHeader559Test(unittest.TestCase):
                 'public_hosts = ["board.example"]\n'
                 f'ca_cert = "{ca_path.as_posix()}"\n\n'
                 '[[hosts]]\nid = "srv-p1"\nlabel = "池机 1"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\n\n'
+                '[[hosts]]\nid = "srv-open-pool"\nlabel = "开放池单配机"\nssh = "root@192.0.2.12"\nport = 15156\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n\n'
+                '[[hosts]]\nid = "srv-other"\nlabel = "未分配公用机"\nssh = "root@192.0.2.13"\nport = 15157\nworker_home = "/data/share/labmon"\n\n'
                 '[[hosts]]\nid = "srv-pub"\nlabel = "公用独立机"\nssh = "ubuntu@192.0.2.20"\nport = 22\nstandalone = true\ndata_root = "/opt/work"\nusers = ["amy"]\nuser_root_prefix = "/opt/work/u/{user_lower}"\n\n'
+                '[[hosts]]\nid = "srv-member-amy"\nlabel = "成员自有机"\nssh = "root@192.0.2.25"\nport = 15158\nworker_home = "/data/share/labmon"\nmember_auto = true\nmember_account = "amy"\n\n'
                 '[[hosts]]\nid = "srv-priv"\nlabel = "他人私有机"\nssh = "alice@192.0.2.30"\nport = 22\nstandalone = true\nowner = "amy"\n\n'
+                '[[hosts]]\nid = "srv-shared-priv"\nlabel = "共享个人机"\nssh = "alice@192.0.2.31"\nport = 22\nstandalone = true\nowner = "amy"\nusers = ["bob"]\n\n'
                 '[[hosts]]\nid = "srv-agent"\nlabel = "出站机"\ntransport = "agent"\nstandalone = true\n\n'
                 '[[hosts]]\nid = "srv-ret"\nlabel = "已归还"\nssh = "root@192.0.2.40"\nport = 22\nworker_home = "/data/share/labmon"\nreturned = 1700000000\n\n'
                 '[[hosts]]\nid = "srv-borrow"\nlabel = "借用机"\nssh = "root@192.0.2.41"\nport = 15159\nworker_home = "/data/share/labmon"\n[hosts.borrow]\nholder = "OWNER"\nsince = 1700000000\nuntil = 1700086400\n\n'
                 '[[hosts]]\nid = "srv-local"\nlabel = "看板本机"\nssh = ""\n\n'
-                '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n',
+                '[[hosts]]\nid = "srv-loop"\nlabel = "回环 SSH"\nssh = "root@127.0.0.1"\nport = 22\n\n'
+                '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n\n'
+                '[pools.secret_pool]\nlabel = "内部池"\nhosts = ["srv-open-pool"]\nmembers = []\nexclusive = false\n',
                 encoding="utf-8",
             )
             # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置 / 显式 public_url 含子路径前缀）
@@ -6860,12 +6867,30 @@ class UiVersionHeader559Test(unittest.TestCase):
             self.assertEqual(u_exact, {"lan": "https://192.0.2.10:8443", "public": "https://board.example.com/prefix", "public_exact": True, "has_ca": True})
             self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "public_exact": False, "has_ca": False})
 
+            # 1b. 真实上游配置态与 overview._host_entry() 快照态实验室 SSH 主机分类 100% 等价
+            pm = K.pools()
+            for raw_h in K.user_hosts():
+                if raw_h["id"] in ("srv-local", "srv-loop"):
+                    self.assertFalse(U.is_lab_ssh_host(raw_h, pool_map=pm), f"{raw_h['id']} 本机/回环应排除")
+                    continue
+                entry = OV._host_entry(raw_h, None, None, False, None, d, 1700000000.0, pool_map=pm)
+                if raw_h.get("returned"):
+                    entry["returned"] = raw_h["returned"]
+                self.assertEqual(
+                    U.is_lab_ssh_host(raw_h, pool_map=pm),
+                    U.is_lab_ssh_host(entry),
+                    f"{raw_h['id']} 配置态与快照态 is_lab_ssh_host 判定应严格一致",
+                )
+
             FB.set_person("BOSS", create=True, roster_only=True)
             U.add("boss", "admin", "test", person="BOSS")
             boss_sid, _ = U.setup("boss", U.reset("boss", "test", self_ok=True), "boss-secret-pw", "lan")
             FB.set_person("AMY", create=True, roster_only=True)
             U.add("amy", "user", "test", person="AMY")
             amy_sid, _ = U.setup("amy", U.reset("amy", "test"), "amy-secret-pw", "lan")
+            FB.set_person("BOB", create=True, roster_only=True)
+            U.add("bob", "user", "test", person="BOB")
+            bob_sid, _ = U.setup("bob", U.reset("bob", "test"), "bob-secret-pw", "lan")
 
             srv = Server(("127.0.0.1", 0), [], conf={"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"]})
             pub = Listener(("127.0.0.1", 0), srv, ["board.example"])
@@ -6874,7 +6899,14 @@ class UiVersionHeader559Test(unittest.TestCase):
             lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
             pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
             try:
-                # 2. /api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），含 board_urls 与 has_ca，零串缓存
+                # 2. 未登录访问 /api/me 回 401 且零泄露
+                st_unauth, _, bd_unauth = self._req(lan_base, "/api/me")
+                self.assertEqual(st_unauth, 401)
+                unauth_txt = bd_unauth.decode("utf-8", "replace")
+                for secret_tok in ("srv-p1", "192.0.2.11", "srv-pub", "ssh_hosts"):
+                    self.assertNotIn(secret_tok, unauth_txt)
+
+                # 3. /api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），验证 board_urls、has_ca 与权限严格隔离的 ssh_hosts
                 for first_sid, second_sid in ((boss_sid, amy_sid), (amy_sid, boss_sid)):
                     s1, _, b1 = self._req(lan_base, "/api/me", cookie=first_sid)
                     s2, _, b2 = self._req(lan_base, "/api/me", cookie=second_sid)
@@ -6887,23 +6919,38 @@ class UiVersionHeader559Test(unittest.TestCase):
                         self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False})
                         self.assertTrue(m["has_ca"])
                         self.assertNotIn(str(ca_path), json.dumps(m))
+                        for row in m["ssh_hosts"]:
+                            self.assertEqual(set(row.keys()), {"id", "label", "ssh", "port", "pool", "tier", "tag"})
 
-                # 3. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）、ssh_hosts（排除私有机/Agent/归还/本机）与展开后的 root_prefixes
+                    # 管理员可见全部活跃公共实验室 SSH 主机，绝不含他人 member_auto / 个人机 / 共享个人机 / Agent / 归还 / 借用 / 本机 / 回环
+                    boss_ids = [h["id"] for h in by_name["boss"]["ssh_hosts"]]
+                    self.assertEqual(boss_ids, ["srv-open-pool", "srv-p1", "srv-other", "srv-pub"])
+                    for bad_id in ("srv-member-amy", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
+                        self.assertNotIn(bad_id, boss_ids, f"管理员 ssh_hosts 绝不可包含 {bad_id}")
+
+                    # 普通用户 amy 仅见所属池 + 已分配公共机 + 本人 member_auto，绝不含未分配公共机/私有机/他人机，且不泄露无权池名 secret_pool
+                    amy_rows = {h["id"]: h for h in by_name["amy"]["ssh_hosts"]}
+                    self.assertEqual([h["id"] for h in by_name["amy"]["ssh_hosts"]], ["srv-p1", "srv-member-amy", "srv-open-pool", "srv-pub"])
+                    self.assertEqual((amy_rows["srv-p1"]["ssh"], amy_rows["srv-p1"]["port"], amy_rows["srv-p1"]["pool"], amy_rows["srv-p1"]["tier"], amy_rows["srv-p1"]["tag"]),
+                                     ("root@192.0.2.11", 15155, "gpu", 0, "所属算力池"))
+                    self.assertIsNone(amy_rows["srv-open-pool"]["pool"], "普通用户绝不可通过 ssh_hosts 获知无权所属的池名")
+                    self.assertEqual(amy_rows["srv-member-amy"]["tag"], "可用主机")
+                    for bad_id in ("srv-other", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
+                        self.assertNotIn(bad_id, amy_rows, f"普通用户 amy ssh_hosts 绝不可包含 {bad_id}")
+
+                # 无实验室 SSH 权限的普通用户 bob（即使被共享了个人机 srv-shared-priv）返回空列表
+                st_bob, _, bd_bob = self._req(lan_base, "/api/me", cookie=bob_sid)
+                self.assertEqual(st_bob, 200)
+                self.assertEqual(json.loads(bd_bob)["ssh_hosts"], [])
+
+                # 4. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）与展开后的 root_prefixes，且旧 ssh_hosts 已同提交删净
                 st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
                 self.assertEqual(st_u, 200)
                 data = json.loads(bd_u)
                 self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": True})
                 self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
                 self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
-                ssh_ids = [h["id"] for h in data["ssh_hosts"]]
-                self.assertEqual(ssh_ids, ["srv-p1", "srv-pub"])
-                self.assertNotIn("srv-priv", ssh_ids, "他人个人私有机绝不可出现在公共 ssh_hosts 候选里")
-                self.assertNotIn("srv-agent", ssh_ids, "出站 Agent 主机不可出现在 ssh_hosts")
-                self.assertNotIn("srv-ret", ssh_ids, "已归还主机不可出现在 ssh_hosts")
-                self.assertNotIn("srv-borrow", ssh_ids, "借用中主机不可出现在 ssh_hosts")
-                self.assertNotIn("srv-local", ssh_ids, "无 ssh 地址的本机不可出现在 ssh_hosts")
-                p1_row = next(h for h in data["ssh_hosts"] if h["id"] == "srv-p1")
-                self.assertEqual((p1_row["ssh"], p1_row["port"], p1_row["pool"], p1_row["shared"]), ("root@192.0.2.11", 15155, "gpu", True))
+                self.assertNotIn("ssh_hosts", data, "#861 管理员端移除 SSH 下拉后 /api/users 不应保留死字段 ssh_hosts")
                 amy_row = next(u for u in data["users"] if u["name"] == "amy")
                 boss_row = next(u for u in data["users"] if u["name"] == "boss")
                 self.assertEqual(boss_row["root_prefixes"], [])
@@ -6912,7 +6959,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                     [("pool:gpu", "/data/share/amy"), ("srv-pub", "/opt/work/u/amy")],
                 )
 
-                # 4. 权限边界：普通用户 403，公网管理员 404
+                # 5. 权限边界：普通用户 403，公网管理员 404
                 st_forb, _, _ = self._req(lan_base, "/api/users", cookie=amy_sid)
                 self.assertEqual(st_forb, 403)
                 st_pub, _, _ = self._req(pub_base, "/api/users", cookie=boss_sid)

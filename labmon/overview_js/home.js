@@ -727,7 +727,8 @@ const showHomeOnboard = () => homeOnboardState().show;
 function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   const M = (typeof ACC !== "undefined" && ACC.me) || ME;
   const urls = guideBoardUrls(null, {me: M});
-  const setupPrompt = aiOnboardPrompt(urls.primary, M?.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
+  const prefSsh = mySshHosts(M).preferred;
+  const setupPrompt = aiOnboardPrompt(urls.primary, M?.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl, sshHost: prefSsh});
   const projPrompt = aiOnboardPrompt(urls.primary, M?.entry, {kind: "project", hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
   const step1Ok = !noHost && !(!myHosts().length && poolAllReturned);
   const tokN = Array.isArray(M?.tokens) ? M.tokens.length : 0;
@@ -791,7 +792,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   // 步骤 4：首个项目已登记
   const s4Desc = step4Ok
     ? `已登记 ${projN} 个项目。`
-    : `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验（如使用实验室 SSH 服务器，再按 AI 提示确认 SSH 登录）。`;
+    : `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验（如使用实验室 SSH 服务器，AI 会顺带帮你配好本机 SSH）。`;
   const s4Acts = step4Ok
     ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
     : `<button type="button" class="btn ${step2Ok ? "pri " : ""}mini-btn" data-copy="${esc(step2Ok ? projPrompt : setupPrompt)}">复制给 AI 开始上手</button>${step2Ok ? `<a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>` : ""}`;

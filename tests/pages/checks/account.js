@@ -208,7 +208,6 @@ module.exports = function register(ctx) {
       const exactGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "${pub852}", public_exact: true, has_ca: true}})`);
       has(exactGuide, `${lan852}/login?setup&name=amy`);
       has(exactGuide, `${pub852}/login?setup&name=amy`);
-      has(exactGuide, dualStr);
       ok(!exactGuide.includes("如管理员另告知公网路径前缀"), "配置了精确 public_url 时不应再提示口头补充公网路径前缀");
       const fallbackGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "https://board.example.com", public_exact: false, has_ca: true}})`);
       has(fallbackGuide, "如管理员另告知公网路径前缀，请补在域名后", "未配置 public_url 仅回退 public_hosts 时应保留路径前缀提示");
@@ -267,14 +266,14 @@ module.exports = function register(ctx) {
     const lanPrompt = run(U, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan")');
     has(lanPrompt, "本地 CA 公钥证书");
     ok(!prompt.includes("本地 CA 公钥证书"), "公网入口上手指令不应提本地 CA 证书");
-    // #655 首页、接入指引、帮助「快速上手」的上手说法同出 ONBOARD 一处，且不写内部细节
+    // #655/#861 首页、接入指引、帮助「快速上手」的上手说法同出 ONBOARD 一处，且不写内部细节
     const ob = run(U, "[ONBOARD.ssh, ...ONBOARD.ai, ONBOARD.never]");
     const qs = JSON.stringify(run(U, 'HELP_SECTIONS.find(s => s.id === "quickstart")'));
     const g655 = run(U, 'setupGuideText("amy", "https://board.example/")');
     for (const x of ob) {
       ok(qs.includes(x), "帮助快速上手没取 ONBOARD：" + x);
-      ok(g655.includes(x), "接入指引没取 ONBOARD：" + x);
     }
+    ok(g655.includes(run(U, "ONBOARD.never")), "精简接入指引应复用 ONBOARD.never");
     ok(qs.includes(run(U, "ONBOARD.account")) && qs.includes(run(U, "ONBOARD.hosts")), "帮助快速上手缺要向管理员拿的账号或主机");
     has(h, run(U, "esc(ONBOARD.never)"));
     for (const inner of ["入口机", "pool[:", "共享盘"]) ok(!qs.includes(inner), "帮助快速上手不应写内部细节：" + inner);
@@ -1369,7 +1368,7 @@ module.exports = function register(ctx) {
     const secretBlock = codeDrw.match(/<div class="secret"[\s\S]*?<\/div><\/div>/)?.[0] || "";
     ok((secretBlock.match(/<button\b/g) || []).length === 3, "设置码面板应保持 3 按钮精简");
     const guide = run(A, 'setupGuideText("amy", "https://board.example/pfx/")');
-    has(guide, "https://board.example/pfx"); has(guide, "用设置码激活"); has(guide, "不是登录口令"); has(guide, "不发给 AI"); has(guide, "上传代码用的 SSH 登录"); has(guide, "复制给 AI 的上手指令");
+    has(guide, "https://board.example/pfx"); has(guide, "用设置码激活"); has(guide, "不是登录口令"); has(guide, "不贴给 AI"); has(guide, "复制给 AI 开始上手"); has(guide, "文件路径");
     ok(!guide.includes("入口机") && !guide.includes("共享盘"), "接入指引不应写内部细节");
     ok(!guide.includes("SECRET-CODE-9999"), "接入指引不应包含设置码原文");
 
@@ -1500,8 +1499,6 @@ module.exports = function register(ctx) {
     has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目"); has(projP, qaHint);
     const setupP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "setup"})');
     has(setupP, qaHint);
-    const guideP = run(A, 'setupGuideText("amy", "https://board.example/")');
-    has(guideP, qaHint);
 
     // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认个人电脑，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
     const extNew = drw(A, "#/ext/new");
@@ -1602,7 +1599,7 @@ module.exports = function register(ctx) {
     ok(!hRo.includes("接入主机") && !sdRo.includes("#/ext/new"), "只读普通用户不应显示「接入主机」按钮");
   });
 
-  t("auth", "接入指引全面升级：双入口 URL、直达 /login?setup&name=、login.html 改登录名、SSH 自动预选与跨平台配置、常驻入口（#822）", () => {
+  t("auth", "接入指引瘦身与登录后 AI 交互式配本机 SSH（#822、#861）", () => {
     // 1. login.html：?setup&name=amy 自动切设口令并预填登录名、表单标签与空校验改「登录名」
     const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "", pw_min: 8, lock_min: 15, fails: 5},
       {filename: "login.js", path: "/login", search: "?setup&name=amy", hash: ""});
@@ -1615,21 +1612,19 @@ module.exports = function register(ctx) {
     fire(L, "submit", {closest: () => null});
     ok(el(L, "msg").textContent === "要填登录名", "空提交应提示「要填登录名」，实际：" + el(L, "msg").textContent);
 
-    // 2. setupGuideText：双入口 URL、直达 /login?setup&name=、分配池/目录围栏、跨平台私钥设权、Windows 禁写 ControlMaster、清 HostKey 与现成 AI 提示词
+    // 2. 管理员侧精简接入指引（~10 行）：无 SSH 下拉、不含大段 SSH 命令和内嵌 AI 提示词、常驻入口与设置码面板均不含设置码与私钥
     const snap = JSON.parse(JSON.stringify(OVUP));
     snap.hosts = [
       {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-p1", label: "池机 1", pool_id: "gpu", worker_up: true, error: null},
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-p2", label: "池机 2", pool_id: "gpu", worker_up: false, error: "offline"},
       {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-pub", label: "公用机", worker_up: true, error: null},
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-other", label: "他人机", worker_up: true, error: null},
     ];
     snap.fleet = {...(snap.fleet || {}), mine: [], servers: []};
-    const L822 = {
+    const L861 = {
       ...USERS,
       board: {lan: "https://192.0.2.10:8443", public: "https://board.example", has_ca: true},
-      pools: {gpu: {id: "gpu", host_id: "pool:gpu", label: "GPU 池", hosts: ["srv-p1"]}},
-      ssh_hosts: [
-        {id: "srv-pub", label: "公用机", ssh: "ubuntu@192.0.2.20", port: 22, pool: null, member_owner: null, shared: true},
-        {id: "srv-p1", label: "池机 1", ssh: "root@192.0.2.11", port: 15155, pool: "gpu", member_owner: null, shared: true},
-      ],
+      pools: {gpu: {id: "gpu", host_id: "pool:gpu", label: "GPU 池", hosts: ["srv-p1", "srv-p2"]}},
       users: USERS.users.map(u => u.name === "amy" ? {
         ...u,
         hosts: ["srv-pub"],
@@ -1639,120 +1634,136 @@ module.exports = function register(ctx) {
       } : u),
     };
     const A = accCtx(snap, ADMIN_ME, "#/people/OWNER/account");
-    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(L822)};`);
+    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(L861)};`);
 
-    // 成员抽屉常驻「接入指引」区：自动从所属共有池预选 srv-p1（即使 ssh_hosts 里 srv-pub 在前），不含一次性设置码
-    const drwHtml = page(A, "#/people/OWNER/account"); clean(drwHtml, "#822 成员抽屉常驻接入指引");
+    const drwHtml = page(A, "#/people/OWNER/account"); clean(drwHtml, "#861 管理员成员抽屉精简接入指引");
     has(drwHtml, "<b>接入指引</b>");
-    has(drwHtml, 'data-guide-ssh="amy"');
-    has(drwHtml, '<option value="srv-p1" selected>');
-    has(drwHtml, "不附 SSH 入口");
     has(drwHtml, "预览接入指引全文（不含设置码与私钥）");
     has(drwHtml, "复制接入指引");
-    ok(!drwHtml.includes("SECRET-CODE-822"), "未生成设置码时常驻接入指引绝不应含任何设置码");
+    ok(!drwHtml.includes("data-guide-ssh"), "管理员端应彻底移除多余的 SSH 入口下拉");
+    ok(!drwHtml.includes("SECRET-CODE-861"), "未生成设置码时常驻接入指引绝不应含任何设置码");
+    ok(run(A, 'typeof guideSshCandidates === "undefined" && typeof setupGuideSshSelect === "undefined" && !("guideHost" in ACC)'),
+      "旧管理员 SSH 下拉函数与状态应已彻底清理");
 
-    const amyU = L822.users.find(x => x.name === "amy");
-    const picked = run(A, `guideSelectedSsh("amy", ${JSON.stringify(amyU)}, ACC.users)`);
-    ok(picked.selectedId === "srv-p1", "应优先从所属共有池自动预选 srv-p1，实际：" + picked.selectedId);
-
-    const fullGuide = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyU)}, listing: ACC.users, sshHost: ${JSON.stringify(picked.selected)}, board: ACC.users.board})`);
+    const amyU = L861.users.find(x => x.name === "amy");
+    const shortGuide = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyU)}, listing: ACC.users, board: ACC.users.board})`);
+    const lineCount = shortGuide.split("\n").length;
+    ok(lineCount <= 12, `管理员精简接入指引应控制在 ~10 行以内，实际 ${lineCount} 行`);
     for (const kw of [
+      "登录名：amy",
       "https://192.0.2.10:8443/login?setup&name=amy",
       "https://board.example/login?setup&name=amy",
       "自签 HTTPS 安全警告",
+      "不是登录口令",
       "GPU 池（pool:gpu）",
       "srv-pub",
       "/data/share/amy/",
-      "私钥由管理员私下另发",
-      "chmod 600 ~/.ssh/lab_srv-p1",
-      'icacls "$env:USERPROFILE\\.ssh\\lab_srv-p1" /inheritance:r /grant:r "$($env:USERNAME):(R)"',
-      "Host srv-p1",
-      "HostName 192.0.2.11",
-      "Port 15155",
-      "User root",
-      "ControlMaster auto",
-      "ControlPersist 15m",
-      "Windows 严禁写 ControlMaster",
-      'ssh srv-p1 "echo ok"',
-      'ssh-keygen -R "[192.0.2.11]:15155"',
-      "请帮我在这台电脑上安装 labmon",
-      "不发给 AI",
+      "复制给 AI 开始上手",
+      "配置本机 SSH",
+      "不贴给 AI",
+      "文件路径",
     ]) {
-      ok(fullGuide.includes(kw), "#822 接入指引缺少关键内容：" + kw);
+      ok(shortGuide.includes(kw), "#861 精简接入指引缺少关键内容：" + kw);
     }
-    // 严守 Windows SSH config 块内不含 ControlMaster 实际配置行、不含私钥或设置码、不含内部词
-    const winSection = fullGuide.split("原生 Windows（%USERPROFILE%")[1].split("首次连通测试")[0];
-    const winConfigLines = winSection.split("\n").slice(1).join("\n");
-    ok(!winConfigLines.includes("ControlMaster"), "Windows SSH config 片段内严禁出现 ControlMaster 配置行");
-    for (const forbidden of ["BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘", "SECRET-CODE-822"]) {
-      ok(!fullGuide.includes(forbidden), "#822 接入指引不应包含敏感或内部字样：" + forbidden);
+    for (const removed of ["chmod 600", "icacls", "ControlMaster", "ssh-keygen -R", "请帮我在这台电脑上安装 labmon", "BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘"]) {
+      ok(!shortGuide.includes(removed), "#861 精简接入指引不应再包含大段 SSH 命令、内嵌 AI 提示词或敏感/内部词：" + removed);
     }
 
-    // 3. 22 端口主机清 HostKey 不加方括号，且通过 change 事件在下拉切换时同步更新常驻区与设置码面板
-    run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-822"}');
-    const withCode = page(A, "#/people/OWNER/account"); clean(withCode, "#822 设置码面板 + 常驻区并存");
-    has(withCode, "SECRET-CODE-822");
-    ok((withCode.match(/data-guide-ssh="amy"/g) || []).length === 2, "设置码面板与常驻区应共用同一 SSH 入口状态");
-    // 常驻区的预览全文中绝不含设置码原文
+    run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-861"}');
+    const withCode = page(A, "#/people/OWNER/account"); clean(withCode, "#861 设置码面板 + 常驻区并存");
+    has(withCode, "SECRET-CODE-861");
+    ok(!withCode.includes("data-guide-ssh"), "设置码面板同样不应渲染旧 SSH 入口下拉");
     const previewHtml = withCode.split('class="dfold guide-preview"')[1].split("</details>")[0];
-    ok(!previewHtml.includes("SECRET-CODE-822"), "成员抽屉常驻接入指引绝不可包含一次性设置码原文");
+    ok(!previewHtml.includes("SECRET-CODE-861"), "成员抽屉常驻接入指引绝不可包含一次性设置码原文");
 
-    fire(A, "change", {dataset: {guideSsh: "amy"}, value: "srv-pub"});
-    const afterSwitch = el(A, "drwp").innerHTML;
-    has(afterSwitch, '<option value="srv-pub" selected>');
-    has(afterSwitch, 'ssh-keygen -R &quot;192.0.2.20&quot;', "22 端口主机清 HostKey 不应带方括号");
-
-    // 切为「不附 SSH 入口」：保留 ONBOARD.ssh，不生成私钥权限与 ~/.ssh/config 片段
-    fire(A, "change", {dataset: {guideSsh: "amy"}, value: ""});
-    const noSshGuide = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyU)}, listing: ACC.users, sshHost: null, board: ACC.users.board})`);
-    has(noSshGuide, run(A, "ONBOARD.ssh"));
-    ok(!noSshGuide.includes("chmod 600") && !noSshGuide.includes("icacls"), "选「不附 SSH 入口」时不应输出 SSH 私钥配置步骤");
-
-    // 4. 无任何活跃实验室 SSH 主机时默认不附 SSH 入口且不渲染空下拉；
-    //    即使 D.fleet 中存在借用中（含 borrow.returned）、已归还（L.hosts/D.hosts returned）或他人持有的组内服务器，也不得回填为候选（#822 Codex P2）
-    const fleetEdgeSnap = {
-      ...snap,
-      hosts: [
-        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-ret-mine", returned: 1700000000},
-        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-borrow", borrow: {holder: "OWNER", by: "ME"}},
+    // 3. 登录用户端 mySshHosts 排序与权限边界 + aiOnboardPrompt(sshHost) + 首页 4 步卡 + 「我的 → 账号与安装」
+    const meWithSsh = {
+      ...OWNER_ME,
+      own: [],
+      hosts: ["srv-pub"],
+      pools: ["pool:gpu"],
+      tokens: [],
+      board_urls: {lan: "https://192.0.2.10:8443", public: "https://board.example", public_exact: true},
+      has_ca: true,
+      ssh_hosts: [
+        {id: "srv-pub", label: "公用机", ssh: "ubuntu@192.0.2.20", port: 22, pool: null, tier: 1, tag: "可用主机"},
+        {id: "srv-p2", label: "池机 2", ssh: "root@192.0.2.12", port: 15156, pool: "gpu", tier: 0, tag: "所属算力池"},
+        {id: "srv-p1", label: "池机 1", ssh: "root@192.0.2.11", port: 15155, pool: "gpu", tier: 0, tag: "所属算力池"},
       ],
-      fleet: {
-        mine: [
-          {id: "srv-ret-mine", label: "已归还自用机", ssh: "root@192.0.2.50", port: 15150, holder: "ME", state: "job"},
-        ],
-        servers: [
-          {id: "srv-borrow", label: "借用中机", ssh: "root@192.0.2.51", port: 15151, holder: "OWNER", state: "job", borrow: {by: "ME", returned: null}},
-          {id: "srv-borrow-ret", label: "借后归还机", ssh: "root@192.0.2.52", port: 15152, holder: "OWNER", state: "job", borrow: {by: "ME", returned: 1700000000}},
-          {id: "srv-other-person", label: "他人组内机", ssh: "root@192.0.2.53", port: 15153, holder: "PERSON3", state: "idle"},
-        ],
-      },
     };
-    const A0 = accCtx(fleetEdgeSnap, ADMIN_ME, "#/people/OWNER/account");
-    run(A0, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: [], hosts: [{id: "srv-ret-mine", label: "已归还自用机", returned: true}]})};`);
-    const h0 = page(A0, "#/people/OWNER/account"); clean(h0, "#822 排除借用/归还/他人组内机后默认不附");
-    ok(!h0.includes('data-guide-ssh="amy"'), "借用中、已归还与他人组内服务器绝不可回填进 SSH 下拉");
-    has(h0, "当前无活跃实验室 SSH 主机，默认不附 SSH 入口。");
-    has(h0, "复制接入指引");
-    // 目标成员本人持有且未借用/未归还的活跃组内服务器可正常作为候选回填
-    const ownFleetSnap = {
-      ...fleetEdgeSnap,
-      fleet: {
-        ...fleetEdgeSnap.fleet,
-        servers: [
-          ...fleetEdgeSnap.fleet.servers,
-          {id: "srv-amy-own", label: "OWNER 自有机", ssh: "root@192.0.2.54", port: 15154, holder: "OWNER", state: "idle", borrow: null},
-        ],
-      },
-    };
-    const AOwn = accCtx(ownFleetSnap, ADMIN_ME, "#/people/OWNER/account");
-    run(AOwn, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: []})};`);
-    const pickedOwn = run(AOwn, `guideSelectedSsh("amy", ${JSON.stringify(amyU)}, ACC.users)`);
-    ok(pickedOwn.list.map(x => x.id).join(",") === "srv-amy-own" && pickedOwn.selectedId === "srv-amy-own",
-      "仅本人未借用/未归还的组内机可回填，实际：" + JSON.stringify(pickedOwn.list.map(x => x.id)));
+    const U861 = accCtx({...snap, projects: []}, meWithSsh, "#/");
+    run(U861, "ACC.me = ME; ACC.cliOs = 'unix';");
 
-    // 5. 离开人员页后 ACC.guideHost 被清空
-    page(A, "#/");
-    ok(run(A, "Object.keys(ACC.guideHost).length === 0"), "离开人员页应清空 ACC.guideHost");
+    // mySshHosts：按 tier（所属算力池 > 可用主机）→ 在线优先（srv-p1 在线排 srv-p2 前）排序，且绝不混入 D.hosts 中的 srv-other
+    const sortedIds = run(U861, "mySshHosts(ME).list.map(x => x.id)");
+    ok(sortedIds.join(",") === "srv-p1,srv-p2,srv-pub", "mySshHosts 应按所属池 > 可用主机 > 在线优先排序，实际：" + sortedIds.join(","));
+
+    // 首页 4 步上手卡默认自动带上首选实验室 SSH 入口（srv-p1）
+    const homeHtml = page(U861, "#/"); clean(homeHtml, "#861 首页 4 步上手卡带首选 SSH 入口");
+    const obSecHtml = homeHtml.split("<b>开始使用</b>")[1].split("ob-never")[0];
+    has(obSecHtml, "配置本机 SSH");
+    has(obSecHtml, "root@192.0.2.11");
+    has(obSecHtml, "15155");
+    has(obSecHtml, "沿用该已验通的别名/连接方式");
+    has(obSecHtml, "不要假设");
+    has(obSecHtml, "优先使用上面已验通的 SSH 入口/别名");
+    has(obSecHtml, "只向我询问本机私钥文件的保存路径");
+    has(obSecHtml, "绝不要要求我粘贴私钥内容");
+    has(obSecHtml, "绝不要用工具读取或打印私钥文件内容");
+    has(obSecHtml, "保留已有私钥原路径");
+    has(obSecHtml, "切勿移动或重命名以免破坏其他连接");
+    has(obSecHtml, "IdentityFile 指向上述确认的私钥路径");
+    has(obSecHtml, "ControlMaster auto");
+    has(obSecHtml, "原生 Windows 严禁写");
+    has(obSecHtml, "icacls");
+    has(obSecHtml, "ssh-keygen -R");
+    ok(!obSecHtml.includes("srv-other"), "首页上手提示词绝不可混入不在 ME.ssh_hosts 中的主机");
+
+    // 「我的 → 账号与安装」：轻量 SSH 切换 + 联动更新 AI 提示词 + 默认折叠跨平台手动 SSH 命令兜底
+    const meHtml = page(U861, "#/me"); clean(meHtml, "#861 我的→账号与安装（带实验室 SSH 入口）");
+    has(meHtml, "data-cli-ssh");
+    has(meHtml, '<option value="srv-p1" selected>');
+    has(meHtml, "已有 SSH / 无需配置");
+    has(meHtml, "手动配置 SSH 命令（不用 AI 时展开）");
+    ok(!meHtml.includes('<details class="dfold account-ai-preview" open>\n        <summary class="sm mut">手动配置 SSH 命令'), "手动配置 SSH 命令应默认折叠");
+    has(meHtml, "保留原路径并修改下方 IdentityFile，勿移动原密钥");
+    has(meHtml, "chmod 600 ~/.ssh/lab_srv-p1");
+    has(meHtml, "ControlMaster auto");
+    has(meHtml, 'ssh-keygen -R &quot;[192.0.2.11]:15155&quot;');
+
+    // 切换到 Windows：手动 SSH 命令切为 PowerShell icacls 且配置块内严禁出现 ControlMaster 实际配置行
+    run(U861, 'accAct("cli-os", {os: "win"})');
+    const meWinHtml = page(U861, "#/me"); clean(meWinHtml, "#861 我的→账号与安装 Windows 手动 SSH");
+    has(meWinHtml, "icacls");
+    const winManual = run(U861, 'manualSshSetupText(clientSelectedSsh(ME).selected, "win")');
+    const winCfgOnly = winManual.split("Host srv-p1")[1].split("首次连通测试")[0];
+    ok(!winCfgOnly.includes("ControlMaster"), "Windows 手动 SSH config 块内严禁出现 ControlMaster 配置行");
+
+    // 切换 SSH 入口到 22 端口公用机 srv-pub：AI 提示词与手动命令实时联动，22 端口清 HostKey 不加方括号
+    fire(U861, "change", {dataset: {cliSsh: ""}, value: "srv-pub"});
+    const afterPub = el(U861, "view").innerHTML;
+    has(afterPub, '<option value="srv-pub" selected>');
+    has(afterPub, 'ssh-keygen -R &quot;192.0.2.20&quot;');
+    has(afterPub, "ubuntu@192.0.2.20");
+
+    // 切到「已有 SSH / 无需配置」：AI 提示词去掉配 SSH 步骤，隐藏手动 SSH 命令折叠区
+    fire(U861, "change", {dataset: {cliSsh: ""}, value: ""});
+    const afterNone = el(U861, "view").innerHTML;
+    ok(!afterNone.includes("配置本机 SSH（目标："), "选「已有 SSH / 无需配置」时 AI 提示词不应附配 SSH 步骤");
+    ok(!afterNone.includes("手动配置 SSH 命令（不用 AI 时展开）"), "选「已有 SSH / 无需配置」时不渲染手动 SSH 折叠区");
+
+    // 离开 #/me 后重置 ACC.cliSsh
+    page(U861, "#/");
+    ok(run(U861, "ACC.cliSsh === undefined"), "离开 #/me 应重置 ACC.cliSsh");
+
+    // 4. 无实验室 SSH 主机时：首页与「我的 → 账号与安装」均不附配 SSH 步骤、不渲染空下拉与手动 SSH 折叠区
+    const UNoSsh = accCtx({...snap, projects: []}, {...meWithSsh, ssh_hosts: []}, "#/");
+    run(UNoSsh, "ACC.me = ME;");
+    const hNoSsh = page(UNoSsh, "#/"); clean(hNoSsh, "#861 无实验室 SSH 主机首页");
+    ok(!hNoSsh.includes("配置本机 SSH（目标："), "无实验室 SSH 主机时首页提示词不应附配 SSH 步骤");
+    const mNoSsh = page(UNoSsh, "#/me"); clean(mNoSsh, "#861 无实验室 SSH 主机账号页");
+    ok(!mNoSsh.includes("data-cli-ssh"), "无实验室 SSH 主机时不应渲染 SSH 切换下拉");
+    ok(!mNoSsh.includes("手动配置 SSH 命令"), "无实验室 SSH 主机时不应渲染手动 SSH 命令折叠区");
   });
 
   ta("auth", "#841 登录页体验优化：等宽分段条、实时防错提示（不禁用按钮）、内存带入不进 URL、need_setup 自动跳转与 setup_expired 处理", async () => {
