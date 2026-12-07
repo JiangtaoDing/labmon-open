@@ -737,13 +737,16 @@ module.exports = function register(ctx) {
     const etl = el(E, "tlbox").innerHTML;
     clean(etl, "evil 时间线共有池小角标");
     has(etl, `class="pbadge-svg" data-tip="所属共有算力池：池${BADESC}"`, "evil 时间线池角标应正确转义");
-    // 工作台首页主机卡复用同一套 hostTags
+    // 工作台首页：紧凑模式在共有池分组下不重复贴「池·xxx」胶囊（#833），卡片模式复用同一套 hostTags 完整展示
     const ovSnap = JSON.parse(JSON.stringify(OV));
     ovSnap.hosts[0].pool_id = "shared"; ovSnap.hosts[0].pool_label = "A6000 共有池"; ovSnap.hosts[0].pool_exclusive = true;
     delete ovSnap.hosts[0].tags;
-    const ovHome = page(accCtx(ovSnap, ADMIN_ME), "#/");
-    has(ovHome, 'class="badge b-pool" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池（独占，请经池入口提交）">池·A6000 共有池</span>', "工作台首页主机卡应复用 hostTags 并在悬停说明独占/开放");
-    ok((ovHome.match(/class="badge b-pool\b/g) || []).length === 1, "工作台首页主机卡只有入池主机出池标签");
+    const ovC = accCtx(ovSnap, ADMIN_ME);
+    const ovHome = run(ovC, 'homeHostsCard({hostMode: "compact"})');
+    ok(!ovHome.includes('class="badge b-pool'), "工作台首页紧凑模式在共有池分组下不应重复贴池胶囊");
+    const ovCard = run(ovC, 'homeHostsCard({hostMode: "card"})');
+    has(ovCard, 'class="badge b-pool" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池（独占，请经池入口提交）">池·A6000 共有池</span>', "工作台首页主机卡片模式应复用 hostTags 并在悬停说明独占/开放");
+    ok((ovCard.match(/class="badge b-pool\b/g) || []).length === 1, "工作台首页主机卡片模式只有入池主机出池标签");
   });
   t("project", "项目页 CPU 占用监控（#208）：顶部 CPU 卡片展示核数/配额与限流，时间线主机行同轴叠画不同颜色 CPU 折线与图例、悬停读数，兼容旧快照", () => {
     const C = pjCtx(PJ, EVN), h = app(C);

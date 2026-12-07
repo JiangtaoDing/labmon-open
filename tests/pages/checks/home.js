@@ -1356,6 +1356,43 @@ module.exports = function register(ctx) {
     ok(tipOf(cardM) && tipOf(cardM) === tipOf(compM), "MPS 主机在卡片态与紧凑态悬停文案必须完全一致");
     has(compM, "MPS 1卡", "MPS 紧凑态须显示 MPS 卡数");
     has(compM, "统一内存", "MPS 紧凑态须显示统一内存文案");
+
+    // 9. #833 紧凑主机行统一 Grid 固定列槽与精简胶囊：外部占卡分流至副指标列、无 GPU/离线行保留列槽、池分组去重、独立/Colab 限 1 标识
+    const rowUnacct = run(C, "hostCompactRow(__g789, {inPoolGroup: false})");
+    has(rowUnacct, 'class="hrow-vram"', "紧凑行须输出显存列槽 .hrow-vram");
+    has(rowUnacct, 'class="hrow-bar-col"', "紧凑行须输出进度条列槽 .hrow-bar-col");
+    has(rowUnacct, 'class="hrow-util"', "紧凑行须输出利用率列槽 .hrow-util");
+    has(rowUnacct, '<div class="hrow-sub"><span class="badge b-warn">外部占卡</span>', "外部占卡徽标须分流至副指标列 .hrow-sub 而不撑歪 GPU 3 列");
+    const gOff = clone(S.hosts[0]);
+    gOff.status = null; gOff.worker_up = false; gOff.error = "SSH 超时";
+    C.__g833off = gOff;
+    const rowOff = run(C, "hostCompactRow(__g833off, {inPoolGroup: false})");
+    has(rowOff, 'class="hrow-gpu hrow-off-gpu"', "离线行须保留 .hrow-gpu 列槽占位");
+    has(rowOff, 'class="hrow-sub hrow-off-sub sm"', "离线行须将离线原因放入副指标列 .hrow-sub");
+    const gPool = clone(S.hosts[0]);
+    gPool.pool_id = "p1"; gPool.pool_label = "A6000 共有池";
+    gPool.tags = [{k: "tenancy", text: "池·A6000 共有池", tip: "池"}, {k: "disk", text: "共享盘", tip: "共享"}];
+    C.__g833pool = gPool;
+    const rowInPool = run(C, "hostCompactRow(__g833pool, {inPoolGroup: true})");
+    const rowOutPool = run(C, "hostCompactRow(__g833pool, {inPoolGroup: false})");
+    ok(!rowInPool.includes("池·A6000 共有池"), "共有池分组下的紧凑行不应重复贴池胶囊");
+    has(rowOutPool, "池·A6000 共有池", "非分组紧凑行应保留池主类标识");
+    const gColab = clone(S.hosts[0]);
+    gColab.caps = {...gColab.caps, source: "ephemeral", link: "push", home: ["ephemeral", ""], lifetime: "ttl", billing: "hourly", tenancy: "ephemeral"};
+    gColab.tags = [
+      {k: "tenancy", text: "临时实例", tip: "临时"},
+      {k: "lifetime", text: "限时计费", tip: "计费"},
+      {k: "disk", text: "临时盘", tip: "临时盘"},
+      {k: "link", text: "推模式", tip: "推模式"},
+    ];
+    C.__g833colab = gColab;
+    const rowColab = run(C, "hostCompactRow(__g833colab, {inPoolGroup: false})");
+    has(rowColab, ">临时实例</span>", "Colab 紧凑行保留 1 个主类标识");
+    ok(!rowColab.includes(">限时计费</span>") && !rowColab.includes(">临时盘</span>") && !rowColab.includes(">推模式</span>"), "Colab 紧凑行不得平铺 4 个能力胶囊");
+    const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.html"), "utf8");
+    ok(/\.hrow-main\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(ovCss), ".hrow-main 须启用 tabular-nums 等宽数字对齐");
+    const medCss = ovCss.match(/@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*861px\)\s*\{([\s\S]*?)\n\}/);
+    ok(!!medCss && /grid-template-columns:\s*minmax\(120px,\s*1\.2fr\)\s+206px\s+minmax\(54px,\s*0\.45fr\)\s+138px/.test(medCss[1]), "861–1120px 中等桌面轨道最小总宽须适配 861px 侧栏展开净宽（≤ 567px）");
   });
 
   t("overview", "#790 总览页轻量自定义：抽屉入口、3 档预设、模块显隐调序与 sortBind、安全硬保护、密度同源、旧键迁移与关注置顶", () => {

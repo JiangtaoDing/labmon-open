@@ -172,12 +172,12 @@ const projName = (id, {always = false, plain = false} = {}) => {
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
-// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、外部占卡判定与逐卡悬停文案
-function hostGpuBlock(h, gs, {compact = false, isEph = false} = {}) {
+// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789、#833）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、外部占卡判定与逐卡悬停文案
+function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} = {}) {
   if (!gs.length) {
     if (compact) {
       const specTxt = isEph && (h.spec || h.accel) ? `<b>${esc(ephemeralSpec(h))}</b>` : "无 GPU（仅 CPU）";
-      return `<span class="hrow-gpu sm mut">${specTxt}</span>`;
+      return `<div class="hrow-gpu hrow-nogpu"><span class="hrow-vram sm mut">${specTxt}</span><span class="hrow-bar-col"></span><span class="hrow-util sm mut">—</span></div>`;
     }
     return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
   }
@@ -200,7 +200,9 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false} = {}) {
   if (compact) {
     const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : `${gs.length}卡`;
     const utilHtml = allMps ? `<span class="mut">统一内存</span>` : `<span class="num">${hU.big}</span>`;
-    return `<span class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span>${vbar}${utilHtml}${extTag}</span>`;
+    if (extraOut && extTag) extraOut.push(extTag);
+    const inlineExt = !extraOut && extTag ? `<span class="hrow-ext">${extTag}</span>` : "";
+    return `<div class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-vram"><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span></span><span class="hrow-bar-col">${vbar}</span><span class="hrow-util">${utilHtml}</span>${inlineExt}</div>`;
   }
   const left = allMps
     ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span></span>`
@@ -510,25 +512,33 @@ function pickMobileHosts(hosts, now, limit = HOME_MOBILE_HOST_LIMIT, pinnedSet =
     .slice(0, take)
     .map(x => x.h);
 }
-// 总览默认高密度紧凑主机条（#789、#790）：复用唯一 hostGpuBlock({compact:true}) 与 hostRowCommon/hostState/hostTags/diskLine/thrTag，点击主区就地打开统一主机抽屉
+// 总览默认高密度紧凑主机条（#789、#790、#833）：复用唯一 hostGpuBlock({compact:true}) 与 hostRowCommon/hostState/hostTags/diskLine/thrTag，统一 Grid 固定列槽对齐并精简冗余胶囊
 function hostCompactRow(h, opts = {}) {
   const now = D.generated || Date.now() / 1000;
   const c = hostCaps(h), isEph = c.source === "ephemeral";
   const info = h.status?.info, gs = info?.gpus || [];
-  const st = hostState(h, now), tagsHtml = hostTags(h, {now});
+  const st = hostState(h, now);
+  const tagOpts = {now, max: 1, compact: true};
+  if (opts.inPoolGroup && (c.pool || h.pool_label)) tagOpts.exclude = ["tenancy"];
+  const tagsHtml = hostTags(h, tagOpts);
   const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hrow-stnote");
-  const gpuHtml = info ? hostGpuBlock(h, gs, {compact: true, isEph}) : `<span class="hrow-gpu sm">${offInner}</span>`;
+  const gpuExtra = [];
+  const gpuHtml = info
+    ? hostGpuBlock(h, gs, {compact: true, isEph, extraOut: gpuExtra})
+    : `<div class="hrow-gpu hrow-off-gpu"><span class="hrow-vram sm mut">—</span><span class="hrow-bar-col"></span><span class="hrow-util sm mut">—</span></div>`;
   const thrHtml = !isEph ? thrTag(h) : "";
   const ephDl = isEph ? diskLine(h, {shared: null, compact: true}) : null;
   const ephDiskHtml = ephDl ? `<span class="sm hrow-disk" ${tip(ephDl.tip)}>${ephDl.html}</span>` : "";
-  const extraMid = [thrHtml, ephDiskHtml].filter(Boolean).join(" ");
+  const subParts = info ? [...gpuExtra, thrHtml, ephDiskHtml, stNote].filter(Boolean) : [offInner, stNote].filter(Boolean);
+  const subHtml = `<div class="hrow-sub${info ? "" : " hrow-off-sub sm"}">${subParts.join("")}</div>`;
   const sel = opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
   const pinHtml = opts.pinnable !== false ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-mk="hr:${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情">`
-    + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${stNote}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
-    + `<div class="hrow-m">${gpuHtml}${extraMid ? `<span class="hrow-ex">${extraMid}</span>` : ""}</div>`
+    + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
+    + gpuHtml
+    + subHtml
     + `<div class="hrow-r">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}${icon("chevr")}</div>`
     + `</div></div>`;
 }
@@ -635,9 +645,9 @@ function homeHostsCard(opts = {}) {
   const sharedDk = mode === "card" ? sharedParts() : null;
   const curDrw = route().drw;
   const narrow = isNarrowView();
-  const renderList = hs => mode === "card"
+  const renderList = (hs, {inPoolGroup = false} = {}) => mode === "card"
     ? `<div class="hwall">${hs.map(h => hostCard(h, {mode: "wall", where: "home", shared: sharedDk, curDrw, pinnable: true, pinned: pinnedHostSet.has(h.id)})).join("")}</div>`
-    : `<div class="hrows">${hs.map(h => hostCompactRow(h, {curDrw, pinnable: true, pinned: pinnedHostSet.has(h.id)})).join("")}</div>`;
+    : `<div class="hrows">${hs.map(h => hostCompactRow(h, {curDrw, pinnable: true, pinned: pinnedHostSet.has(h.id), inPoolGroup})).join("")}</div>`;
   let bodyHtml = "";
   if (mainHosts.length) {
     const pinnedInMain = mainHosts.filter(h => pinnedHostSet.has(h.id)).length;
@@ -660,7 +670,7 @@ function homeHostsCard(opts = {}) {
             + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
             + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
             + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
-            + (folded ? "" : renderList(pg.hosts)) + `</div>`;
+            + (folded ? "" : renderList(pg.hosts, {inPoolGroup: !!pg.pool})) + `</div>`;
         }).join("");
       if (narrow && mainHosts.length > mobileTake) {
         bodyHtml += `<div class="hmore-bar"><button type="button" class="lnk sm" data-hact="hosts-more" aria-expanded="true">收起为精简 ${mobileTake} 台 ▴</button><span class="sm mut">·</span><a class="sm" href="#/hosts">全部主机 →</a></div>`;

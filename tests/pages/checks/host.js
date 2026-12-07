@@ -690,8 +690,12 @@ module.exports = function register(ctx) {
     const home = page(C, "#/");
     clean(home, "Agent 主机总览页");
     has(home, "实验室固定机-1");
-    has(home, ">仅出站</span>", "Agent 主机应经 hostTags 显示统一「仅出站」标签");
-    has(tips(home), "出站 Agent（免开入站 SSH）");
+    // 总览紧凑模式只保留最多 1 个主类标识，完整能力胶囊（含「仅出站」）在卡片模式与主机页展示（#833）
+    has(home, ">本机盘</span>", "总览紧凑行应保留最多 1 个主类标识");
+    const agCard = run(C, 'hostCard(D.hosts.find(x => x.id === "lab-win-01"), {mode: "hosts"})');
+    clean(agCard, "Agent 主机卡片");
+    has(agCard, ">仅出站</span>", "Agent 主机在卡片模式下应经 hostTags 显示统一「仅出站」标签");
+    has(tips(agCard), "出站 Agent（免开入站 SSH）");
     // 外部主机抽屉切到出站 Agent 模式：隐藏 SSH 输入、展示公共机授权用户、资源上限（防卡顿）与令牌引导
     const drw = page(C, "#/ext/new");
     clean(drw, "外部主机新增抽屉");
