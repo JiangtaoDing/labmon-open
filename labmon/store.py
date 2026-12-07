@@ -563,7 +563,7 @@ def _insert_event_row(conn: sqlite3.Connection, ev: dict) -> None:
     who = str(w) if w is not None and w != "" else None
     rid = ev.get("report_id")
     report_id = str(rid) if rid is not None and rid != "" else None
-    tu = ev.get("to") if kind == "session_notify" else None
+    tu = ev.get("to") if kind in ("notify", "session_notify") else None
     to_user = str(tu).lower() if tu is not None and tu != "" else None
     payload = _json_dumps(ev)
     cur = conn.execute(
@@ -857,8 +857,9 @@ def usage_sig() -> tuple:
 # events 读写与检索
 # ==============================================================================
 
-def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | None = None) -> int:
-    """批量写入看板事件（events + event_hosts），并按保留期索引裁剪过期行。"""
+def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | None = None,
+                  kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None) -> int:
+    """批量写入看板事件（events + event_hosts），并按全局保留期与可选按 kind 保留期（如推送审计 30 天）索引裁剪过期行。"""
     if not rows:
         return 0
     migrate_events()
@@ -869,6 +870,11 @@ def append_events(rows: list[dict], *, keep_s: float | None = None, t: float | N
             _insert_event_row(conn, ev)
         if keep_s is not None:
             conn.execute("DELETE FROM events WHERE t < ?", (now - keep_s,))
+        if kind_keep_s:
+            for ks, k_keep in kind_keep_s:
+                if ks:
+                    qs = ",".join("?" for _ in ks)
+                    conn.execute(f"DELETE FROM events WHERE kind IN ({qs}) AND t < ?", (*ks, now - k_keep))
         _bump_gen(conn, "events")
     return len(rows)
 
@@ -939,10 +945,10 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
 
 
 def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
-              cat: str | None = None, who: str | None = None) -> tuple[str, list] | None:
+              cat: str | None = None, who: str | None = None, to: str | None = None) -> tuple[str, list] | None:
     """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
     时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat 按当前 EVENT_KINDS 译成 kind 条件；
-    who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）。events 上 cat 当前没有 kind 归入时返回 None（两张表都不用查）。"""
+    who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）；to 对 events 按 to_user 索引预筛。events 上 cat 当前没有 kind 归入时返回 None（两张表都不用查）。"""
     clauses = ["e.t > 0", "e.t >= ?"]
     params: list = [since]
     if before is not None:
@@ -958,6 +964,9 @@ def _rec_from(table: str, *, since: float, before: float | None = None, host: st
     if who:
         clauses.append("(e.who = ? OR e.who IS NULL OR e.who = '')")
         params.append(who)
+    if to and table == "events":
+        clauses.append("e.to_user = ?")
+        params.append(to.strip().lower())
     if table == "events":
         src = "FROM events e"
         if host:
@@ -979,6 +988,7 @@ def iter_records_merged(
     host: str | None = None,
     cat: str | None = None,
     who: str | None = None,
+    to: str | None = None,
     include_hostlog: bool = True,
     chunk_size: int = 256,
 ):
@@ -992,7 +1002,7 @@ def iter_records_merged(
     if not path.is_file():
         return
 
-    ev = _rec_from("events", since=since, before=before, host=host, cat=cat, who=who)
+    ev = _rec_from("events", since=since, before=before, host=host, cat=cat, who=who, to=to)
     if ev is None:
         return
     ev_sql = f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"

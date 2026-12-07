@@ -191,7 +191,10 @@ async function accAct(act, d = {}) {
     popToggle("acc-pushrm", ME.name); ACC.err = null; return render(false);
   }
   if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me", j => syncMyPush(j.push));
-  if (act === "pushtest") return accPost("push/test", {}, "push", "me");
+  if (act === "pushtest") return accPost("push/test", {}, "push", "me").finally(() => {
+    for (const k of Object.keys(RECS)) if (k.includes("cat=notify")) { delete RECS[k]; etagClear("recs:" + k); }
+    render(false);
+  });
   if (act === "av-pick") { document.getElementById("acavfile")?.click(); return; }
   if (act === "av-cancel") { ACC.av = null; ACC.err = null; return render(false); }
   if (act === "av-save") {
@@ -435,13 +438,6 @@ function accItem(x, info, owner = "") {
   return `<div class="urow sm-row"><div class="u">${icon(tok ? "lock" : "user")}<div class="t">${name}${tok ? "" : ` <span class="sm mut">${recent}</span>`}<div class="sm mut">${when}</div>${tok ? accClient(x) : ""}</div></div>
     ${btn ? `<div class="acts">${btn}</div>` : ""}</div>`;
 }
-const PUSH_CATS_DEF = [
-  {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警", admin: false},
-  {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒", admin: false},
-  {id: "session_action", label: "实验会话请求操作", desc: "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送", admin: false},
-  {id: "fleet_ops", label: "组内运维与平台操作", desc: "续租、开关机、换节点、开机、借用、保活守护与共享盘告警", admin: true},
-  {id: "service", label: "看板服务与主备", desc: "看板宿主机体检与主备服务租约切换", admin: true},
-];
 const SESS_DAYS = [[1, "一"], [2, "二"], [3, "三"], [4, "四"], [5, "五"], [6, "六"], [7, "日"]];
 const SESS_DAY_KIND = {holiday: "中国法定节假日", workday_makeup: "调休补班日", weekday: "工作日", weekend: "周末"};
 const SESS_PRESETS = {
@@ -712,7 +708,7 @@ function pushCatToggle(catId, checked) {
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), kind = POP?.kind === "ntfy" ? "ntfy" : "bark", bark = kind === "bark";
-  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF.filter(c => M.admin || !c.admin);
+  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : pushCatsFor(!!M.admin);
   const sameSet = !!(P.set && P.kind === kind);
   const hasSecret = bark ? !!P.encrypted : !!P.token;
   const dr = open ? pushDraft(kind) : {key: "", secret: "", clear: false};
@@ -765,6 +761,16 @@ function pushSec(M) {
   </div>` : `<div class="sm mut" style="margin-top:6px">配置推送通道后，可在此直接开关各类推送通知。</div>`;
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
     ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
+}
+function recentPushSec(M) {
+  const f = {cat: "notify", to: M.name};
+  const note = `<span class="sm mut">最近 5 条发给本账号的推送（保留 30 天）</span>`;
+  return dSec("最近推送", recSlice(f, 5, "最近还没有推给你的记录。", {
+    hideTo: true,
+    hideHost: true,
+    moreHref: "#/log?cat=notify",
+    moreLabel: "查看全部 →",
+  }), note);
 }
 const CLI_REPO_RAW = "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main";
 function clientInstallCmd(base, os = "unix") {
@@ -1925,7 +1931,7 @@ function mePage(tab, r = null) {
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
       ${M.account ? `<div class="acc-hd-actions">${avPick}${avRm}${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
-  if (tab === "push") return head + pushSec(M) + sessionPushSec(M);
+  if (tab === "push") return head + pushSec(M) + sessionPushSec(M) + recentPushSec(M);
   if (tab === "security") {
     const ss = M.sessions || [], tk = M.tokens || [];
     const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
@@ -2035,7 +2041,8 @@ function accountSections(u, L) {
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
-    + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>')
+    + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>',
+      `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>`)
     + permissionRow("直接归属项目", projects)
     + (archRows ? permissionRow("已归档项目", archRows) : "")
     + permissionRow("主机使用权限", hosts, edit);

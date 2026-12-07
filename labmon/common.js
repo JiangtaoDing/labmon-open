@@ -1713,6 +1713,28 @@ const REPORT_TRIAGE_META = Object.fromEntries((REPORT_TRIAGE_DEF?.statuses || []
 const reportKindMeta = k => REPORT_KIND_META[k] || null;
 const reportTriageMeta = st => REPORT_TRIAGE_META[st] || null;
 const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span class="badge b-${m[1]}">${esc(m[0])}</span>` : ""; };
+// 推送类别与投递结果（#812，唯一实现）：类别元数据只在 push.ALL_CATS 定义，出页面时由 collect._py_consts 注入；
+// 设置页开关、记录页「推送」分类与 #/me/push 最近 5 条推送共用同一份中文映射与色标口径
+const PUSH_CATS_DEF = /*__PY:push_cats__*/null;
+const PUSH_CAT_MAP = Object.fromEntries((PUSH_CATS_DEF || []).map(c => [c.id, c]));
+const pushCatLabel = id => PUSH_CAT_MAP[id]?.label || id || "未分类";
+const pushCatsFor = (isAdmin, {includeExtra = false} = {}) =>
+  (PUSH_CATS_DEF || []).filter(c => (isAdmin || !c.admin) && (includeExtra || c.configurable));
+const pushCatBadge = id => `<span class="badge b-ncat" data-ncat="${esc(id || "")}">${esc(pushCatLabel(id))}</span>`;
+const NOTIFY_CHAN_LABEL = {bark: "Bark", ntfy: "ntfy"};
+const NOTIFY_RES_LABELS = {sent: "已发送", suppressed: "已拦截/静音", failed: "发送失败"};
+const notifyCategoryOf = e => e?.category || (e?.kind === "session_notify" ? "session_action" : "");
+const notifyResultOf = e => e?.result || (e?.sent ? "sent" : e?.suppressed ? "suppressed" : "failed");
+function notifyResultMeta(e) {
+  const r = notifyResultOf(e);
+  if (r === "sent") return ["已发送", "ok"];
+  if (r === "suppressed") {
+    const code = e?.code || "";
+    const lab = code === "muted" ? "静音跳过" : (code === "cooldown" || code === "quota_day") ? "限流拦截" : "已拦截";
+    return [lab, "warn"];
+  }
+  return ["发送失败", "bad"];
+}
 function reportTriageHtml(tr, {showPending = false} = {}) {
   const m = tr && reportTriageMeta(tr.status);
   if (!m) return showPending ? `<span class="badge b-mute">${esc(REPORT_TRIAGE_DEF?.pending || "")}</span>` : "";

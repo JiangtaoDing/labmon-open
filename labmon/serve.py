@@ -2178,13 +2178,14 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "limit、before 要写数字"})
             host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
+            to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
             rec_sig = records_sig()
             vis_lkey, vis_ver = _vis_cache_parts(who)
-            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats)
+            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats, to_q, ncat_q, nres_q)
             rver = (rec_sig, vis_ver)
             packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
             if packed is None:
-                f = dict(host=host_q, who=who_q, q=q_str, see=U.visible(who))
+                f = dict(host=host_q, who=who_q, q=q_str, to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
                 cats = Counter() if has_cats else None
                 rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
                 ev_v = U.event_view(who)

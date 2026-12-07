@@ -1313,6 +1313,44 @@ module.exports = function register(ctx) {
     has(hpA, "worker 日志");
   });
 
+  t("auth", "#812 #/me/push 最近 5 条推送卡片与管理员人员抽屉直达推送记录链接", () => {
+    const tNow = OV.generated;
+    const nRows = [
+      {t: tNow - 10, kind: "notify", category: "test", channel: "ntfy", result: "sent", sent: true, suppressed: false, code: "ok",
+       to: "amy", title: "labmon 试推", msg: "试推已发送", detail: "手机推送已连通"},
+      {t: tNow - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "cooldown",
+       reason: "每项目 10 分钟最多 1 条", project: "proj-a", by: "amy", to: "amy", title: "需人工确认", msg: "限流拦截", detail: "等待拍板"},
+    ];
+    // 1. 普通用户 #/me/push 底部挂接「最近推送」卡片 + 「查看全部 →」直达 #/log?cat=notify
+    const U = accCtx(JSON.parse(JSON.stringify(OVU)), USER_ME);
+    run(U, `RECS[recQ({cat: "notify", to: "amy"}, 5)] = {rows: ${JSON.stringify(nRows)}, more: false, gen: D.generated}`);
+    const mp = page(U, "#/me/push");
+    clean(mp, "#812 普通用户 #/me/push");
+    has(mp, "最近推送", "显示最近推送卡片");
+    has(mp, 'href="#/log?cat=notify"', "查看全部直达 #/log?cat=notify");
+    has(mp, "测试推送", "最近 5 条展示中文类别 tag 徽标");
+    has(mp, "实验会话请求操作", "最近 5 条展示会话推送类别 tag");
+    has(mp, "限流拦截", "最近 5 条展示限流拦截状态");
+    ok(!mp.includes("data-rto="), "#/me/push 最近 5 条不重复显示目标成员小签");
+    // 2. 管理员人员抽屉（服务器与用量 + 账号与权限两 tab）均提供直达该成员推送记录的链接
+    const A = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME);
+    run(A, `ACC.users = ${JSON.stringify({
+      roles: {admin: "管理员", user: "普通用户"},
+      scope_info: {},
+      admins: 1,
+      people: ["OWNER"],
+      users: [{name: "amy", role: "user", fleet_person: "OWNER", pw: true, push: true, sessions: [], tokens: [], projects: ["proj-a"], hosts: ["srv-a"]}],
+    })}; ACC.at.users = Date.now();`);
+    page(A, "#/people/OWNER");
+    const drwUsage = el(A, "drwp").innerHTML;
+    clean(drwUsage, "#812 人员抽屉服务器与用量 tab");
+    has(drwUsage, 'href="#/log?cat=notify&amp;to=amy"', "服务器与用量 tab 含直达成员推送记录链接");
+    page(A, "#/people/OWNER/account");
+    const drwAcc = el(A, "drwp").innerHTML;
+    clean(drwAcc, "#812 人员抽屉账号与权限 tab");
+    has(drwAcc, 'href="#/log?cat=notify&amp;to=amy"', "账号与权限 tab 手机推送行含直达成员推送记录链接");
+  });
+
   t("auth", "#736/#754：AI 优先接入主机抽屉两层精简选项与交互式提问、首页引导两步与自动收起、常驻新项目入口去双加号与只读隔离", () => {
     const A = accCtx(OV, ADMIN_ME);
     // 1. aiOnboardPrompt 统一覆盖 setup / project / host（auto + personal / server_temp / server_fixed），含交互式提问要求且绝不泄露凭据

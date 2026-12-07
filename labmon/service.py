@@ -25,6 +25,7 @@ import os
 import plistlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -67,15 +68,17 @@ def rotate_log() -> None:
         pass
 
 
-def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, cat: str | None = None) -> threading.Thread | None:
+def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str) -> threading.Thread | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
-    cat 为推送事件类别（push.EVENT_CATS，#352）：按各配置的 mute 偏好过滤，关闭的类别静默不发；测试推送不经本函数不受过滤影响。
-    推送另起一个线程逐条推，不等它：失败只记服务日志、不重试，不挡采集。返回推送线程（没推就是 None）。
-    设了 LABMON_NO_NOTIFY（测试）就什么都不做，配置也不读。
+    cat 为必填推送事件类别（push.EVENT_CATS，#352/#812）：入口最前强制校验，禁止漏传或野字符串逃逸类别开关；
+    按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；测试推送另经独立入口（category=test）不受静音影响。
+    推送另起一个线程逐条推，不等它：失败只记服务日志与推送审计、不重试，不挡采集。返回推送线程（没推就是 None）。
+    设了 LABMON_NO_NOTIFY（测试）就什么都不做（仅保留入口 cat 校验），配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
     正文经 push.body：空的、纯空白的不弹也不推，记一行类别与调用位置；太长的截短（#702）。推成功、失败各记一行（类别、账号、正文开头）。"""
+    cat = P.require_cat(cat)
     if not msgs:
         return None
     from . import lease                                 # lease 在 decide 里延迟 import 本模块，这里同样延迟
@@ -87,30 +90,50 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
     blank = sum(1 for b in cleaned if not b)
     if blank:
         f = sys._getframe(1)
-        log(f"空推送没发（{cat or '未分类'}，{blank} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
+        log(f"空推送没发（{cat}，{blank} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
     msgs = list(dict.fromkeys(b for b in cleaned if b))
     if not msgs:
         return None
-    confs = []
+    from . import users                                 # users 经 projects 间接 import 了 lease 等，延迟 import
     if to is None:
         _popup(msgs)
-        from . import users                             # users 经 projects 间接 import 了 lease 等，延迟 import
         names = users.admins()
     else:
         names = list(to)
-    for n in dict.fromkeys(x.strip().lower() for x in names if isinstance(x, str) and x.strip()):
+    confs = []
+    seen_names: set[str] = set()
+    for raw_n in names:
+        if not isinstance(raw_n, str) or not raw_n.strip():
+            continue
+        low = raw_n.strip().lower()
+        if low in seen_names:
+            continue
+        seen_names.add(low)
+        acc = users.account(raw_n)
+        canon = acc["name"] if acc else low
         try:
-            confs.append((n, user_push(n)))
+            confs.append((canon, user_push(canon)))
         except ConfigError as e:
-            log(f"推送没发给 {n}：{e}")
-    seen, uniq = set(), []
+            log(f"推送没发给 {canon}：{e}")
+            for m in msgs:
+                title, content = P.split_notice(m)
+                _audit_notify(canon, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content)
+    by_key: dict[tuple, tuple[list[str], dict]] = {}
     for n, c in confs:
-        if not c or not P.enabled(c, cat):
+        if not c:
+            continue
+        if not P.enabled(c, cat):
+            why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"
+            for m in msgs:
+                title, content = P.split_notice(m)
+                _audit_notify(n, cat, result="suppressed", channel=c["push"], code="muted", reason=why, title=title, text=content)
             continue
         k = P.identity(c)
-        if k not in seen:
-            seen.add(k)
-            uniq.append((n, c))
+        if k not in by_key:
+            by_key[k] = ([n], c)
+        else:
+            by_key[k][0].append(n)
+    uniq = [(ns[0] if len(ns) == 1 else tuple(ns), c) for ns, c in by_key.values()]
     if not uniq:
         return None
     th = threading.Thread(target=_push_all, args=(uniq, msgs, cat), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
@@ -147,19 +170,48 @@ def cn_holidays_file() -> Path:
     return _notify_root() / "cn_holidays.toml"
 
 
-def _push_all(targets: list[tuple[str, dict]], msgs: list[str], cat: str | None = None) -> None:
-    """推送线程：逐个目标（账号, 配置）逐条推，不重试；成功、失败各记一行服务日志（类别、账号、正文开头，不带密钥，#702）。"""
-    for name, conf in targets:
+def _audit_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
+                  code: str | None = None, reason: str | None = None, error: str | None = None,
+                  title: str | None = None, text: str = "", project: str | None = None) -> None:
+    """安全写入轻量推送审计记录（#812）：DB 异常仅记服务日志，绝不阻断推送投递。"""
+    from . import records as RC
+    try:
+        RC.log_notify(to_user, category, result=result, channel=channel, code=code,
+                      reason=reason, error=error, title=title, text=text, project=project)
+    except (OSError, sqlite3.Error) as e:
+        log(f"推送审计入库失败（{category}，{to_user}）：{e}")
+
+
+def _push_all(targets: list[tuple[str | tuple[str, ...], dict]], msgs: list[str], cat: str) -> None:
+    """推送线程：逐个唯一端点（单账号或共用端点的账号元组, 配置）逐条推，不重试；
+    同一端点只发一次网络请求，但为该端点对应的每个接收账号分别写入轻量推送审计（成功、静音跳过与失败均留痕，不带密钥，#702/#812）。"""
+    cat = P.require_cat(cat)
+    for names_raw, conf in targets:
+        names = (names_raw,) if isinstance(names_raw, str) else tuple(names_raw)
+        who_say = "/".join(names)
+        ch = conf.get("push")
         for m in msgs:
             title, content = P.split_notice(m)
-            what = f"{P.KINDS[conf['push']]}，{cat or '未分类'}，{name}"
+            what = f"{P.KINDS[ch]}，{cat}，{who_say}"
+            if not P.enabled(conf, cat):
+                why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"
+                log(f"推送静音跳过（{what}）：{m[:40]}")
+                for nm in names:
+                    _audit_notify(nm, cat, result="suppressed", channel=ch, code="muted", reason=why, title=title, text=content)
+                continue
             try:
                 P.one(conf, content, title=title)
             except P.ERRORS as e:
                 error = P.personal_error(e) if conf.get("personal") else P.err(e)
                 log(f"推送失败（{what}）：{error}；消息：{m[:80]}")
+                perr = P.personal_error(e)
+                for nm in names:
+                    _audit_notify(nm, cat, result="failed", channel=ch, code="send_failed",
+                                  error=perr, title=title, text=content)
             else:
                 log(f"推送了（{what}）：{m[:40]}")
+                for nm in names:
+                    _audit_notify(nm, cat, result="sent", channel=ch, code="ok", title=title, text=content)
 
 
 # 每人自己的推送（#167、#405）：「我的账号」里填，存在 ~/.config/labmon/notify.d/<账号>.toml（600，不进仓库与备份）
@@ -307,23 +359,32 @@ def send_session_push(who, project: str, message: str, *, title: str | None = No
         return {"rc": 0, "sent": False, "suppressed": True, "code": "bad_config", "reason": reason,
                 "to": target_user, "project": project, "out": f"[labmon] 已按规则拦截（未发送）：{reason}\n"}
     verdict = P.allow_session(conf, project, now=now, holiday_file=cn_holidays_file())
+    ch = conf["push"] if isinstance(conf, dict) else None
     if not verdict["allowed"]:
         RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=True,
-                                 code=verdict["code"], reason=verdict["reason"], title=push_title, text=message, now=now)
+                                 code=verdict["code"], reason=verdict["reason"], channel=ch,
+                                 title=push_title, text=message, now=now)
         return {"rc": 0, "sent": False, "suppressed": True, "code": verdict["code"], "reason": verdict["reason"],
                 "next_window": verdict["next_window"], "next_window_text": verdict["next_window_text"],
                 "to": target_user, "project": project,
                 "out": f"[labmon] 已按规则拦截（未发送）：{verdict['reason']}\n"}
     if os.environ.get("LABMON_NO_NOTIFY"):
         raise ConfigError("看板设着 LABMON_NO_NOTIFY，推送都不发")
-    tok = RC.reserve_session_notify(target_user, project, admin=target_admin, now=now)
+    try:
+        tok = RC.reserve_session_notify(target_user, project, admin=target_admin, now=now)
+    except RC.NotifyQuota as e:
+        RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=True,
+                                 code=e.code, reason=str(e), channel=ch,
+                                 title=push_title, text=message, now=now)
+        raise
     try:
         P.one(conf, message, title=push_title)
     except P.ERRORS as e:
         err_msg = P.personal_error(e)
         log(f"会话推送失败（{target_user} / {project}）：{err_msg}")
         RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=False,
-                                 code="send_failed", error=err_msg, title=push_title, text=message, token=tok, now=now)
+                                 code="send_failed", error=err_msg, channel=ch,
+                                 title=push_title, text=message, token=tok, now=now)
         return {"rc": 1, "sent": False, "suppressed": False, "code": "send_failed", "error": err_msg,
                 "to": target_user, "project": project, "err": f"[labmon] 推送未发出：{err_msg}\n"}
     except BaseException:
@@ -331,22 +392,28 @@ def send_session_push(who, project: str, message: str, *, title: str | None = No
         raise
     log(f"会话推送了（{target_user} / {project}）：{P.body(message)[:40]}")
     RC.commit_session_notify(project, who.name, target_user, sent=True, suppressed=False,
-                             code="ok", title=push_title, text=message, token=tok, now=now)
+                             code="ok", channel=ch, title=push_title, text=message, token=tok, now=now)
     return {"rc": 0, "sent": True, "suppressed": False, "code": "ok",
             "to": target_user, "project": project, "out": f"[labmon] 已推给 {target_user}（{project}）\n"}
 
 
 def user_push_test(name: str) -> str:
-    """POST /api/push/test：同步推一条试推给这人自己（不弹窗）；没填、写错、推不出去抛 ConfigError。"""
+    """POST /api/push/test：同步推一条试推给这人自己（不弹窗），按 category=test 记审计；没填、写错、推不出去抛 ConfigError。"""
     if os.environ.get("LABMON_NO_NOTIFY"):
         raise ConfigError("看板设着 LABMON_NO_NOTIFY，推送都不发")
     c = user_push(name)
     if not c:
         raise ConfigError("还没填推送：先在上面填好、保存")
+    msg = f"手机推送已连通（{fmt_time(time.time(), sec=True)}）"
     try:
-        P.one(c, f"手机推送已连通（{fmt_time(time.time(), sec=True)}）", title="labmon 试推")
+        P.one(c, msg, title="labmon 试推")
     except P.ERRORS as e:
-        raise ConfigError(f"没发出去：{P.personal_error(e)}") from None
+        err_msg = P.personal_error(e)
+        _audit_notify(name, "test", result="failed", channel=c["push"], code="send_failed",
+                      error=err_msg, title="labmon 试推", text=msg)
+        raise ConfigError(f"没发出去：{err_msg}") from None
+    _audit_notify(name, "test", result="sent", channel=c["push"], code="ok",
+                  title="labmon 试推", text=msg)
     return f"已推到 {P.target(c)}，看手机有没有收到"
 
 
@@ -389,8 +456,12 @@ def notify_test(text: str | None = None, user: str | None = None) -> int:
     try:
         P.one(conf, content, title=title)
     except P.ERRORS as e:
+        _audit_notify(target_user, "test", result="failed", channel=conf["push"], code="send_failed",
+                      error=P.personal_error(e), title=title, text=content)
         print(f"[labmon] 没发出去：{P.err(e)}", file=sys.stderr)
         return 1
+    _audit_notify(target_user, "test", result="sent", channel=conf["push"], code="ok",
+                  title=title, text=content)
     print("[labmon] 已发出，看手机有没有收到")
     return 0
 

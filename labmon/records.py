@@ -32,9 +32,12 @@ def _copy_event(e: dict) -> dict:
 
 
 EVENT_KEEP_S = 365 * 86400
+NOTIFY_KEEP_S = 30 * 86400                                                # 推送审计记录保留 30 天（#812）
+NOTIFY_KINDS = ("notify", "session_notify")
+NOTIFY_RESULTS = frozenset({"sent", "suppressed", "failed"})
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
 EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改动"), ("lease", "租期"), ("borrow", "借用"), ("keepalive", "保活"), ("disk", "共享盘"),
-              ("queue", "队列"), ("sched", "调度"), ("board", "看板"), ("report", "问题报告")]
+              ("queue", "队列"), ("sched", "调度"), ("notify", "推送"), ("board", "看板"), ("report", "问题报告")]
 EVENT_KINDS = {
     "report": ("问题报告", "mute", "report"),
     "host_down": ("掉线", "bad", "link"), "host_up": ("恢复", "ok", "link"), "container_new": ("新容器", "warn", "link"),
@@ -66,7 +69,8 @@ EVENT_KINDS = {
     "collect": ("采集", "bad", "board"), "hostcheck": ("看板服务", "warn", "board"),     # hostcheck：看板服务所在机的体检提醒（#166）
     "maint": ("计划维护", "mute", "board"),                               # labmon server maint 开关（maint.py，#165）
     "server": ("看板主备", "warn", "board"),                              # 服务租约：这台成为主、转为备用、改本机标记（lease.py，#163）
-    "session_notify": ("会话推送", "mute", "board"),                      # 实验会话主动推送审计（含发出与策略拦截，#370）
+    "notify": ("系统推送", "mute", "notify"),                             # 系统与测试推送审计（sent/suppressed/failed，30 天保留，#812）
+    "session_notify": ("会话推送", "mute", "notify"),                     # 实验会话主动推送审计（含发出、策略拦截、429 限流与失败，30 天保留，#370/#812）
     "report_triage": ("报告处置", "mute", "board"),                        # 管理员标定问题报告处置回执的审计（#379）
 }
 
@@ -76,7 +80,8 @@ EVENT_KINDS = {
 RAW_DETAIL_KINDS = frozenset({"relaunch"})
 
 
-def log_events(evs: list[dict], t: float | None = None) -> None:
+def log_events(evs: list[dict], t: float | None = None, *,
+               kind_keep_s: tuple[tuple[tuple[str, ...], float], ...] | None = None) -> None:
     """记一条或几条记录（自用主机、组内服务器、平台操作、配置改动都记入 SQLite events 表，保留一年）。
     每条 {"kind", "msg"}，可带 "host"（主机或服务器 id）、"hosts"（一次动了几台）、"who"（与哪个人有关）、"detail"（细节，页面上写在正文下面）；
     kind 见 EVENT_KINDS。msg 是给人看的一句话，细节（改了哪几行等）放 detail。"""
@@ -84,7 +89,7 @@ def log_events(evs: list[dict], t: float | None = None) -> None:
         return
     t = time.time() if t is None else t
     rows = [{"t": round(t), **{k: v for k, v in ev.items() if v not in (None, [], "")}} for ev in evs]
-    DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t)
+    DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t, kind_keep_s=kind_keep_s)
 
 
 REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
@@ -266,6 +271,76 @@ _NOTIFY_INFLIGHT: dict[str, tuple[str, str, float]] = {}
 class NotifyQuota(Exception):
     """实验会话主动推送命中冷却或 24 小时配额上限：接口回 429。"""
 
+    def __init__(self, msg: str, *, code: str = "quota"):
+        super().__init__(msg)
+        self.code = code
+
+
+def notify_category(e: dict) -> str:
+    """推送审计记录的规范类别 tag（唯一实现，#812）：兼容历史未写 category 的 session_notify 旧记录。"""
+    c = e.get("category")
+    if isinstance(c, str) and c:
+        return c
+    return "session_action" if e.get("kind") == "session_notify" else ""
+
+
+def notify_result(e: dict) -> str:
+    """推送审计记录的规范投递结果（sent / suppressed / failed，唯一实现，#812）：兼容历史未写 result 的旧记录。"""
+    r = e.get("result")
+    if r in NOTIFY_RESULTS:
+        return r
+    if e.get("sent") is True:
+        return "sent"
+    if e.get("suppressed") is True:
+        return "suppressed"
+    return "failed"
+
+
+def _clean_notify_text(s: str | None, limit: int, *, single_line: bool = False) -> str:
+    txt = str(s or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if single_line:
+        txt = " ".join(txt.split())
+    return txt[:limit]
+
+
+def log_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
+               code: str | None = None, reason: str | None = None, error: str | None = None,
+               title: str | None = None, text: str = "", project: str | None = None,
+               now: float | None = None) -> None:
+    """系统推送与测试推送统一轻量审计入库（唯一实现，#812，30 天保留）：
+    强校验 category 合法性，绝不接受或落盘任何推送密钥、加密密码或访问令牌。"""
+    from . import push as P  # 延迟导入：tools/issue_watch.py 在 Python 3.8 下顶层导入 records，push 依赖 3.11+ tomllib
+    cat = P.require_cat(category, allow_extra=True)
+    if result not in NOTIFY_RESULTS:
+        raise ValueError(f"推送结果只能是 {'、'.join(sorted(NOTIFY_RESULTS))}：{result!r}")
+    ch = channel if channel in P.KINDS else None
+    t = time.time() if now is None else now
+    clean_title = _clean_notify_text(title, 80, single_line=True)
+    clean_detail = _clean_notify_text(text, 240)
+    clean_reason = _clean_notify_text(reason, 200, single_line=True)
+    clean_error = _clean_notify_text(error, 200, single_line=True)
+    state_say = "已发送" if result == "sent" else ("静音跳过" if code == "muted" else "已拦截" if result == "suppressed" else "发送失败")
+    cat_label = P.CAT_LABELS[cat]
+    head = clean_title if (clean_title and clean_title != "labmon") else (clean_detail.splitlines()[0][:40] if clean_detail else "")
+    suffix = f"：{head}" if head else (f"：{clean_reason or clean_error}" if (clean_reason or clean_error) else "")
+    log_events([{
+        "kind": "notify",
+        "nid": uuid.uuid4().hex[:12],
+        "category": cat,
+        "channel": ch,
+        "result": result,
+        "sent": result == "sent",
+        "suppressed": result == "suppressed",
+        "code": code,
+        "reason": clean_reason or None,
+        "error": clean_error or None,
+        "to": to_user,
+        "project": project,
+        "title": clean_title or None,
+        "msg": f"{cat_label}推送{state_say}（{to_user}）{suffix}",
+        "detail": clean_detail or None,
+    }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
+
 
 def _session_notify_window_ts(to_user: str, project: str | None = None, *, now: float | None = None) -> tuple[list[float], list[float], float]:
     """在 _NOTIFY_LOCK 内统计过去 24 小时已发出（sent=True）及在途会话推送时间戳，供限流预占与页面展示共用（#370、#811）。"""
@@ -315,11 +390,11 @@ def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, n
             last_p = max(proj_ts)
             if t - last_p < NOTIFY_COOL_S:
                 wait_m = max(1, math.ceil((last_p + NOTIFY_COOL_S - t) / 60))
-                raise NotifyQuota(f"项目 {project} 刚向 {to_user} 发过推送（每项目 10 分钟最多 1 条）：约 {wait_m} 分钟后再试")
+                raise NotifyQuota(f"项目 {project} 刚向 {to_user} 发过推送（每项目 10 分钟最多 1 条）：约 {wait_m} 分钟后再试", code="cooldown")
         cap = NOTIFY_DAY_ADMIN if admin else NOTIFY_DAY_USER
         if len(day_ts) >= cap:
             wait_h = max(1, round((min(day_ts) + 86400 - t) / 3600))
-            raise NotifyQuota(f"{to_user} 24 小时内已收到 {len(day_ts)} 条实验会话推送（上限 {cap} 条）：约 {wait_h} 小时后再试")
+            raise NotifyQuota(f"{to_user} 24 小时内已收到 {len(day_ts)} 条实验会话推送（上限 {cap} 条）：约 {wait_h} 小时后再试", code="quota_day")
         tok = uuid.uuid4().hex
         _NOTIFY_INFLIGHT[tok] = (to_k, project, t)
         return tok
@@ -333,27 +408,40 @@ def release_session_notify(token: str) -> None:
 
 def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: bool, suppressed: bool = False,
                           code: str | None = None, reason: str | None = None, title: str | None = None,
-                          text: str = "", error: str | None = None, token: str | None = None,
-                          now: float | None = None) -> None:
-    """原子释放预占位并写入 session_notify 审计记录（不含任何推送密钥、不写 who 字段以保持普通用户按项目隔离可见）。"""
+                          text: str = "", error: str | None = None, channel: str | None = None,
+                          token: str | None = None, now: float | None = None) -> None:
+    """原子释放预占位并写入 session_notify 审计记录（30 天保留；强绑定 session_action，不含任何推送密钥）。"""
     with _NOTIFY_LOCK:
+        from . import push as P  # 延迟导入：保持 records.py 顶层兼容 Python 3.8（tools/issue_watch.py）
         if token:
             _NOTIFY_INFLIGHT.pop(token, None)
         t = time.time() if now is None else now
-        state_say = "已发送" if sent else ("已拦截" if suppressed else "发送失败")
-        suffix = f"：{reason or error}" if not sent and (reason or error) else (f"：{title}" if title else "")
-        detail = ((f"[{title}] " if title else "") + text).strip()[:240]
+        res = "sent" if sent else ("suppressed" if suppressed else "failed")
+        ch = channel if channel in P.KINDS else None
+        clean_title = _clean_notify_text(title, 80, single_line=True)
+        clean_detail = _clean_notify_text(text, 240)
+        clean_reason = _clean_notify_text(reason, 200, single_line=True)
+        clean_error = _clean_notify_text(error, 200, single_line=True)
+        state_say = "已发送" if sent else ("限流拦截" if code in ("cooldown", "quota_day") else "已拦截" if suppressed else "发送失败")
+        suffix = f"：{clean_reason or clean_error}" if not sent and (clean_reason or clean_error) else (f"：{clean_title}" if clean_title else "")
         log_events([{
             "kind": "session_notify",
+            "nid": uuid.uuid4().hex[:12],
+            "category": "session_action",
+            "channel": ch,
+            "result": res,
             "project": project,
             "by": by_user,
             "to": to_user,
             "sent": bool(sent),
             "suppressed": bool(suppressed),
             "code": code,
+            "reason": clean_reason or None,
+            "error": clean_error or None,
+            "title": clean_title or None,
             "msg": f"{project} 会话推送{state_say}（{by_user} → {to_user}）{suffix}",
-            "detail": detail,
-        }], t)
+            "detail": clean_detail or None,
+        }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
 
 
 def schedule_project(e: dict) -> str | None:
@@ -594,15 +682,20 @@ def _cat_counts(host: str | None, who: str | None, name, since: float, see) -> C
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None,
-            out_cats: Counter | None = None) -> list[dict]:
+            out_cats: Counter | None = None, *, to: str | None = None, ncat: str | None = None,
+            nres: str | None = None) -> list[dict]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
+    to / ncat / nres 为推送分类（cat=notify）可选子筛选（目标账号、推送类别 tag、发送结果 sent/suppressed/failed），不影响 out_cats 顶栏分类计数；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛；
-    out_cats：可选 Counter，提供时统计不限 cat / before / limit、相同 host/who/q/since/see 条件下的各分类条数（#518）：
+    out_cats：可选 Counter，提供时统计不限 cat / before / limit / 推送子筛选、相同 host/who/q/since/see 条件下的各分类条数（#518）：
     不带 q、see 声明了所读字段（users.visible）时由 _cat_counts 增量算，这里只取这一页；否则在同一遍扫描中顺带统计。"""
     name = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])")
     words = (q or "").lower().split()
+    to_low = to.strip().lower() if isinstance(to, str) and to.strip() else None
+    ncat_v = ncat.strip() if isinstance(ncat, str) and ncat.strip() else None
+    nres_v = nres.strip() if isinstance(nres, str) and nres.strip() else None
     lim = limit if (limit and limit > 0) else 0
     latest_triage: dict[str, dict] | None = None
 
@@ -622,18 +715,24 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         tr = _triage_of(e, stem)
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
         det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
-        return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
+        n_extra = ""
+        if e.get("kind") in NOTIFY_KINDS:
+            from . import push as P  # 延迟导入：保持 records.py 顶层兼容 Python 3.8
+            nc = notify_category(e)
+            n_extra = f" {e.get('to') or ''} {nc} {P.CAT_LABELS.get(nc, '')} {e.get('channel') or ''} {e.get('reason') or ''} {e.get('error') or ''}"
+        return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}{n_extra}".lower()
 
     if out_cats is not None and not words and (see is None or getattr(see, "fields", None)):
         out_cats.update(_cat_counts(host, who, name, since, see))   # 分类计数增量算，下面只取这一页（#639）
         out_cats = None
-    include_hl = not (cat == "report" and out_cats is None)
+    include_hl = not (cat in ("report", "notify") and out_cats is None)
     stream = DB.iter_records_merged(
         since=since,
         before=before if out_cats is None else None,
         host=host,
         cat=cat if out_cats is None else None,
         who=who,
+        to=to_low if (out_cats is None and cat == "notify") else None,
         include_hostlog=include_hl,
     )
     out: list[dict] = []
@@ -663,6 +762,12 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                     continue
                 if cat and ev_cat != cat:
                     continue
+            if to_low and str(e.get("to") or "").lower() != to_low:
+                continue
+            if ncat_v and (e.get("kind") not in NOTIFY_KINDS or notify_category(e) != ncat_v):
+                continue
+            if nres_v and (e.get("kind") not in NOTIFY_KINDS or notify_result(e) != nres_v):
+                continue
             if lim and len(out) >= lim:
                 if out_cats is None:
                     break

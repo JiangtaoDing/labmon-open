@@ -416,6 +416,69 @@ module.exports = function register(ctx) {
     has(uout, ">待处理</span>", "普通用户可见待处理");
     ok(!uout.includes("data-rtriage="), "普通用户不得出现处置按钮");
   });
+  t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
+    const nRows = [
+      {t: NOW - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",
+       to: "boss", title: "srv-a 掉线", msg: "主机掉线与租期推送已发送（boss）", detail: "10:12 起连不上"},
+      {t: NOW - 20, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "muted",
+       reason: "已关闭「主机掉线与租期」推送类别", to: "amy", title: "srv-a 掉线", msg: "静音跳过", detail: "10:12 起连不上"},
+      {t: NOW - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "cooldown",
+       reason: "每项目 10 分钟最多 1 条", project: "proj-a", by: "amy", to: "amy", title: "需人工确认", msg: "限流拦截", detail: "等待拍板"},
+      {t: NOW - 40, kind: "notify", category: "project_alert", channel: "bark", result: "failed", sent: false, suppressed: false, code: "send_failed",
+       error: "HTTP 502", to: "bob", title: "磁盘不足", msg: "发送失败", detail: "剩余 8 GiB"},
+      {t: NOW - 50, kind: "notify", category: "test", channel: "ntfy", result: "sent", sent: true, suppressed: false, code: "ok",
+       to: "amy", title: "labmon 试推", msg: "试推已发送", detail: "手机推送已连通"},
+    ];
+    const admSnap = {...clone(OV), accounts: [{name: "boss", person: "boss"}, {name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}]};
+    const adm = ovCtx(admSnap, nRows);
+    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const aout = page(adm, "#/log?cat=notify");
+    clean(aout, "#812 管理员推送记录页");
+    has(aout, 'data-lg="to"', "管理员见成员筛选");
+    has(aout, 'data-lg="ncat"', "见推送类别筛选");
+    has(aout, 'data-lg="nres"', "见推送状态筛选");
+    has(aout, "主机掉线与租期", "见中文类别 tag 徽标");
+    has(aout, "实验会话请求操作", "见会话类别 tag 徽标");
+    has(aout, "测试推送", "见测试推送类别 tag 徽标");
+    has(aout, "rr ok", "成功行着色 ok");
+    has(aout, "rr warn", "静音/限流行着色 warn");
+    has(aout, "rr bad", "失败行着色 bad");
+    has(aout, "静音跳过", "区分静音跳过状态名");
+    has(aout, "限流拦截", "区分限流拦截状态名");
+    has(aout, 'data-rto="amy"', "管理员见目标成员快捷筛选小签");
+    has(aout, "Bark", "见 Bark 通道");
+    has(aout, "ntfy", "见 ntfy 通道");
+    has(aout, "HTTP 502", "见失败原因");
+    ok(!aout.includes("×2"), "相邻推送行不得被 recGroup 折叠合并");
+    // 普通用户视角：无「全部成员」下拉、无 data-rto 目标成员小签，保留类别与状态筛选
+    const usr = ovCtx(clone(OV), nRows.filter(r => r.to === "amy"));
+    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    const uout = page(usr, "#/log?cat=notify");
+    clean(uout, "#812 普通用户推送记录页");
+    ok(!uout.includes('data-lg="to"'), "普通用户不应出现成员筛选下拉");
+    ok(!uout.includes("data-rto="), "普通用户不应出现他人成员小签");
+    has(uout, 'data-lg="ncat"', "普通用户保留推送类别筛选");
+    has(uout, 'data-lg="nres"', "普通用户保留状态筛选");
+    has(uout, "实验会话请求操作", "普通用户见类别徽标");
+    // 回归（#812 Codex P2）：同秒、同标题、不同正文的两条推送（无论带 nid 还是历史无 nid）rowKey 必须互异且不因 logLoad 去重丢失
+    const sameSec = [
+      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 A 失败"},
+      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 B 磁盘不足"},
+      {t: NOW - 15, kind: "notify", nid: "n1", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
+      {t: NOW - 15, kind: "notify", nid: "n2", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
+    ];
+    const dedupCtx = ovCtx(clone(OV), sameSec);
+    run(dedupCtx, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    const keys = sameSec.map((_, i) => run(dedupCtx, `rowKey(${JSON.stringify(sameSec[i])})`));
+    ok(new Set(keys).size === 4, "同秒同标题不同正文或不同 nid 的 4 条推送必须生成 4 个唯一 rowKey：" + JSON.stringify(keys));
+    const dout = page(dedupCtx, "#/log?cat=notify");
+    has(dout, "任务 A 失败", "同秒同标题第 1 条保留");
+    has(dout, "任务 B 磁盘不足", "同秒同标题第 2 条保留");
+  });
   t("overview", "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING", () => {
     O.location.hash = "#/"; run(O, "render(true)");
     run(O, 'document.activeElement = {closest: s => s.includes("input") ? {} : null}; PENDING = false; render(false)');

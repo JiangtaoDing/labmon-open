@@ -1827,19 +1827,20 @@ async function loadRecs(q) {
   } catch (e) { RECS[q] = {rows: RECS[q].rows || [], err: "记录读不了：" + (e.message || e), gen: D.generated}; }
   if (!unchanged) render(false);
 }
-// 一段记录（总览的记录卡、主机页、服务器与人员的抽屉）：最近 n 条，末尾链到记录页的同一筛选
-function recSlice(f, n, empty = "还没有记录。") {
+// 一段记录（总览的记录卡、主机页、服务器与人员的抽屉、我的账号最近推送）：最近 n 条，末尾链到记录页的同一筛选
+function recSlice(f, n, empty = "还没有记录。", o = {}) {
   const c = recs(recQ(f, n)), qs = new URLSearchParams(f).toString();
+  const href = o.moreHref || `#/log${qs ? "?" + qs : ""}`, moreLabel = o.moreLabel || "全部记录 →";
   if (c.off) return `<div class="empty">记录要经看板服务（labmon serve）打开才看得到。</div>`;
   if (!c.rows) return `<div class="empty">读取中…</div>`;
-  return (c.rows.length ? recList(c.rows, {showHost: !f.host}) : `<div class="empty">${esc(empty)}</div>`)
-    + `<div class="sm" style="margin-top:6px"><a href="#/log${qs ? "?" + qs : ""}">全部记录 →</a>${c.err ? ` <span class="rn-err">${esc(c.err)}</span>` : ""}</div>`;
+  return (c.rows.length ? recList(c.rows, {showHost: !f.host && !o.hideHost, hideTo: !!o.hideTo}) : `<div class="empty">${esc(empty)}</div>`)
+    + `<div class="sm" style="margin-top:6px"><a href="${esc(href)}">${esc(moreLabel)}</a>${c.err ? ` <span class="rn-err">${esc(c.err)}</span>` : ""}</div>`;
 }
 // 折叠态仅读已有缓存不发请求（#519），展开后由 recSlice 按需拉取
 const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ? tsHM(r[0].t) : r ? "无" : ""; };
 // 一串记录（记录页、总览的记录卡、主机页、抽屉里的片段同用）。合成事：一次平台操作（开始到完成或停下；平台操作一次只做一个）
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
-const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", board: "dash"};
+const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", notify: "bell", board: "dash"};
 const REXP = new Set();            // 展开着的合并记录（按其中最新一条的 rowKey）
 const hostsOf = e => e.hosts || (e.host ? [e.host] : []);
 function recGroup(rows) {
@@ -1860,8 +1861,9 @@ function recGroup(rows) {
   for (const e of rows) {
     const o = inOp.get(e);
     if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
-    const p = out.at(-1), k = e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
-    if (p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === new Date(e.t * 1000).toDateString()) p.rows.push(e);
+    const isNotify = e.kind === "notify" || e.kind === "session_notify";
+    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
+    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === new Date(e.t * 1000).toDateString()) p.rows.push(e);
     else out.push({k, rows: [e]});
   }
   return out;
@@ -1966,6 +1968,25 @@ function recList(rows, o = {}) {
                   time: tm(start.t), key: rowKey(end || start), target: recTarget(start), more: `${rs.length} 条`, kids: kids([...rs].reverse())});
     }
     const e = it.rows[0], [lab, tone, cat] = evk(e.kind), text = recText(e), n = it.rows.length;
+    if (e.kind === "notify" || e.kind === "session_notify") {
+      const [nLab, nTone] = notifyResultMeta(e), catId = notifyCategoryOf(e);
+      const catBadge = pushCatBadge(catId);
+      const chBadge = e.channel ? `<span class="badge b-mute">${esc(NOTIFY_CHAN_LABEL[e.channel] || e.channel)}</span>` : "";
+      const toChip = !o.hideTo && ME?.admin && e.to
+        ? `<button class="rchip" data-rto="${esc(e.to)}" ${tip(`只看推给 ${e.to} 的推送记录`)}>→ ${esc(e.to)}</button>` : "";
+      const rawDet = String(e.detail || "").trim();
+      const titleTxt = e.title && e.title !== "labmon" ? String(e.title).trim() : "";
+      const firstLine = rawDet ? rawDet.split("\n")[0] : "";
+      const restLines = rawDet.includes("\n") ? rawDet.split("\n").slice(1).join("\n").trim() : "";
+      const headTxt = titleTxt || firstLine || text;
+      const bodyDet = titleTxt ? rawDet : restLines;
+      const why = e.reason || e.error || "";
+      const nExtra = why ? `<div class="rr-nwhy ${nTone}">${esc(why)}</div>` : "";
+      return row({tone: nTone, cat: "notify", label: nLab, chips: toChip,
+                  text: proj(e) + (e.project ? " " : "") + esc(headTxt),
+                  badge: `${catBadge}${chBadge}`, extra: nExtra, detail: bodyDet,
+                  time: tm(e.t), key: rowKey(e), target: recTarget(e)});
+    }
     const isRep = e.kind === "report";
     const repBadge = isRep ? `${reportKindBadge(e.report_kind)}${reportTriagePop(e)}` : "";
     const repExtra = isRep ? `<div class="rr-tr">${reportTriageHtml(e.triage, {showPending: true})}</div>` : "";

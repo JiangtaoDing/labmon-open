@@ -2555,12 +2555,14 @@ _PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/null")
 
 
 def _py_consts() -> dict[str, str]:
-    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4）。"""
+    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4、#812）。"""
     from .caps import feature_meta
+    from .push import all_cats_meta
     from .records import REPORT_PENDING_LABEL, REPORT_TRIAGE
     return {
         "report_triage": json.dumps({"statuses": [list(x) for x in REPORT_TRIAGE], "pending": REPORT_PENDING_LABEL}, ensure_ascii=False),
         "feature_meta": json.dumps(feature_meta(), ensure_ascii=False),
+        "push_cats": json.dumps(all_cats_meta(), ensure_ascii=False),
     }
 
 

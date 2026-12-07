@@ -39,7 +39,14 @@ EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
     ("fleet_ops", "组内运维与平台操作", "续租、开关机、换节点、开机、借用、保活守护与共享盘告警", True),
     ("service", "看板服务与主备", "看板宿主机体检与主备服务租约切换", True),
 )
+# 非静音特殊推送类别（#812）：明确登记在唯一表供审计落盘与前端徽标映射，但不可经 mute 静音
+EXTRA_CATS: tuple[tuple[str, str, str, bool], ...] = (
+    ("test", "测试推送", "手动触发的推送连通性测试（不受类别开关静音影响）", False),
+)
+ALL_CATS: tuple[tuple[str, str, str, bool], ...] = EVENT_CATS + EXTRA_CATS
 EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)
+ALL_CAT_IDS: frozenset[str] = frozenset(c[0] for c in ALL_CATS)
+CAT_LABELS: dict[str, str] = {c[0]: c[1] for c in ALL_CATS}
 
 SESSION_DEFAULT_TZ = "Asia/Shanghai"
 SESSION_MAX_WINDOWS = 8
@@ -394,6 +401,23 @@ def event_cats(*, admin: bool = False) -> list[dict]:
     return [{"id": cid, "label": label, "desc": desc} for cid, label, desc, adm in EVENT_CATS if admin or not adm]
 
 
+def all_cats_meta() -> list[dict]:
+    """返回全部已登记推送类别元数据（含可静音类别与 test 特殊类别），供 collect._py_consts 一次性注入前端 common.js（#812）。"""
+    return [
+        {"id": cid, "label": label, "desc": desc, "admin": adm, "configurable": cid in EVENT_CAT_IDS}
+        for cid, label, desc, adm in ALL_CATS
+    ]
+
+
+def require_cat(cat: str | None, *, allow_extra: bool = False) -> str:
+    """强制校验推送类别合法性（唯一实现，#812）：禁止漏传、空串或未登记的野字符串逃逸类别开关。"""
+    valid = ALL_CAT_IDS if allow_extra else EVENT_CAT_IDS
+    if not isinstance(cat, str) or cat not in valid:
+        allow_say = "、".join(c[0] for c in (ALL_CATS if allow_extra else EVENT_CATS))
+        raise ValueError(f"推送类别无效（须为 {allow_say}）：{cat!r}")
+    return cat
+
+
 def parse_mute(val, src: str = "推送配置") -> list[str]:
     """校验并归一化静音类别列表：缺省为空（全部开启）；未知类别或非列表抛 ConfError。"""
     if val is None:
@@ -407,11 +431,12 @@ def parse_mute(val, src: str = "推送配置") -> list[str]:
     return [cid for cid, *_ in EVENT_CATS if cid in picked]
 
 
-def enabled(conf: dict | None, cat: str | None) -> bool:
-    """这份推送配置是否接收 cat 类别的事件：未配置 mute 或未指定类别时一律发送。"""
+def enabled(conf: dict | None, cat: str) -> bool:
+    """这份推送配置是否接收 cat 类别的事件：先强制校验 cat 合法性；test 不受 mute 影响；其余按 mute 列表过滤。"""
+    require_cat(cat, allow_extra=True)
     if not conf:
         return False
-    if not cat or cat not in EVENT_CAT_IDS:
+    if cat not in EVENT_CAT_IDS:
         return True
     return cat not in (conf.get("mute") or ())
 

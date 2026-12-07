@@ -542,9 +542,10 @@ function directoryDrawer(d) {
     ? `<div class="row wrap"><span class="sm mut">未开通</span>${onboardPop(n)}</div>` : "");
   const onboard = openAccount ? dSec("看板账号", openAccount) : "";
   return dHead(pfav(n), esc(n), "", right,
-    isMe ? '<span class="chip">我</span>' : "", status) + tabs + `<div class="db">${linkError}${!usage && u.fleet_person_error ? `<p class="rn-err">${esc(u.fleet_person_error)}</p>` : ""}${onboard}${usage ? (D.fleet && !D.fleet.error ? personSections(n, p, !!u) : dSec("服务器与用量", '<p class="sm mut">暂未读到组内服务器数据。</p>')) : accountSections(u, L)}</div>`;
+    isMe ? '<span class="chip">我</span>' : "", status) + tabs + `<div class="db">${linkError}${!usage && u.fleet_person_error ? `<p class="rn-err">${esc(u.fleet_person_error)}</p>` : ""}${onboard}${usage ? (D.fleet && !D.fleet.error ? personSections(n, p, u) : dSec("服务器与用量", '<p class="sm mut">暂未读到组内服务器数据。</p>')) : accountSections(u, L)}</div>`;
 }
-function personSections(n, p, hasAccount) {
+function personSections(n, p, u) {
+  const hasAccount = !!u;
   const pd = PER[n];
   if (LIVE && (!pd || (!pd.busy && Date.now() - pd.at > 120000))) setTimeout(() => loadPer(n));
   let s = fErr();
@@ -561,7 +562,8 @@ function personSections(n, p, hasAccount) {
     + (!rows.length && !borrowed.length ? '<div class="empty">现在没有服务器。</div>' : ""), give);
   s += dSec("近 30 天", perHist(pd), `${helpTip("usage_scopes")}<span class="sm mut">含 SCM 机、自用机与公共固定机，不含个人机与 Colab</span>`);
   if (diskOf(n) || p) s += dSec("共享盘", diskOwner(n, true), diskOf(n) ? `<span class="sm mut">${esc(diskOf(n).dirs.map(d => d + "/").join("、"))}</span>` : "", "pdisk");
-  s += dSec("事件", recSlice({who: n}, 15, `还没有和 ${n} 有关的记录。`));
+  s += dSec("事件", recSlice({who: n}, 15, `还没有和 ${n} 有关的记录。`),
+    u ? `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>` : "");
   if (p) s += dSec("设置", kvHtml([
       ["镜像", p.image ? `<code>${esc(p.image)}</code> <span class="sm mut">${SRCN[p.src] || ""}</span>` : `<span style="color:var(--warn)">还没读到现有作业的镜像：「与平台核对」后补上</span>`],
       ["启动命令", p.run_cmd ? `<code>${esc(p.run_cmd)}</code>` : "—"], ["备注", esc(p.note || "—")]])

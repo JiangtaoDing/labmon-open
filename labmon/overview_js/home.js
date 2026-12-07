@@ -3,7 +3,9 @@
 // 分类是顶栏的选项卡（带条数），搜索边打边筛；按天分组，先取 LOGN 条，往下「加载更早」再取
 const LOGN = 200, LOG_CATS_TTL_MS = 60000;
 let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
-const rowKey = e => `${e.t}|${e.kind}|${e.host || ""}|${e.msg}`;
+const rowKey = e => e.nid
+  ? `${e.t}|${e.kind}|${e.nid}`
+  : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
 const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
 async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面），"old" 是加载更早
   const L = LOG, q = {...f, limit: LOGN};
@@ -42,10 +44,16 @@ function logSet(ch) {
 function logTabs(f) {
   const c = LOG?.cats, all = c && Object.values(c).reduce((a, b) => a + b, 0);
   const tabs = [["", "全部", all], ...(D.event_cats || []).map(([k, n]) => [k, n, c?.[k] || 0])].filter(([k, , n]) => !k || !c || n || k === f.cat);
-  return `<nav class="ftabs lgtabs">${tabs.map(([k, n, ct]) => `<a class="ftab${(f.cat || "") === k ? " on" : ""}" href="${esc(logHref({...f, cat: k}))}">${esc(n)}${c ? `<span class="ct">${ct}</span>` : ""}</a>`).join("")}</nav>`;
+  const tabF = k => {
+    const nxt = {...f, cat: k};
+    if (k !== "notify") { delete nxt.to; delete nxt.ncat; delete nxt.nres; }
+    else { delete nxt.host; delete nxt.who; }
+    return nxt;
+  };
+  return `<nav class="ftabs lgtabs">${tabs.map(([k, n, ct]) => `<a class="ftab${(f.cat || "") === k ? " on" : ""}" href="${esc(logHref(tabF(k)))}">${esc(n)}${c ? `<span class="ct">${ct}</span>` : ""}</a>`).join("")}</nav>`;
 }
 const dayName = t => { const d = new Date(t * 1000), n = new Date(); return (d.toDateString() === n.toDateString() ? "今天 · " : "") + `${tsMD(t)} 周${"日一二三四五六"[d.getDay()]}`; };
-const LOGKEEP = "问题报告、掉线与恢复、平台操作、登录退出、主机清单与人员的改动、租期、保活守护、共享盘告警、看板自身的采集出错保留一年；队列与 worker 的保留 30 天。";
+const LOGKEEP = "问题报告、掉线与恢复、平台操作、登录退出、主机清单与人员的改动、租期、保活守护、共享盘告警、看板自身的采集出错保留一年；队列、worker 与推送审计记录保留 30 天。";
 // 记录页的列表按天一块（.lgblk：这天的表头加 recList），#lglist 归脚本管（data-own），render 的局部更新不碰它（#604）。
 // 每次 render 之后 logSync 按天对齐：签名没变的块原样留着，变了的块内部经 morphHtml 局部更新（行带 data-mk，只插新来的），新的天插入、没了的删掉。
 // 来了新的一轮只动最前面那天，「加载更早」只动末尾；签名要包住影响这块输出的全部状态（行、展开、处置浮窗、服务器名与使用人、项目、哪几行正是开着的抽屉），漏一项就会显示旧的
@@ -93,21 +101,45 @@ function logPage(f) {
   const key = new URLSearchParams(f).toString();
   if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
   else if (LOG.gen !== D.generated && !LOG.busy) logLoad(f, "new");
-  const L = LOG, F = D.fleet;
-  const hosts = [...D.hosts.map(h => [h.id, h.label]), ...(F ? [...F.mine, ...F.servers].map(x => [x.id, x.holder ? `${x.holder} ${x.id}` : x.id]) : [])]
-    .filter(([id], k, a) => a.findIndex(x => x[0] === id) === k).sort((a, b) => byName(a[0], b[0]));
-  if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
-  const people = Object.keys(fops().people || {}).sort(byName);
-  if (f.who && !people.includes(f.who)) people.push(f.who);
+  const L = LOG, F = D.fleet, isNotify = f.cat === "notify";
   const opt = (v, name, on) => `<option value="${esc(v)}"${on ? " selected" : ""}>${esc(name)}</option>`;
   const sel = (k, ico, all, opts) => `<label class="lgsel${f[k] ? " on" : ""}">${icon(ico)}<select data-lg="${k}" aria-label="${all}">${opt("", all)}${opts}</select>${icon("chev")}</label>`;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="去掉筛选：${esc(text)}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
-  const on = [f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]), f.who && chip("who", "users", f.who), f.q && chip("q", "search", `“${f.q}”`)].filter(Boolean);
-  const n = L.cats && (f.cat ? L.cats[f.cat] || 0 : Object.values(L.cats).reduce((a, b) => a + b, 0));
+  let filtersHtml = "", on = [];
+  if (isNotify) {
+    const rawAccs = (D.accounts || (ACC?.users?.users || []).map(u => ({name: u.name, person: u.fleet_person})))
+      .filter(a => a && a.name);
+    const accMap = new Map(rawAccs.map(a => [a.name, a.person && a.person !== a.name ? `${a.name}（${a.person}）` : a.name]));
+    if (f.to && !accMap.has(f.to)) accMap.set(f.to, f.to);
+    const accs = [...accMap.entries()].sort((a, b) => byName(a[0], b[0]));
+    const ncats = pushCatsFor(!!ME?.admin, {includeExtra: true}).map(c => [c.id, c.label]);
+    if (f.ncat && !ncats.some(x => x[0] === f.ncat)) ncats.push([f.ncat, pushCatLabel(f.ncat)]);
+    const nresOpts = Object.entries(NOTIFY_RES_LABELS);
+    filtersHtml = (ME?.admin && accs.length ? sel("to", "users", "全部成员", accs.map(([id, nm]) => opt(id, nm, f.to === id)).join("")) : "")
+      + sel("ncat", "bell", "全部推送类别", ncats.map(([id, nm]) => opt(id, nm, f.ncat === id)).join(""))
+      + sel("nres", "sliders", "全部状态", nresOpts.map(([id, nm]) => opt(id, nm, f.nres === id)).join(""));
+    on = [
+      f.to && chip("to", "users", accMap.get(f.to) || f.to),
+      f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
+      f.nres && chip("nres", "sliders", NOTIFY_RES_LABELS[f.nres] || f.nres),
+      f.q && chip("q", "search", `“${f.q}”`),
+    ].filter(Boolean);
+  } else {
+    const hosts = [...D.hosts.map(h => [h.id, h.label]), ...(F ? [...F.mine, ...F.servers].map(x => [x.id, x.holder ? `${x.holder} ${x.id}` : x.id]) : [])]
+      .filter(([id], k, a) => a.findIndex(x => x[0] === id) === k).sort((a, b) => byName(a[0], b[0]));
+    if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
+    const people = Object.keys(fops().people || {}).sort(byName);
+    if (f.who && !people.includes(f.who)) people.push(f.who);
+    filtersHtml = sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))
+      + (people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : "");
+    on = [f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]), f.who && chip("who", "users", f.who), f.q && chip("q", "search", `“${f.q}”`)].filter(Boolean);
+  }
+  const hasNotifySub = isNotify && !!(f.to || f.ncat || f.nres);
+  const n = hasNotifySub ? (L.rows ? (L.more ? `${L.rows.length}+` : L.rows.length) : null)
+    : L.cats && (f.cat ? L.cats[f.cat] || 0 : Object.values(L.cats).reduce((a, b) => a + b, 0));
   let s = `<div class="lgbar">
-    <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="搜索记录里的文字" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
-    ${sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))}
-    ${people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : ""}
+    <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${isNotify ? "搜索推送正文、类别或原因" : "搜索记录里的文字"}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
+    ${filtersHtml}
     <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;

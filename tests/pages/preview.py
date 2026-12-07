@@ -24,7 +24,7 @@ import sys
 import tempfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT, ROOT / "tests"):
@@ -303,6 +303,48 @@ class Handler(SimpleHTTPRequestHandler):
              "/api/hosts/external/candidates": "/api/hosts/external/candidates.json",
              "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
     prefix = ""                                     # --prefix：上面几条也挂在前缀下
+
+    def do_GET(self):
+        u = urlsplit(self.path)
+        if u.path == self.prefix + "/records.json" and u.query:
+            rec_path = Path(self.translate_path(self.prefix + "/records.json"))
+            if rec_path.is_file():
+                from labmon.records import cat_of, notify_category, notify_result
+                data = json.loads(rec_path.read_text(encoding="utf-8"))
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                rows = data.get("rows") or []
+                cat_q, host_q, who_q = q.get("cat") or None, q.get("host") or None, q.get("who") or None
+                to_q, ncat_q, nres_q = (q.get("to") or "").strip().lower() or None, q.get("ncat") or None, q.get("nres") or None
+                words = (q.get("q") or "").lower().split()
+                lim = min(int(q.get("limit") or 200), 1000) if str(q.get("limit") or "200").isdigit() else 200
+                out = []
+                for e in rows:
+                    if cat_q and cat_of(e.get("kind")) != cat_q:
+                        continue
+                    if host_q and host_q not in {e.get("host"), *(e.get("hosts") or [])}:
+                        continue
+                    if who_q and e.get("who") != who_q and who_q not in (e.get("msg") or ""):
+                        continue
+                    if to_q and str(e.get("to") or "").lower() != to_q:
+                        continue
+                    if ncat_q and notify_category(e) != ncat_q:
+                        continue
+                    if nres_q and notify_result(e) != nres_q:
+                        continue
+                    if words:
+                        hay = f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('reason') or ''} {e.get('error') or ''} {e.get('to') or ''} {e.get('project') or ''}".lower()
+                        if not all(w in hay for w in words):
+                            continue
+                    out.append(e)
+                body = json.dumps({"rows": out[:lim], "more": len(out) > lim, "cats": data.get("cats") if "cats" in q else None},
+                                  ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        super().do_GET()
 
     def translate_path(self, path):
         p = urlsplit(path).path

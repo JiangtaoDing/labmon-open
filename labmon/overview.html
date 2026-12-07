@@ -505,6 +505,9 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rr-m > .rr-x:empty { display: none; }
 .rr-k { color: var(--tc); font-weight: 600; font-size: 12px; white-space: nowrap; }
 .rr-d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rr-nwhy { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
+.rr-nwhy.warn { color: var(--warn); }
+.rr-nwhy.bad { color: var(--bad); }
 .rr-tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; color: var(--fg); }
 .rr-ti { font-family: var(--mono); font-weight: 600; color: var(--accent); white-space: nowrap; }
 .rr-tn { overflow-wrap: anywhere; color: var(--fg); }
@@ -856,6 +859,7 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .b-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .b-bad { background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); }
 .b-mute { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
+.b-ncat { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
 .b-acc { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 .b-pool { padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 15px; vertical-align: 1px;
           background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent);

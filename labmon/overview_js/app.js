@@ -265,7 +265,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
-  if (d.lg === "host" || d.lg === "who") return logSet({[d.lg]: t.value});
+  if (["host", "who", "to", "ncat", "nres"].includes(d.lg)) return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
   if ("bok" in d && POP) { POP.ok = t.checked; return render(false); }
@@ -438,7 +438,7 @@ document.addEventListener("click", e => {
     if (lg.disabled) return;
     const k = lg.dataset.lg;
     if (k === "rm") return logSet({[lg.dataset.k]: ""});
-    if (k === "clear") { LGQ = null; return nav("#/log"); }
+    if (k === "clear") { LGQ = null; const cur = route().f || {}; return nav(cur.cat === "notify" ? "#/log?cat=notify" : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
@@ -448,6 +448,8 @@ document.addEventListener("click", e => {
   if (rx) { const k = rx.dataset.rexp; REXP.has(k) ? REXP.delete(k) : REXP.add(k); return render("keep"); }     // 合并的记录：展开、收起
   const rf = e.target.closest?.("[data-rf]");
   if (rf) return route().kind === "log" ? logSet({host: rf.dataset.rf}) : nav(logHref({host: rf.dataset.rf}));   // 记录里的服务器小签：只看它的
+  const rto = e.target.closest?.("[data-rto]");
+  if (rto) return route().kind === "log" ? logSet({cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
   const dn = e.target.closest?.("[data-dnav]");
   if (dn) return stepDrw(+dn.dataset.dnav);
   const rt = e.target.closest?.("[data-rtab]");

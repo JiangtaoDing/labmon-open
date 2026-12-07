@@ -504,6 +504,25 @@ def records() -> list[dict]:
             r(NOW - 6 * 60, "report", "R-demo4 · amy：日志页偶尔空白", report_id="R-demo4", reporter="amy", report_kind="bug",
               project="proj-a", detail="重开浏览器后正常",
               triage={"status": "fixed", "issue": 381, "note": "关联公开单已关闭，修复已合并", "by": "boss", "t": NOW - 70}),
+            r(NOW - 90, "notify", "主机掉线与租期推送已发送（boss）：srv-a 掉线",
+              category="host_lease", channel="bark", result="sent", sent=True, suppressed=False, code="ok",
+              to="boss", title="srv-a 掉线", detail="10:12 起连不上，租期还剩 2 天"),
+            r(NOW - 110, "notify", "主机掉线与租期推送静音跳过（amy）：srv-a 掉线",
+              category="host_lease", channel="ntfy", result="suppressed", sent=False, suppressed=True, code="muted",
+              reason="已关闭「主机掉线与租期」推送类别", to="amy", title="srv-a 掉线", detail="10:12 起连不上"),
+            r(NOW - 140, "session_notify", "proj-a 会话推送已发送（amy → amy）：阶段评测完成",
+              category="session_action", channel="ntfy", result="sent", sent=True, suppressed=False, code="ok",
+              project="proj-a", by="amy", to="amy", title="阶段评测完成", detail="验证集准确率达标，请确认是否继续下一阶段"),
+            r(NOW - 170, "session_notify", "proj-a 会话推送限流拦截（amy → amy）：每项目 10 分钟最多 1 条",
+              category="session_action", channel="ntfy", result="suppressed", sent=False, suppressed=True, code="cooldown",
+              reason="项目 proj-a 刚向 amy 发过推送（每项目 10 分钟最多 1 条）：约 8 分钟后再试",
+              project="proj-a", by="amy", to="amy", title="再次提醒", detail="等待确认下一步参数"),
+            r(NOW - 200, "notify", "项目异常与告警推送发送失败（bob）：磁盘余量不足",
+              category="project_alert", channel="bark", result="failed", sent=False, suppressed=False, code="send_failed",
+              error="HTTP 502", to="bob", title="磁盘余量不足", detail="srv-b 工作盘仅剩 8 GiB"),
+            r(NOW - 240, "notify", "测试推送推送已发送（amy）：labmon 试推",
+              category="test", channel="ntfy", result="sent", sent=True, suppressed=False, code="ok",
+              to="amy", title="labmon 试推", detail="手机推送已连通（12-07 09:30:00）"),
             r(NOW - 50 * H, "unknown_kind", "worker 新加的事件", host="srv-a")]
     return sorted(rows, key=lambda e: -e["t"])
 
@@ -596,8 +615,26 @@ def overview_evil() -> dict:
 def records_evil() -> list[dict]:
     rows = records()
     rows[0]["msg"] = "记" + BAD
-    rows[9]["detail"] = "细" + BAD
-    return rows
+    for r in rows:
+        if r.get("kind") == "config":
+            r["detail"] = "细" + BAD
+            break
+    rows.append({
+        "t": NOW - 50,
+        "kind": "notify",
+        "category": "host_lease",
+        "channel": "bark",
+        "result": "failed",
+        "sent": False,
+        "suppressed": False,
+        "code": "send_failed",
+        "error": "错" + BAD,
+        "to": "u" + BAD,
+        "title": "推" + BAD,
+        "msg": "推" + BAD,
+        "detail": "文" + BAD,
+    })
+    return sorted(rows, key=lambda e: -e["t"])
 
 
 def overview_sparse() -> dict:

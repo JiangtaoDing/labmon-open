@@ -1533,19 +1533,20 @@ def event_view(who: Ident):
     return lambda e: {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
 
 
-_ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk"})
+_ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk", "notify", "session_notify"})
 _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
-SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who")
+SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to")
 
 
 def visible(who: Ident, acc: Access | None = None):
-    """给 records(see=…) 的筛选（#167、#379、#479）：
+    """给 records(see=…) 的筛选（#167、#379、#479、#812）：
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
-      问题报告（report）仅看本人提交；其余仅留与本人主机或项目有关的（_related）。
-    - 管理员保留运维/系统/组内/平台/账号/报告/共享盘类事件；凡带项目归属的队列/调度/池/会话/配置事件仅放行 admin_projects，
+      问题报告（report）仅看本人提交；推送审计（notify / session_notify）严格仅看推给本人（to == who.name，大小写不敏感）；
+      其余仅留与本人主机或项目有关的（_related）。
+    - 管理员保留运维/系统/组内/平台/账号/报告/共享盘/全部成员推送审计类事件；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects，
       他人个人私有主机与他人临时主机的事件一律过滤。"""
     if who.role == "admin":
         adm_projs = admin_projects(who)
@@ -1567,11 +1568,15 @@ def visible(who: Ident, acc: Access | None = None):
         _see_admin.fields = SEE_FIELDS
         return _see_admin
     acc = acc or access(who)
+    me_low = who.name.lower()
 
     def _see(e: dict) -> bool:
         k = e.get("kind")
         if k == "report":
             return e.get("reporter") == who.name
+        if k in ("notify", "session_notify"):
+            to_u = e.get("to")
+            return isinstance(to_u, str) and to_u.lower() == me_low
         return not (cat_of(k) in FLEET_CATS or str(k or "").startswith("fleet_")
                     or k in ("account", "hostcheck", "maint", "server", "report_triage") or e.get("who")) and _related(e, acc)
     _see.fields = SEE_FIELDS
@@ -2656,6 +2661,14 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         if isinstance(snap.get("colors"), dict):
             out["colors"] = {k: v for k, v in snap["colors"].items() if k in vis_projs}
         out["proj_meta"] = _admin_proj_meta(snap, vis_projs)
+        users_dict = _read()["users"]
+        if users_dict:
+            links = people_of(users_dict)
+            out["accounts"] = [
+                {"name": k, "person": p if (p and not err) else None}
+                for k in sorted(users_dict, key=str.lower)
+                for p, err in (links.get(k, (None, None)),)
+            ]
         if "disk" in snap:
             out["disk"] = _view_disk(who, snap, adm_projs, lite=lite)
         hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()

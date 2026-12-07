@@ -268,9 +268,9 @@ class GatesTest(Base):
         # 备用不发系统通知（主那台发）；租约自己的那条 force 照发
         with mock.patch.dict(os.environ), mock.patch.object(S, "_popup") as pop, mock.patch.object(S, "user_push", return_value=None):
             os.environ.pop("LABMON_NO_NOTIFY", None)
-            S.notify(["x 掉线"])
+            S.notify(["x 掉线"], cat="host_lease")
             self.assertFalse(pop.called)
-            S.notify(["转为备用"], force=True)
+            S.notify(["转为备用"], force=True, cat="service")
             self.assertTrue(pop.called)
 
     def test_http(self):
