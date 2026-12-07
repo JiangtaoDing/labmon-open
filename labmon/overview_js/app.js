@@ -30,7 +30,7 @@ function sessionBar() {
     : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${autoOn ? `；${autoLabel}已暂停，请补登后恢复` : ""}</span>`;
   return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
 }
-// 总览「主机」卡片标题行右侧常驻平台登录态与有效期胶囊（#750）：仅对具平台操作许可且有 session 摘要的管理员展示；
+// 总览顶栏与全部主机页标题行常驻平台登录态与有效期胶囊（#750）：仅对具平台操作许可且有 session 摘要的管理员展示；
 // 顶部 #sessbar 未展开时直接复用唯一 plogin 弹窗支持提前续登，#sessbar 已展开时仅显示状态文字避免重复弹窗与重复 id
 function homeSessionPill() {
   const m = sessionMeta();
@@ -71,6 +71,7 @@ function syncTopHeight() {
 }
 function setTop(html) {
   if (html === TOP_LAST) return false;
+  if (document.activeElement?.id === "fcapin") FFOCUS = "fcapin";
   document.getElementById("top").innerHTML = TOP_LAST = html;
   syncTopHeight();
   return true;

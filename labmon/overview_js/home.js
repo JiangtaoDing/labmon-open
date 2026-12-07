@@ -712,11 +712,6 @@ function homeColabCard() {
   }
   return `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
 }
-// 总览顶栏下方轻量状态微条（#789）：管理员平台登录胶囊脱离主机卡标题，避免撑高 375px 顶栏且不受主机区隐藏/调序影响
-function homeStatusStrip() {
-  const pill = homeSessionPill();
-  return pill ? `<div class="home-sbar">${pill}</div>` : "";
-}
 // 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825）
 function homeOnboardState() {
   const myPoolList = D.pool?.pools || [];
@@ -897,7 +892,7 @@ function home(opts = {}) {
   const svcAlertHtml = hidden.has("svc") ? svcHiddenAlertBar() : "";
   const safetyHtml = alertsHtml + svcAlertHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
-  let s = intro + homeStatusStrip() + (safetyHtml && !alertsAfterKpi ? safetyHtml : "");
+  let s = intro + (safetyHtml && !alertsAfterKpi ? safetyHtml : "");
   let shownMods = 0;
   for (const id of activeOrder) {
     const body = renderMod[id]();

@@ -101,6 +101,10 @@ body.mini .sfoot .nav { width: 40px; }
 #main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; }
 .bar-top { position: sticky; top: 0; z-index: 3; background: var(--card); border-bottom: 1px solid var(--line);
            padding: 10px 20px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bar-top:has(.pop) { z-index: 9; }
+.bar-top .psess { flex: none; max-width: 100%; }
+.bar-top .psess-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 861px) { .bar-top .psess .pop { left: 0; right: auto; } }
 .bar-top h1 { font-size: 16px; font-weight: 650; margin: 0; }
 .bar-top:has(.project-title) { gap: 4px 10px; }
 .project-title { flex: 1 1 0; min-width: 4em; display: flex; gap: 6px; align-items: center; }
@@ -144,8 +148,7 @@ body.mini .sfoot .nav { width: 40px; }
 .alerts:not(.al-open) .al-more { display: none; }
 .mob, .mob-only { display: none; }
 .al-tgl { margin-top: 2px; }
-/* 总览标准化模块容器、顶栏状态微条、前置「项目与调度」融合卡与高密度紧凑主机条（#789） */
-.home-sbar { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 8px; }
+/* 总览标准化模块容器、前置「项目与调度」融合卡与高密度紧凑主机条（#789） */
 .home-mod { scroll-margin-top: 64px; }
 .home-mod + .home-mod, .home-mod + .alerts, .alerts + .home-mod { margin-top: 12px; }
 .home-mod > .card, .home-mod > .kpis { margin-top: 0; margin-bottom: 0; }
@@ -1644,7 +1647,6 @@ body.more-open { overflow: hidden; }
   .mob { display: inline; }
   .mob-only { display: block; }
   .alerts:not(.al-open) .al-dsk { display: none; }
-  .home-sbar { justify-content: flex-start; margin-bottom: 6px; }
   .home-mod + .home-mod, .home-mod + .alerts, .alerts + .home-mod { margin-top: 9px; }
   .prow-rule { order: 9; flex-basis: 100%; }
   .prow { grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 8px 2px; }
@@ -1935,6 +1937,7 @@ body.more-open { overflow: hidden; }
   .cs-mode label { flex: 1 1 0; justify-content: center; }
 }
 @media (max-width: 600px) {          /* 共享盘与 Drive 分布表（#108、#768）、Colab 窄屏排版、主机资源行与记录工具栏（#354） */
+  .bar-top .psess { order: 9; }
   /* 存储总览卡 2 列 KPI 防溢出与优雅换行（#768） */
   [data-storage-card] .kpi { min-width: 0; }
   [data-storage-card] .kpi .v { font-size: 15px; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }

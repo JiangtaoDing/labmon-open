@@ -1265,7 +1265,7 @@ module.exports = function register(ctx) {
     const modOrder = [...h.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
     ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
       "总览 7 个标准模块顺序不符：" + JSON.stringify(modOrder));
-    const idxSbar = h.indexOf('class="home-sbar"');
+    ok(!h.includes('class="home-sbar"'), "不应再渲染独立整行 .home-sbar 状态微条");
     const idxKpi = h.indexOf('id="hmod-kpi"');
     const idxAl = h.indexOf('id="home-alerts"');
     const idxProj = h.indexOf('id="hmod-projects"');
@@ -1274,13 +1274,21 @@ module.exports = function register(ctx) {
     const idxColab = h.indexOf('id="hmod-colab"');
     const idxSvc = h.indexOf('id="hmod-svc"');
     const idxRec = h.indexOf('id="hmod-rec"');
-    ok(idxSbar >= 0 && idxSbar < idxKpi && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxColab && idxColab < idxSvc && idxSvc < idxRec,
-      "总览模块位置顺序应严格满足 状态微条 < KPI < 告警 < 项目与调度 < 任务 < 主机概况 < Colab < 看板服务 < 记录");
+    ok(idxKpi >= 0 && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxColab && idxColab < idxSvc && idxSvc < idxRec,
+      "总览模块位置顺序应严格满足 KPI < 告警 < 项目与调度 < 任务 < 主机概况 < Colab < 看板服务 < 记录");
 
-    // 2. 管理员 homeSessionPill 脱离主机卡标题、落在 .home-sbar；隐藏 hosts 模块时胶囊仍在
-    ok(h.indexOf('id="home-psess"') > idxSbar && h.indexOf('id="home-psess"') < idxKpi, "homeSessionPill 应位于顶部 .home-sbar 状态微条内，不再耦合在主机卡标题里");
+    // 2. 管理员 homeSessionPill 嵌入总览顶栏标题右侧（不再单占一行）；隐藏 hosts 模块时胶囊仍在顶栏
+    const topH = el(C, "top").innerHTML, viewH = el(C, "view").innerHTML;
+    clean(topH, "#789 总览顶栏");
+    ok(!viewH.includes('id="home-psess"'), "homeSessionPill 不应再落在 #view 内容区");
+    const idxH1 = topH.indexOf("<h1>调度总览</h1>");
+    const idxPsess = topH.indexOf('id="home-psess"');
+    const idxSp = topH.indexOf('class="sp"');
+    ok(idxH1 >= 0 && idxPsess > idxH1 && idxPsess < idxSp, "homeSessionPill 应嵌入顶栏 <h1>调度总览</h1> 右侧");
+    has(ovHtml, ".bar-top:has(.pop) { z-index: 9; }", "顶栏展开浮窗时应抬升 z-index 防被下方卡片遮挡");
+    ok(!ovHtml.includes(".home-sbar"), "不再残留旧 .home-sbar 样式规则");
     const hNoHosts = run(C, 'home({hidden: ["hosts", "kpi"]})');
-    has(hNoHosts, 'id="home-psess"', "隐藏 hosts/kpi 模块后，状态微条中的平台登录胶囊仍保留");
+    has(el(C, "top").innerHTML, 'id="home-psess"', "隐藏 hosts/kpi 模块后，顶栏中的平台登录胶囊仍保留");
     has(hNoHosts, 'id="home-alerts"', "隐藏 kpi 后，安全告警框必须始终置顶且不可隐藏");
     ok(hNoHosts.indexOf('id="home-alerts"') < hNoHosts.indexOf('id="hmod-projects"'), "隐藏 kpi 时告警框应置顶于所有模块最前");
     const hReorder = run(C, 'home({order: ["hosts", "projects", "tasks"]})');

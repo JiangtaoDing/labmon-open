@@ -686,6 +686,7 @@ function topbar(r) {
   const age = Date.now() / 1000 - gen, stale = age > 300;
   let title = "调度总览", crumbs = null, extra = "", rightAct = "";
   if (r.kind === "home") {
+    extra = homeSessionPill();
     rightAct = `<button type="button" class="btn home-cust-btn" data-drw="${esc(DH.homeCustom())}" ${tip("自定义总览模块顺序、显隐、展示密度与置顶")} aria-label="自定义总览">${icon("sliders")}<span class="dsk">自定义</span></button>`;
   } else if (r.kind === "hosts") {
     title = "主机";

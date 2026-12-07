@@ -715,24 +715,25 @@ module.exports = function register(ctx) {
 
   t("overview", "#750 总览常驻平台登录有效期胶囊（唯一 plogin 弹窗）与移动端 .pop 防失焦位移及表单提交", () => {
     const count = (s, sub) => s.split(sub).length - 1;
-    // 1. 正常登录态（state="ok"）：无 #sessbar，主机卡标题行显示剩余有效期胶囊与唯一 plogin 续登按钮
+    // 1. 正常登录态（state="ok"）：无 #sessbar，总览顶栏显示剩余有效期胶囊与唯一 plogin 续登按钮
     const OV_OK = structuredClone(OV);
     OV_OK.fleet.ops.session = {logged_in: true, at: OV.generated - 12 * 3600, until: OV.generated + 36 * 3600, state: "ok", probe_t: OV.generated - 900, probe_err: null, lost_at: null, lost_why: null};
     const OO = ovCtx(OV_OK, RR, "#/");
     run(OO, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    const hOk = el(OO, "view").innerHTML;
+    const topOk = el(OO, "top").innerHTML, viewOk = el(OO, "view").innerHTML, hOk = topOk + viewOk;
     clean(hOk, "#750 home ok");
     ok(!hOk.includes('id="sessbar"'), "正常态不渲染 #sessbar");
-    has(hOk, 'id="home-psess"', "正常态应渲染平台登录有效期胶囊");
-    has(hOk, "平台登录 · 剩 ", "正常态应显示剩余有效期");
-    has(hOk, run(OO, `ts(${OV_OK.fleet.ops.session.until})`), "悬停提示应含精确到期时刻");
-    has(hOk, run(OO, `ts(${OV_OK.fleet.ops.session.probe_t})`), "悬停提示应含最近探活时刻");
+    has(topOk, 'id="home-psess"', "正常态应在总览顶栏渲染平台登录有效期胶囊");
+    ok(!viewOk.includes('id="home-psess"'), "正常态平台登录有效期胶囊不应留在内容区");
+    has(topOk, "平台登录 · 剩 ", "正常态应显示剩余有效期");
+    has(topOk, run(OO, `ts(${OV_OK.fleet.ops.session.until})`), "悬停提示应含精确到期时刻");
+    has(topOk, run(OO, `ts(${OV_OK.fleet.ops.session.probe_t})`), "悬停提示应含最近探活时刻");
     ok(count(hOk, 'id="home-plogin"') === 1, "正常态全页应仅渲染 1 处 home-plogin 按钮");
-    has(hOk, ">续登</button>", "正常态胶囊应提供「续登」按钮");
+    has(topOk, ">续登</button>", "正常态胶囊应提供「续登」按钮");
 
     // 打开 plogin 弹窗：全页仅 1 处弹窗，且 capBox 为语义化 <form method="post" data-fop-form="go">
     run(OO, 'POP = {k: "plogin", id: "", route: "#/", trigger: "home-plogin"}; FCAP = {code: "AB12", tok: "t1", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(false)');
-    const hCap = el(OO, "view").innerHTML;
+    const hCap = el(OO, "top").innerHTML + el(OO, "view").innerHTML;
     clean(hCap, "#750 plogin capBox");
     ok(count(hCap, 'id="home-plogin"') === 1, "展开弹窗时全页仍仅 1 处 home-plogin");
     ok(count(hCap, 'id="fcapin"') === 1, "展开弹窗时全页应仅 1 处验证码输入框");
@@ -748,9 +749,9 @@ module.exports = function register(ctx) {
     OV_EX.fleet.ops.session = {logged_in: true, at: OV.generated - 40 * 3600, until: OV.generated + 8 * 3600, state: "expiring", probe_t: OV.generated - 600, probe_err: null, lost_at: null, lost_why: null};
     const OEX = ovCtx(OV_EX, RR, "#/");
     run(OEX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; POP = {k: "plogin", id: ""}; FCAP = {code: "EF56", tok: "t3", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(true)');
-    const hEx = el(OEX, "view").innerHTML;
-    has(hEx, 'id="sessbar"', "expiring 应显示 #sessbar");
-    has(hEx, 'class="psess warn" id="home-psess"', "expiring 胶囊应标橙");
+    const topEx = el(OEX, "top").innerHTML, viewEx = el(OEX, "view").innerHTML, hEx = topEx + viewEx;
+    has(viewEx, 'id="sessbar"', "expiring 应显示 #sessbar");
+    has(topEx, 'class="psess warn" id="home-psess"', "expiring 胶囊应标橙且位于顶栏");
     ok(count(hEx, 'id="home-plogin"') === 1, "expiring 时全页只能有 1 处 home-plogin（不重复）");
     ok(count(hEx, 'id="fcapin"') === 1, "expiring 展开弹窗时全页只能有 1 处 fcapin（无双弹窗）");
 
@@ -761,18 +762,18 @@ module.exports = function register(ctx) {
     OV_NONE.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
     const ON = ovCtx(OV_NONE, RR, "#/");
     run(ON, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    const hNone = el(ON, "view").innerHTML;
+    const topNone = el(ON, "top").innerHTML, viewNone = el(ON, "view").innerHTML, hNone = topNone + viewNone;
     ok(!hNone.includes('id="sessbar"'), "自动运维关闭且未登录时不渲染 #sessbar");
-    has(hNone, 'class="psess bad" id="home-psess"', "未登录胶囊应标红");
-    has(hNone, "平台未登录", "未登录应显示「平台未登录」");
+    has(topNone, 'class="psess bad" id="home-psess"', "未登录胶囊应标红且位于顶栏");
+    has(topNone, "平台未登录", "未登录应显示「平台未登录」");
     ok(count(hNone, 'id="home-plogin"') === 1, "未登录胶囊应提供唯一 home-plogin 按钮");
-    has(hNone, ">登录</button>", "未登录胶囊按钮文案应为「登录」");
+    has(topNone, ">登录</button>", "未登录胶囊按钮文案应为「登录」");
 
     // 4. 非管理员或无平台操作许可的管理员不展示胶囊
     run(OO, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
-    ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "普通用户不应展示平台登录有效期胶囊");
+    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "普通用户不应展示平台登录有效期胶囊");
     run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
+    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
 
     // 4b. #775 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台登录提示条与唯一 #home-plogin 契约
     const OV_LOST2 = structuredClone(OV_OK);
