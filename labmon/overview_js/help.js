@@ -458,9 +458,9 @@ const HELP_TIPS = {
   },
   acc_push: {
     title: "Bark / ntfy 推送密钥怎么拿",
-    def: "Bark（iOS）填设备 key、ntfy（安卓/多端）填自定义随机主题名，保存后点「测试推送」立刻验证。",
+    def: "Bark（iOS）填设备 key、ntfy（安卓/多端）填自定义随机主题名，保存后点「测试推送」立刻验证；配置好后可在卡片内直接勾选开关各类推送。",
     pts: [
-      "Bark：打开 App 看首页 https://api.day.app/<这段就是Key>/...，只复制域名后那段字符（不要填整条链接），加密密钥日常可留空。",
+      "Bark：打开 App 看首页 https://api.day.app/<这段就是Key>/...，只复制域名后那段字符（若误贴同服完整链接，保存时会自动提取设备 key），加密密钥日常可留空。",
       "ntfy：在 App 点 + 订阅一个不易被猜到的随机主题名（如 labmon-alice-9x4k），把同名填进下方，公开服（ntfy.sh）访问令牌留空即可。",
     ],
     sec: "faq",

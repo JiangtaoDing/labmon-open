@@ -194,31 +194,37 @@ def _personal_push(conf: dict) -> dict:
     return P.personal(conf, _trusted_servers(conf["push"]))
 
 
-def push_view(name: str, *, admin: bool = False, now: float | None = None) -> dict:
+def push_view(name: str, *, admin: bool = False, now: float | None = None, include_quota: bool = True) -> dict:
     """「我的账号」的推送一节：{set 填了没有, target 打码的目标（push.target）, kind, server, encrypted / token 有没有,
-    mute 静音类别, cats 可选类别, session 实验会话主动推送规则, session_status 实时命中状态与节假日表状态, error 写坏了的原因}；密钥不出。"""
+    mute 静音类别, cats 可选类别, session 实验会话主动推送规则, session_status 实时命中状态与节假日表状态,
+    session_quota 24h 会话推送已用量与上限（include_quota=True 时）, error 写坏了的原因}；密钥不出。"""
     cats = P.event_cats(admin=admin)
     hfile = cn_holidays_file()
+    quota = None
+    if include_quota:
+        from . import records as RC
+        quota = RC.session_notify_usage(name, admin=admin, now=now)
+    extra = {"session_quota": quota} if quota is not None else {}
     try:
         c = user_push(name)
     except ConfigError as e:
         st = P.allow_session(None, None, now=now, holiday_file=hfile)
-        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, "error": str(e)}
+        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, "error": str(e), **extra}
     if not c:
         st = P.allow_session(None, None, now=now, holiday_file=hfile)
-        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
+        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, **extra}
     sess = c.get("session") if c.get("session") is not None else P.default_session()
     st = P.allow_session(c, None, now=now, holiday_file=hfile)
     return {"set": True, "target": P.target(c), "kind": c["push"], "server": c["server"],
             "encrypted": bool(c.get("encrypt_key")), "token": bool(c.get("token")),
             "mute": list(c.get("mute") or []), "cats": cats,
-            "session": sess, "session_status": st}
+            "session": sess, "session_status": st, **extra}
 
 
 def set_user_push(name: str, form: dict | None) -> str:
     """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}, mute?, session?} 或 {push, ntfy: {topic, server?, token?}, mute?, session?}）；
-    为空或显式传 push 为空是删掉；不含 push 仅含 mute / session、或同渠道带 keep_credentials=True 时保留已保存的密钥原文，只更新对应字段；
-    更换通道或密钥未显式传 session 时自动保留原有 [session] 规则，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
+    为空或显式传 push 为空是删掉；不含 push 仅含 mute / session、或同渠道带 keep_credentials=True 时保留已保存的密钥原文与自建 server，只更新对应字段；
+    clear_secret=True 时清除已保存的 encrypt_key / token；更换通道或密钥未显式传 mute / session 时自动保留原有偏好，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
     f = user_push_file(name)
     if not form or ("push" in form and form.get("push") in (None, "")):
         f.unlink(missing_ok=True)
@@ -258,9 +264,13 @@ def set_user_push(name: str, form: dict | None) -> str:
                 sec[need] = prev_cur[need]
             if not sec.get("server") and prev_cur.get("server"):
                 sec["server"] = prev_cur["server"]
-            if not sec.get(opt) and prev_cur.get(opt) and not form.get("clear_secret"):
+            if form.get("clear_secret"):
+                sec.pop(opt, None)
+            elif not sec.get(opt) and prev_cur.get(opt):
                 sec[opt] = prev_cur[opt]
             merged[kind] = sec
+    if "mute" not in form and prev_cur and prev_cur.get("mute"):
+        merged["mute"] = list(prev_cur["mute"])
     if "session" not in form and prev_cur and prev_cur.get("session") is not None:
         merged["session"] = prev_cur["session"]
     try:

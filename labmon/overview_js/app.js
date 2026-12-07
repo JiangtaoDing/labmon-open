@@ -274,7 +274,8 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("bfor" in d && POP?.sel) { t.checked ? POP.sel.add(d.bfor) : POP.sel.delete(d.bfor); return; }
   if ("owner" in d && POP?.k === "owner") { POP.owner = t.value; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
-  if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
+  if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
+  if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
   if ("colabSub" in d && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[d.colabSub] = t.value; return; }
@@ -310,6 +311,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.sesstime) sessInput(e.target);
+  if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
   if (e.target.dataset?.colabSub && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[e.target.dataset.colabSub] = e.target.value; }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;

@@ -380,6 +380,100 @@ class PersonalNotifyTest(NotifyBase):
         self.assertNotIn("DEVKEY999", str(S.push_view("amy")))
         self.assertNotIn("fedcba9876543210", str(S.push_view("amy")))
 
+    def test_same_channel_key_swap_keeps_secret_server_mute_and_clear_secret(self):
+        from labmon import users as U
+        # 宿主机上管理员配置了自建 Bark server + 加密密钥 + mute + session
+        custom_srv = "https://bark.lab.example/sub"
+        sess = {"projects": ["p1"], "tz": "Asia/Shanghai", "cn_holidays": True,
+                "windows": [{"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "09:00"}]}
+        f = S.user_push_file("boss")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(P.dump({
+            "push": "bark", "server": custom_srv, "key": "OLDKEY111", "encrypt_key": ENC_KEY,
+            "mute": ["service"], "session": sess,
+        }), encoding="utf-8")
+        with mock.patch.object(U, "admins", return_value=["boss"]):
+            # 1. 同渠道换新 key、留空加密密钥且不传 server/mute/session：全部保留不清空
+            S.set_user_push("boss", {"push": "bark", "keep_credentials": True, "bark": {"key": "NEWKEY222"}})
+            cur = S.user_push("boss")
+            self.assertEqual(cur["key"], "NEWKEY222")
+            self.assertEqual(cur["encrypt_key"], ENC_KEY)
+            self.assertEqual(cur["server"], custom_srv)
+            self.assertEqual(cur["mute"], ["service"])
+            self.assertEqual(cur["session"], sess)
+            # 2. 勾选 clear_secret=True 单独清除加密密钥，保留 key、自建 server、mute、session
+            S.set_user_push("boss", {"push": "bark", "keep_credentials": True, "clear_secret": True, "bark": {}})
+            cur2 = S.user_push("boss")
+            self.assertEqual(cur2["key"], "NEWKEY222")
+            self.assertIsNone(cur2.get("encrypt_key"))
+            self.assertEqual(cur2["server"], custom_srv)
+            self.assertEqual(cur2["mute"], ["service"])
+            self.assertEqual(cur2["session"], sess)
+            v = S.push_view("boss", admin=True)
+            self.assertFalse(v["encrypted"])
+            self.assertEqual(v["server"], custom_srv)
+            # 3. ntfy 同渠道换 topic 保 token，再 clear_secret 清 token
+            S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "old-t", "token": "tk-123"}, "mute": ["host_lease"]})
+            S.set_user_push("amy", {"push": "ntfy", "keep_credentials": True, "ntfy": {"topic": "new-t"}})
+            ac = S.user_push("amy")
+            self.assertEqual(ac["topic"], "new-t")
+            self.assertEqual(ac["token"], "tk-123")
+            self.assertEqual(ac["mute"], ["host_lease"])
+            S.set_user_push("amy", {"push": "ntfy", "keep_credentials": True, "clear_secret": True, "ntfy": {"token": "ignored"}})
+            ac2 = S.user_push("amy")
+            self.assertEqual(ac2["topic"], "new-t")
+            self.assertIsNone(ac2.get("token"))
+            self.assertEqual(ac2["mute"], ["host_lease"])
+
+    def test_bark_url_normalize_and_reject_mismatched_server(self):
+        from labmon import users as U
+        # 1. 官方服自动提取完整链接中的设备 key
+        S.set_user_push("amy", {"push": "bark", "bark": {"key": "https://api.day.app/AbCdEf123456/测试标题/测试正文?sound=minuet"}})
+        self.assertEqual(S.user_push("amy")["key"], "AbCdEf123456")
+        self.assertEqual(S.user_push("amy")["server"], "https://api.day.app")
+        # 2. 官方服拒绝贴入其他服务器地址、缺 key、/push 路径与含斜杠非 URL
+        for bad_key in (
+            "https://other-bark.example/AbCdEf123456/test",
+            "https://api.day.app/",
+            "https://api.day.app/push",
+            "api.day.app/AbCdEf123456",
+            "AbCdEf123456/正文",
+            "AbCd Ef",
+        ):
+            with self.assertRaises(ConfigError, msg=f"应拒绝非法 Bark key: {bad_key!r}"):
+                S.set_user_push("amy", {"push": "bark", "bark": {"key": bad_key}})
+        # 3. 管理员自建服（含路径前缀）：同服链接自动提取，官方服链接明确拦截不误提取
+        custom_srv = "https://bark.lab.example/sub"
+        f = S.user_push_file("boss")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(P.dump({"push": "bark", "server": custom_srv, "key": "INITKEY"}), encoding="utf-8")
+        with mock.patch.object(U, "admins", return_value=["boss"]):
+            S.set_user_push("boss", {"push": "bark", "keep_credentials": True,
+                                     "bark": {"key": f"{custom_srv}/SelfHostedKey9/hello"}})
+            self.assertEqual(S.user_push("boss")["key"], "SelfHostedKey9")
+            self.assertEqual(S.user_push("boss")["server"], custom_srv)
+            with self.assertRaises(ConfigError) as cm:
+                S.set_user_push("boss", {"push": "bark", "keep_credentials": True,
+                                         "bark": {"key": "https://api.day.app/WrongServerKey/hello"}})
+            self.assertIn(custom_srv, str(cm.exception))
+
+    def test_push_view_session_quota_matches_records_and_include_flag(self):
+        from labmon import records as RC
+        t0 = _cn_ts(2026, 3, 2, 12, 0)
+        # 2 条 24h 内已发送、1 条拦截、1 条失败、1 条超过 24h 的旧发送
+        RC.commit_session_notify("p1", "amy", "amy", sent=True, suppressed=False, code="ok", text="m1", now=t0 - 3600)
+        RC.commit_session_notify("p2", "amy", "amy", sent=True, suppressed=False, code="ok", text="m2", now=t0 - 600)
+        RC.commit_session_notify("p1", "amy", "amy", sent=False, suppressed=True, code="outside_window", text="m3", now=t0 - 300)
+        RC.commit_session_notify("p1", "amy", "amy", sent=False, suppressed=False, code="send_failed", text="m4", now=t0 - 120)
+        RC.commit_session_notify("p1", "amy", "amy", sent=True, suppressed=False, code="ok", text="old", now=t0 - 90000)
+        v_user = S.push_view("amy", admin=False, now=t0)
+        self.assertEqual(v_user["session_quota"], {"used": 2, "limit": RC.NOTIFY_DAY_USER})
+        self.assertEqual(v_user["session_quota"], RC.session_notify_usage("amy", admin=False, now=t0))
+        v_adm = S.push_view("boss", admin=True, now=t0)
+        self.assertEqual(v_adm["session_quota"], {"used": 0, "limit": RC.NOTIFY_DAY_ADMIN})
+        v_noq = S.push_view("amy", admin=False, now=t0, include_quota=False)
+        self.assertNotIn("session_quota", v_noq)
+
     def test_notify_filters_by_category_and_test_push_bypasses(self):
         from labmon import users as U
         S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-t"}, "mute": ["host_lease"]})

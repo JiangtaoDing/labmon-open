@@ -72,6 +72,11 @@ async function accPost(path, body, k, reload, after) {
   if (ok) { accLoad(reload); if (reload !== "me" && body?.name === ME?.name) accLoad("me"); }
 }
 const AV_SIZE = 160, AV_MAX_FILE = 10 * 1024 * 1024, AV_MAX_OUT = 120 * 1024;
+function syncMyPush(p) {
+  if (!p || typeof p !== "object") return;
+  if (ME) ME = {...ME, push: p};
+  if (ACC.me) ACC.me = {...ACC.me, push: p};
+}
 function syncMyAvatar(v) {
   const val = v || null;
   if (ME) ME = {...ME, avatar_v: val};
@@ -176,12 +181,16 @@ async function accAct(act, d = {}) {
   if (act === "hostsgo" && popIs("acc-hosts", n)) return accPost("users/hosts", {name: n, hosts: [...POP.sel]}, "list", "users");
   if (act === "push") {
     const P = (ACC.me || ME).push || {};
-    popToggle("acc-push", ME.name, {kind: P.kind || "bark", mute: new Set(P.mute || [])}); ACC.err = null; return render(false);
+    popToggle("acc-push", ME.name, {
+      kind: P.kind || "bark",
+      drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}},
+    });
+    ACC.err = null; return render(false);
   }
   if (act === "pushrm") {
     popToggle("acc-pushrm", ME.name); ACC.err = null; return render(false);
   }
-  if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me");
+  if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me", j => syncMyPush(j.push));
   if (act === "pushtest") return accPost("push/test", {}, "push", "me");
   if (act === "av-pick") { document.getElementById("acavfile")?.click(); return; }
   if (act === "av-cancel") { ACC.av = null; ACC.err = null; return render(false); }
@@ -300,19 +309,28 @@ async function accAct(act, d = {}) {
     return render(false);
   }
   if (act === "pushgo" && popIs("acc-push", ME.name)) {
-    const P = (ACC.me || ME).push || {}, k = POP.kind, target = v("acpushkey").trim(), secret = v("acpushsecret");
-    const mute = [...(POP.mute || [])];
+    const P = (ACC.me || ME).push || {}, k = POP.kind || "bark", dr = pushDraft(k);
+    const target = (dr.key || v("acpushkey")).trim();
+    const hasSecret = k === "bark" ? !!P.encrypted : !!P.token;
     const sameSet = !!(P.set && P.kind === k);
-    if (!target) {
-      if (sameSet && !secret) return accPost("push", {mute}, "push", "me");
-      if (sameSet) {
-        const conf = k === "bark" ? {encrypt_key: secret} : {token: secret};
-        return accPost("push", {push: k, keep_credentials: true, [k]: conf, mute}, "push", "me");
+    const clearSecret = !!(sameSet && hasSecret && dr.clear);
+    const secret = clearSecret ? "" : (dr.secret || v("acpushsecret"));
+    if (sameSet) {
+      if (!target && !secret && !clearSecret) {
+        ACC.err = {k: "pop", m: "未填写新密钥或勾选清除项，配置无变化"}; return render(false);
       }
+      const conf = {};
+      if (target) conf[k === "bark" ? "key" : "topic"] = target;
+      if (secret) conf[k === "bark" ? "encrypt_key" : "token"] = secret;
+      const body = {push: k, keep_credentials: true, [k]: conf};
+      if (clearSecret) body.clear_secret = true;
+      return accPost("push", body, "push", "me", j => syncMyPush(j.push));
+    }
+    if (!target) {
       ACC.err = {k: "pop", m: k === "bark" ? "要填 Bark 推送密钥" : "要填 ntfy 主题"}; return render(false);
     }
     const conf = k === "bark" ? {key: target, encrypt_key: secret} : {topic: target, token: secret};
-    return accPost("push", {push: k, [k]: conf, mute}, "push", "me");
+    return accPost("push", {push: k, [k]: conf}, "push", "me", j => syncMyPush(j.push));
   }
   if (act === "showx") { ACC.show = null; return render(false); }
   if (act === "out") { await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
@@ -552,7 +570,7 @@ function sessAct(act, ds = {}) {
     if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
     const err = sessValidate(d);
     if (err) { ACC.err = {k: "sess", m: err}; return render(false); }
-    return accPost("push", {session: sessPayload(d)}, "sess", "me", () => { ACC.sess = null; });
+    return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
   }
 }
 function sessWinNote(w) {
@@ -596,9 +614,14 @@ function sessionPushSec(M) {
   const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
   const candProjs = [...new Set([...(M.admin ? (D.projects || []).map(p => p.id) : (M.own || [])), ...d.projects])];
   const dirty = JSON.stringify(sessPayload(d)) !== d.src;
+  const q = P.session_quota || {};
+  const qLimit = Number.isFinite(Number(q.limit)) && Number(q.limit) > 0 ? Number(q.limit) : (M.admin ? 100 : 30);
+  const qUsed = Number.isFinite(Number(q.used)) && Number(q.used) >= 0 ? Number(q.used) : 0;
+  const qCls = qUsed >= qLimit ? "b-bad" : qUsed >= Math.ceil(qLimit * 0.8) ? "b-warn" : "b-mute";
   const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${st.allowed ? "当前允许推送" : "当前拦截"}</span>
         <span>${esc(st.reason || "默认关闭")}</span>
-        ${st.day_kind ? `<span class="badge b-mute">${esc(SESS_DAY_KIND[st.day_kind] || st.day_kind)}</span>` : ""}</div>`;
+        ${st.day_kind ? `<span class="badge b-mute">${esc(SESS_DAY_KIND[st.day_kind] || st.day_kind)}</span>` : ""}
+        <span class="badge ${qCls}">24 小时已用 ${qUsed} / ${qLimit} 条</span></div>`;
   const holWarn = hs.warning && d.cn_holidays ? `<div class="sess-warn">${esc(hs.warning)}</div>` : "";
   const modeBtns = [["off", "关闭"], ["all", "全部本人项目"], ["pick", "指定项目"]].map(([k, label]) =>
     `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${label}</button>`).join("");
@@ -648,15 +671,60 @@ function sessionPushSec(M) {
       </div>
     </div>${accLine("sess")}`, helpTip("acc_sess_push"));
 }
+const PUSH_DEF_SERVERS = {bark: "https://api.day.app", ntfy: "https://ntfy.sh"};
+function pushDraft(kind = POP?.kind || "bark") {
+  if (!POP) return {key: "", secret: "", clear: false};
+  POP.drafts ||= {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}};
+  const k = kind === "ntfy" ? "ntfy" : "bark";
+  POP.drafts[k] ||= {key: "", secret: "", clear: false};
+  return POP.drafts[k];
+}
+function pushBarkUrlHint(val, server) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  const srv = String(server || PUSH_DEF_SERVERS.bark).replace(/\/+$/, "");
+  if (/^https?:\/\//i.test(s)) {
+    const low = s.toLowerCase(), pref = srv.toLowerCase() + "/";
+    if (low.startsWith(pref)) return "检测到完整 Bark 链接：保存时将自动提取设备 key";
+    return `注意：链接域名与当前生效地址（${srv}）不一致，保存将被拦截，请只填域名后的设备 key`;
+  }
+  if (/[\s/?#]/.test(s)) return "注意：设备 key 不能含 /、?、# 或空白，请只填域名后的随机字符段";
+  return "";
+}
+function pushDraftInput(el) {
+  if (POP?.k !== "acc-push") return;
+  const field = el.dataset.pushf, k = POP.kind || "bark", dr = pushDraft(k);
+  if (field === "key" || field === "secret") dr[field] = el.value;
+  if (field === "key" && k === "bark") {
+    const P = (ACC.me || ME)?.push || {};
+    const srv = (P.set && P.kind === "bark" && P.server) ? P.server : PUSH_DEF_SERVERS.bark;
+    const hintEl = document.getElementById("acpushhint");
+    if (hintEl) hintEl.textContent = pushBarkUrlHint(el.value, srv);
+  }
+}
+function pushCatToggle(catId, checked) {
+  const M = ACC.me || ME, P = M?.push || {};
+  if (!P.set || ACC.busy) return;
+  const cur = new Set(P.mute || []);
+  if (checked) cur.delete(catId); else cur.add(catId);
+  const nextMute = [...cur];
+  return accPost("push", {mute: nextMute}, "push", "me", j => syncMyPush(j.push || {...P, mute: nextMute}));
+}
 function pushSec(M) {
-  const P = M.push || {}, name = M.name, open = popIs("acc-push", name), bark = POP?.kind !== "ntfy";
+  const P = M.push || {}, name = M.name, open = popIs("acc-push", name), kind = POP?.kind === "ntfy" ? "ntfy" : "bark", bark = kind === "bark";
   const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF.filter(c => M.admin || !c.admin);
-  const sameSet = !!(P.set && P.kind === (POP?.kind || "bark"));
+  const sameSet = !!(P.set && P.kind === kind);
+  const hasSecret = bark ? !!P.encrypted : !!P.token;
+  const dr = open ? pushDraft(kind) : {key: "", secret: "", clear: false};
+  const clearOn = !!(sameSet && hasSecret && dr.clear);
+  const curSrv = (sameSet && P.server) ? P.server : PUSH_DEF_SERVERS[kind];
+  const customSrvNote = sameSet && P.server && P.server !== PUSH_DEF_SERVERS[kind]
+    ? `<div class="sm mut">当前自建地址 <code>${esc(P.server)}</code> 将自动保留。</div>` : "";
   const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${title}</button>`;
   const guideSteps = bark
     ? `<ol class="push-guide-ol">
         <li>在 iPhone App Store 下载 Bark App 并打开，允许通知权限；</li>
-        <li>首页会显示类似 <code>https://api.day.app/AbCdEf123456/...</code> 的地址，<b>只复制域名后那一段随机字符（如 <code>AbCdEf123456</code>）</b>填到下方「推送密钥」，不要填整条链接；</li>
+        <li>首页会显示类似 <code>https://api.day.app/AbCdEf123456/...</code> 的地址，<b>只复制域名后那一段随机字符（如 <code>AbCdEf123456</code>）</b>填到下方「推送密钥」（若误贴同服完整链接，保存时会自动提取设备 key）；</li>
         <li>下方「加密密钥」<b>一般直接留空即可</b>；如需端到端加密，在 Bark 顶部「推送加密」开启后把 16 / 24 / 32 位密钥贴过来。</li>
       </ol>`
     : `<ol class="push-guide-ol">
@@ -670,26 +738,33 @@ function pushSec(M) {
     ${guideSteps}
   </div>`;
   const keyPh = sameSet ? "已保存，留空保持不变" : bark ? "只填域名后那段 key，如 AbCdEf123456" : "填入与 App 相同的随机主题名，如 labmon-alice-9x4k";
-  const secPh = sameSet ? "已保存，留空保持不变" : bark ? "日常可留空；开启加密时填 16 / 24 / 32 位密钥" : "公开服 ntfy.sh 留空即可；自建鉴权服选填";
-  const catList = `<div class="field"><span>接收推送类别</span><div class="rg-tos">${cats.map(c =>
-    `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!(POP?.mute?.has(c.id)) ? " checked" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div></div>`;
-  const edit = popConfirm(b("push", P.set ? "更换推送配置" : "设置推送"), open, open ? `<div class="aform acc-pop-form">
+  const secPh = clearOn ? "已勾选清除，保存后将移除" : sameSet ? (hasSecret ? "已保存，留空保持不变" : "未设置，留空即可") : bark ? "日常可留空；开启加密时填 16 / 24 / 32 位密钥" : "公开服 ntfy.sh 留空即可；自建鉴权服选填";
+  const clearBox = sameSet && hasSecret
+    ? `<label class="pop-ck"><input type="checkbox" data-pushclear${clearOn ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span>${bark ? "清除已保存的加密密钥（改为明文推送）" : "清除已保存的访问令牌"}</span></label>` : "";
+  const urlHint = bark ? pushBarkUrlHint(dr.key, curSrv) : "";
+  const edit = popConfirm(b("push", P.set ? "更换推送配置" : "设置推送"), open, open ? `<div class="aform acc-pop-form push-pop-form">
     <div class="field"><span>推送方式</span><div class="seg form-seg" role="radiogroup" aria-label="推送方式">
       <button type="button" role="radio" aria-checked="${bark}" class="${bark ? "on" : ""}" data-pushkind="bark">Bark</button>
       <button type="button" role="radio" aria-checked="${!bark}" class="${!bark ? "on" : ""}" data-pushkind="ntfy">ntfy</button>
     </div></div>
     ${guide}
-    <label>${bark ? "推送密钥（必填）" : "主题（必填）"}<input id="acpushkey" class="ain" type="password" placeholder="${esc(keyPh)}" autocomplete="off"></label>
-    <label>${bark ? "加密密钥（可选，一般留空）" : "访问令牌（可选，公开服留空）"}<input id="acpushsecret" class="ain" type="password" placeholder="${esc(secPh)}" autocomplete="off"></label>
-    ${catList}
-    <p class="sm mut">保存后可点「测试推送」验证手机能否收到（测试推送不受上方开关静音影响）。</p></div>
+    <label>${bark ? "推送密钥（必填）" : "主题（必填）"}<input id="acpushkey" class="ain" type="password" data-pushf="key" value="${esc(dr.key || "")}" placeholder="${esc(keyPh)}" autocomplete="off"></label>
+    ${bark ? `<div class="sm mut push-url-hint" id="acpushhint">${esc(urlHint)}</div>` : ""}
+    <label>${bark ? "加密密钥（可选，一般留空）" : "访问令牌（可选，公开服留空）"}<input id="acpushsecret" class="ain" type="password" data-pushf="secret" value="${esc(clearOn ? "" : (dr.secret || ""))}" placeholder="${esc(secPh)}" autocomplete="off" ${clearOn ? "disabled" : ""}></label>
+    ${clearBox}${customSrvNote}
+    <p class="sm mut">保存后可点「测试推送」验证手机能否收到（测试推送不受类别开关静音影响）。</p></div>
     ${accLine("pop")}` : "", accGo("pushgo", name, "保存"), true);
   const rm = P.set || P.error ? popConfirm(b("pushrm", "删除推送配置"), popIs("acc-pushrm", name),
     `<div class="rn-note">删除这份配置后，看板停止向这个目标推送。</div>${accLine("pop")}`, accGo("pushrmgo", name, "删除", true)) : "";
+  const mutedSet = new Set(P.mute || []);
   const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || id);
-  const prefNote = P.set ? `<div class="sm mut" style="margin-top:6px">${mutedNames.length ? `已关闭类别：${mutedNames.map(esc).join("、")}` : "已开启全部可选推送类别"}</div>` : "";
+  const catCard = P.set ? `<div class="push-cats">
+    <div class="push-cats-hd"><b>接收推送类别</b><span class="sm mut">${mutedNames.length ? `已关闭类别：${mutedNames.map(esc).join("、")}` : "已开启全部可选推送类别"}</span></div>
+    <div class="rg-tos">${cats.map(c =>
+      `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!mutedSet.has(c.id) ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div>
+  </div>` : `<div class="sm mut" style="margin-top:6px">配置推送通道后，可在此直接开关各类推送通知。</div>`;
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
-    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${prefNote}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
+    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
 }
 const CLI_REPO_RAW = "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main";
 function clientInstallCmd(base, os = "unix") {
@@ -1960,6 +2035,7 @@ function accountSections(u, L) {
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
+    + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>')
     + permissionRow("直接归属项目", projects)
     + (archRows ? permissionRow("已归档项目", archRows) : "")
     + permissionRow("主机使用权限", hosts, edit);

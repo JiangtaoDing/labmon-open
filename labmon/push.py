@@ -433,6 +433,40 @@ def load(path: Path) -> dict | None:
     return parse(d, str(path))
 
 
+def normalize_bark_key(raw: str, server: str, src: str = "推送配置") -> str:
+    """校验并规范化 Bark 设备 key（#811，唯一实现）：
+    - 若误贴完整 http(s):// 链接：仅当协议、主机与路径前缀匹配当前生效 server 时自动提取首段路径作为设备 key，
+      绝不静默提取其他服务器地址（兼容管理员配置的自建 server 且不误伤）；
+    - 若包含 /、?、# 或空白（如漏协议的域名链接或 key/正文），明确报错引导只填域名后的设备 key。"""
+    val = raw.strip()
+    if re.match(r"https?://", val, re.IGNORECASE):
+        u = urllib.parse.urlsplit(val)
+        srv_norm = server.strip().rstrip("/")
+        su = urllib.parse.urlsplit(srv_norm)
+        srv_prefix = su.path.rstrip("/")
+        same_host = u.scheme.lower() == su.scheme.lower() and u.netloc.lower() == su.netloc.lower()
+        same_prefix = (not srv_prefix) or u.path == srv_prefix or u.path.startswith(srv_prefix + "/")
+        if not (same_host and same_prefix):
+            raise ConfError(
+                f"{src} 的 [bark] key 贴入了其他服务器地址（当前生效地址为 {srv_norm}）；"
+                "请只填域名后的设备 key，或先由管理员配置对应自建 server"
+            )
+        rest = u.path[len(srv_prefix):].lstrip("/")
+        seg = urllib.parse.unquote(rest.split("/", 1)[0]).strip() if rest else ""
+        if not seg:
+            raise ConfError(f"{src} 的 [bark] 链接中缺少设备 key，请只填写域名后的随机字符段")
+        if seg.lower() == "push":
+            raise ConfError(f"{src} 的 [bark] 不能填 /push 接口路径，请填写域名后的设备 key")
+        if re.search(r"[\s/?#]", seg):
+            raise ConfError(f"{src} 的 [bark] 链接中的设备 key 格式无效，请只填写域名后的随机字符段")
+        return seg
+    if re.search(r"[\s/?#]", val):
+        raise ConfError(
+            f"{src} 的 [bark] key 不能包含 /、?、# 或空白；请只填写 Bark 链接域名后的设备 key（如 AbCdEf123456）"
+        )
+    return val
+
+
 def parse(d: dict, src: str = "推送配置") -> dict | None:
     """一份推送配置（notify.toml 解析出的表，或页面上填的同形的表，#167）的校验：写法同 load；src 是报错里说的来源。"""
     kind = d.get("push")
@@ -449,7 +483,9 @@ def parse(d: dict, src: str = "推送配置") -> dict | None:
     srv = sec.get("server")
     if srv is not None and (not isinstance(srv, str) or not re.fullmatch(r"https?://[^\s/?#]+(/[^\s?#]*)?", srv.strip())):
         raise ConfError(f"{src} 的 [{kind}] server 要是 http(s):// 开头的地址")
-    out = {"push": kind, "server": str(srv or _SERVERS[kind]).strip().rstrip("/"), need: sec[need].strip()}
+    srv_norm = str(srv or _SERVERS[kind]).strip().rstrip("/")
+    need_val = normalize_bark_key(sec[need], srv_norm, src) if kind == "bark" else sec[need].strip()
+    out = {"push": kind, "server": srv_norm, need: need_val}
     if kind == "bark":
         ek = sec.get("encrypt_key") or None
         if ek is not None and (not isinstance(ek, str) or len(ek.encode()) not in _CIPHERS):

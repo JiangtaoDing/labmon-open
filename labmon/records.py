@@ -267,35 +267,50 @@ class NotifyQuota(Exception):
     """实验会话主动推送命中冷却或 24 小时配额上限：接口回 429。"""
 
 
+def _session_notify_window_ts(to_user: str, project: str | None = None, *, now: float | None = None) -> tuple[list[float], list[float], float]:
+    """在 _NOTIFY_LOCK 内统计过去 24 小时已发出（sent=True）及在途会话推送时间戳，供限流预占与页面展示共用（#370、#811）。"""
+    t = time.time() if now is None else now
+    to_k = to_user.lower()
+    since_day = t - 86400
+    rows = DB.query_session_notify(to_k, since_day)
+    day_ts: list[float] = []
+    proj_ts: list[float] = []
+    for e in rows:
+        et = e.get("t")
+        if not isinstance(et, (int, float)) or et < since_day or et > t + 300:
+            continue
+        if e.get("kind") != "session_notify" or e.get("sent") is not True:
+            continue
+        if str(e.get("to") or "").lower() != to_k:
+            continue
+        day_ts.append(float(et))
+        if project is not None and e.get("project") == project:
+            proj_ts.append(float(et))
+    for tok, (u, p, it) in list(_NOTIFY_INFLIGHT.items()):
+        if t - it > 120:
+            _NOTIFY_INFLIGHT.pop(tok, None)
+            continue
+        if u == to_k and it >= since_day:
+            day_ts.append(it)
+            if project is not None and p == project:
+                proj_ts.append(it)
+    return day_ts, proj_ts, t
+
+
+def session_notify_usage(to_user: str, *, admin: bool = False, now: float | None = None) -> dict:
+    """返回该账号过去 24 小时实验会话主动推送已用量与上限（与 reserve_session_notify 同口径，#811）。"""
+    with _NOTIFY_LOCK:
+        day_ts, _, _ = _session_notify_window_ts(to_user, None, now=now)
+        cap = NOTIFY_DAY_ADMIN if admin else NOTIFY_DAY_USER
+        return {"used": len(day_ts), "limit": cap}
+
+
 def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, now: float | None = None) -> str:
     """锁内原子核验实验会话推送配额（同账号同项目 10 分钟冷却 + 24 小时 30/100 上限）并预占位，避免持锁等网络且无并发竞态。
     仅统计已发出（sent=True）与在途请求；策略拦截与发送失败绝不消耗配额。"""
     with _NOTIFY_LOCK:
-        t = time.time() if now is None else now
+        day_ts, proj_ts, t = _session_notify_window_ts(to_user, project, now=now)
         to_k = to_user.lower()
-        since_day = t - 86400
-        rows = DB.query_session_notify(to_k, since_day)
-        day_ts: list[float] = []
-        proj_ts: list[float] = []
-        for e in rows:
-            et = e.get("t")
-            if not isinstance(et, (int, float)) or et < since_day or et > t + 300:
-                continue
-            if e.get("kind") != "session_notify" or e.get("sent") is not True:
-                continue
-            if str(e.get("to") or "").lower() != to_k:
-                continue
-            day_ts.append(float(et))
-            if e.get("project") == project:
-                proj_ts.append(float(et))
-        for tok, (u, p, it) in list(_NOTIFY_INFLIGHT.items()):
-            if t - it > 120:
-                _NOTIFY_INFLIGHT.pop(tok, None)
-                continue
-            if u == to_k and it >= since_day:
-                day_ts.append(it)
-                if p == project:
-                    proj_ts.append(it)
         if proj_ts:
             last_p = max(proj_ts)
             if t - last_p < NOTIFY_COOL_S:

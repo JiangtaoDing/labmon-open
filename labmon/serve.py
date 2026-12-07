@@ -1976,7 +1976,7 @@ class Handler(BaseHTTPRequestHandler):
             got = U.listing(directory=True)
             for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
                 self._client_tokens(u["tokens"])
-                u["push"] = S.push_view(u["name"]).get("set", False)
+                u["push"] = S.push_view(u["name"], include_quota=False).get("set", False)
             return self._json(200, got)
         if path == "/api/pools/options":
             try:

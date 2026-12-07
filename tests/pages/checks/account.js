@@ -941,7 +941,7 @@ module.exports = function register(ctx) {
       ...ADMIN_ME,
       push: {set: false, mute: [], cats: adminCats},
     };
-    // 1. 普通用户推送页：仅见 2 个类别、Bark/ntfy 动态指引、测试推送提示、只改开关不要求重填密钥
+    // 1. 普通用户推送页：仅见普通类别平铺在卡片内、Bark/ntfy 动态指引、测试推送提示、点击类别直接保存免重填密钥
     const U = accCtx(OVU, uMe, "#/me/push");
     run(U, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe));
     run(U, 'accAct("push")');
@@ -957,21 +957,70 @@ module.exports = function register(ctx) {
     const ntfyH = el(U, "view").innerHTML;
     has(ntfyH, "ntfy App", "ntfy 弹窗应展示 ntfy 填写指引");
     has(ntfyH, "ntfy.sh", "ntfy 弹窗应说明公开服免令牌");
-    // 切回 bark，留空密钥，仅修改 mute 类别开关提交，应发送 {mute: [...]} 而不要求重填密钥
-    run(U, 'POP.kind = "bark"; POP.mute = new Set(["project_alert"]); SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好"})}); };');
-    await run(U, 'accAct("pushgo")');
+    // 卡片内直接切换类别开关，立即调用 api/push 仅传 mute 保留原密钥；连续切换两个类别即使 /api/me 尚未返回也不互相覆盖
+    run(U, 'popClose(); SF = []; fetch = (u, o) => { if (u === "api/me") return new Promise(() => {}); SF.push([u, JSON.parse(o.body)]); const b = JSON.parse(o.body); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好", push: {...ACC.me.push, mute: b.mute}})}); };');
+    await run(U, 'pushCatToggle("project_alert", false)');
+    await run(U, 'pushCatToggle("host_lease", true)');
     const sent = run(U, "SF");
-    ok(sent.length === 1 && sent[0][0] === "api/push", "仅改开关应调用 api/push");
-    ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["project_alert"]}), "仅改开关时应只传 mute 保留原密钥");
+    ok(sent.length === 2 && sent[0][0] === "api/push" && sent[1][0] === "api/push", "连续改开关应分别调用 api/push");
+    ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["host_lease", "project_alert"]}), "第一次改开关应保留原静音并追加 project_alert");
+    ok(JSON.stringify(sent[1][1]) === JSON.stringify({mute: ["project_alert"]}), "第二次改开关在 /api/me 未返回前应基于首次结果同步更新，不覆盖已保存静音");
 
-    // 2. 管理员推送弹窗应看到 4 个类别，且恶意类别文字被转义
+    // 2. 管理员推送卡片应看到管理员类别，且恶意类别文字被转义
     const A = accCtx(OV, aMe, "#/me/push");
     const badCats = [...adminCats, {id: "fleet_ops", label: "组内" + BAD, desc: "说明" + BAD}];
-    run(A, "ACC.at.me = 1; ACC.me = " + JSON.stringify({...aMe, push: {...aMe.push, cats: badCats}}));
-    run(A, 'accAct("push")');
+    run(A, "ACC.at.me = 1; ACC.me = " + JSON.stringify({...aMe, push: {...aMe.push, set: true, kind: "bark", target: "Bark https://api.day.app", cats: badCats}}));
     const admH = page(A, "#/me/push");
-    clean(admH, "#352 admin push popup xss");
+    clean(admH, "#352 admin push cats xss");
     has(admH, 'data-pushcat="fleet_ops"'); has(admH, 'data-pushcat="service"');
+
+    // 2b. #811 同渠道换 key 传 keep_credentials、接通 clear_secret、切换保留草稿、24h 已用量与人员抽屉推送状态
+    const uMe811 = {
+      ...OWNER_ME,
+      push: {
+        set: true, kind: "bark", server: "https://bark.lab.example", encrypted: true, token: false,
+        target: "Bark https://bark.lab.example，设备 key abc…yz，推送加密",
+        mute: [], cats: userCats,
+        session: {projects: ["*"], tz: "Asia/Shanghai", cn_holidays: true, windows: [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]},
+        session_status: {allowed: true, code: "ok", reason: "命中当前允许推送时段", day_kind: "weekday", holiday_status: {years: [2026, 2027]}},
+        session_quota: {used: 3, limit: 30},
+      },
+    };
+    const U8 = accCtx(OVU, uMe811, "#/me/push");
+    run(U8, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe811));
+    run(U8, 'accAct("push")');
+    const h8 = page(U8, "#/me/push");
+    clean(h8, "#811 push popup & card");
+    has(h8, "24 小时已用 3 / 30 条", "#/me/push 应展示 24 小时会话推送已用量");
+    has(h8, "push-pop-form", "推送弹窗应使用 push-pop-form 样式类");
+    has(h8, "data-pushclear", "已设加密密钥的同渠道弹窗应显示单独清除勾选框");
+    has(h8, "https://bark.lab.example", "同渠道自建服弹窗应提示自动保留自建地址");
+    // 切换 Bark / ntfy 保留各自输入草稿
+    run(U8, 'POP.drafts.bark.key = "NEW_BARK_KEY"; POP.kind = "ntfy"; render(false); POP.drafts.ntfy.key = "MY_NTFY_TOPIC"; POP.kind = "bark"; render(false);');
+    ok(run(U8, 'POP.drafts.bark.key') === "NEW_BARK_KEY" && run(U8, 'POP.drafts.ntfy.key') === "MY_NTFY_TOPIC", "切换 Bark/ntfy 应保留各自草稿");
+    // 同渠道换 key 留空加密密钥提交时必须传 keep_credentials: true
+    run(U8, 'SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "存好了"})}); };');
+    await run(U8, 'accAct("pushgo")');
+    const sSwap = run(U8, "SF");
+    ok(sSwap.length === 1 && sSwap[0][1].keep_credentials === true && sSwap[0][1].bark?.key === "NEW_BARK_KEY" && !("encrypt_key" in sSwap[0][1].bark),
+      "同渠道换 key 留空密钥时应传 keep_credentials: true 且不清空加密密钥");
+    // 勾选 clear_secret 提交时必须传 keep_credentials: true 与 clear_secret: true
+    run(U8, 'accAct("push"); POP.drafts.bark.clear = true; render(false);');
+    has(el(U8, "view").innerHTML, 'id="acpushsecret"', "勾选清除时密钥框仍在 DOM 中");
+    run(U8, 'SF = [];');
+    await run(U8, 'accAct("pushgo")');
+    const sClr = run(U8, "SF");
+    ok(sClr.length === 1 && sClr[0][1].keep_credentials === true && sClr[0][1].clear_secret === true,
+      "勾选清除加密密钥应传 keep_credentials: true 与 clear_secret: true");
+    // 管理员人员抽屉展示手机推送已配置 / 未配置
+    const A8 = accCtx(OV, ADMIN_ME, "#/people");
+    const mockL = {roles: {admin: "管理员", user: "普通用户"}, scope_info: {}, admins: 1, hosts: [], users: []};
+    const uPushOn = {name: "alice", role: "user", push: true, sessions: [], tokens: [], projects: [], hosts: []};
+    const uPushOff = {name: "bob", role: "user", push: false, sessions: [], tokens: [], projects: [], hosts: []};
+    const secOn = run(A8, `accountSections(${JSON.stringify(uPushOn)}, ${JSON.stringify(mockL)})`);
+    const secOff = run(A8, `accountSections(${JSON.stringify(uPushOff)}, ${JSON.stringify(mockL)})`);
+    has(secOn, "手机推送"); has(secOn, "已配置", "已配推送成员应展示手机推送：已配置");
+    has(secOff, "手机推送"); has(secOff, "未配置", "未配推送成员应展示手机推送：未配置");
 
     // 3. 令牌页灰字提示 & Colab 独立子页说明（#/me 不再重复 Colab 与外部主机）
     const tokH = page(U, "#/me/tokens");
