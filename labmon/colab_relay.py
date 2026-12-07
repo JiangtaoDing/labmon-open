@@ -444,8 +444,8 @@ class ColabRelay:
                 raise
             if self.local_sig:
                 return self._detach()
-            print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}{}，ttl={}s；令牌只在本机）".format(
-                tracker.project, tracker.job_id, tracker.host_id,
+            print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}，instance_id={}{}，ttl={}s；令牌只在本机）".format(
+                tracker.project, tracker.job_id, tracker.host_id, tracker.instance_id,
                 "，pid={}".format(self.pid) if self.pid else "", tracker.ttl_s),
                 file=sys.stderr, flush=True)
             data, fails = first, 0
@@ -519,6 +519,13 @@ def start(relay: ColabRelay, **tracker_kw: Any) -> Tuple[LE.EphemeralTracker, _R
     offset = time.time() - float(first.get("now") or time.time())
     sampler = _RemoteSampler(first)
     accel = tracker_kw.pop("accel", None) or first.get("accel")
+    explicit_iid = tracker_kw.get("instance_id")
+    if isinstance(explicit_iid, str) and explicit_iid.strip():
+        tracker_kw["instance_id"] = explicit_iid.strip()
+    else:
+        tracker_kw["instance_id"] = LE.boot_instance_id(
+            first.get("boot_id"), pid=relay.pid, starttime=relay.starttime,
+        )
     tracker_kw["ttl_s"] = resolve_ttl_s(relay.interval, relay.probe_timeout, tracker_kw.get("ttl_s"))
     tracker = LE.EphemeralTracker(
         sampler=sampler,
