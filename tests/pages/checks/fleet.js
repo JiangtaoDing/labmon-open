@@ -1739,10 +1739,15 @@ module.exports = function register(ctx) {
     SWU.sched.projects = [{...SW.sched.projects[0]}];
     SWU.sched.people_n = 2;
     SWU.sched.people_w = 3;
+    SWU.sched.cpeople_n = 2;
+    SWU.sched.cpeople_w = 3;
     SWU.sched.use_sum = 15;
+    SWU.sched.cuse_sum = 15;
     const UW = accCtx(SWU, OWNER_ME);
-    const scUser = run(UW, "shareBar(D.sched.projects[0])");
-    has(scUser, "/ 67%", "普通用户按 people_w=3 与本人 pw=2 应得 67%");
-    has(tips(scUser), "总权重 3");
+    const scUserCard = run(UW, "schedCard()");
+    const scUserBar = run(UW, "personBar([D.sched.projects[0]])");
+    has(scUserCard, "我的竞争期份额", "普通用户算力池页应顶部露出我的竞争期份额");
+    has(scUserBar, "/ 67%", "普通用户按 cpeople_w=3 与本人 pw=2 应得 67%");
+    has(tips(scUserBar), "总权重 3");
   });
 };

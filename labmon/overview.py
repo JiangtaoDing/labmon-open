@@ -1590,9 +1590,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
     pool_only 为真（不写池 id，普通用户也看得到这张卡）；没有池口径时取池外主机算的整盘口径；缺省值只在 worker）；
     各项目算在谁名下（people：fleet.project_people，缺省现算；#23 份额按人）：person 是名字、pk 是 sched.json 里的人员键（同一个 pk 的合起来算一份），
-    看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的用量合计，取完整的 share.use（含已归档、卡上不列的项目），
+    看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的竞争期用量合计，优先取完整的 share.cuse（兼容旧 worker 回退 share.use，含已归档、卡上不列的项目，#797），
     pw 是这人当前生效的算力池调度权重（未配为 1，#455），
-    与 worker 放行顺序共用 pure.person_use；use_sum 是 share.use 的总和（页面各占比的分母）；
+    与 worker 放行顺序共用 pure.person_use；use_sum 是 share.use 的总和，cuse_sum 是 share.cuse 的总和（人层竞争期占比分母），contended 表示此刻是否处于多人竞争态（#797/#832）；
     各项目此刻占几张卡（同口径主机 share.run 加起来）、排队几个（推演里还没开始的）、在等几个（有排位的）、
     近 1 天平均等多久（放行时记的 wait，按开始时刻取窗口：跑完的取本机存的用量记录 _keep_usage，在跑的取状态）、
     优先、暂停：null 或 {until（None 为无期限）, hosts}：项目级的（sw，主机清单 [sched.focus]、[sched.pause]，缺省现读）hosts 为 None，

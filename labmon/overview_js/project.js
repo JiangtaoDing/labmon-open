@@ -397,8 +397,12 @@ function projSchedSec(p) {
   const x = D.sched?.projects?.find(o => o.id === p.id);
   if (!x) return dSec("调度", `<div class="empty">还没有调度数据（各主机的 worker 状态里没有份额）。</div>`, `<span class="sm mut">所有主机生效</span>`);
   const flag = (k, t, on) => `<span class="flag pop-l"><span class="k">${t}</span>${flagCell(k, x, on)}${canWrite(p.id) ? schedFlag(x, k) : ""}</span>`;
+  const multi = hasMultiProjShare(x);
+  const barHtml = multi
+    ? `${shareBar(x)}<div class="sm mut" style="margin-top:4px">名下已用 / 应得（竖线）· 此刻占 ${wtxt(x.cards)} 张卡 · 排队 ${x.queued} 个</div>`
+    : `<div class="sm mut">近期用量 ${g1(x.use)} 卡·时 · 此刻占 ${wtxt(x.cards)} 张卡 · 排队 ${x.queued} 个</div>`;
   return dSec("调度", (SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : "")
-    + `<div>${shareBar(x)}<div class="sm mut" style="margin-top:4px">已用 / 应得（竖线）· 此刻占 ${wtxt(x.cards)} 张卡 · 排队 ${x.queued} 个</div></div>`
+    + `<div>${barHtml}</div>`
     + `<div class="flags">${schedW(x)}${flag("focus", "优先", "优先中")}${flag("paused", "暂停", `<span style="color:var(--warn)">暂停中</span>`)}</div>`,
     `<span class="sm mut">所有主机生效，同总览的调度卡</span>`);
 }

@@ -427,6 +427,7 @@ class PoolShareScopeTest(unittest.TestCase):
                 bob_sc = U.view(who_bob, {"generated": NOW, "hosts": [], "projects": [], "sched": sv}, acc_bob)["sched"]
                 self.assertEqual(bob_sc["people_n"], 2)
                 self.assertEqual(bob_sc["people_w"], 3.7)
+                self.assertEqual((bob_sc["cpeople_n"], bob_sc["cpeople_w"]), (2, 3.7))
                 self.assertEqual([p["id"] for p in bob_sc["projects"]], ["pb"])
 
                 # 管理员 _clean_sched（priv1 不在 detail_hosts 中）：pool_only=True 时不误扣 priv1 的 2 卡
@@ -435,6 +436,7 @@ class PoolShareScopeTest(unittest.TestCase):
                 adm_sp = {p["id"]: p for p in adm_sc["projects"]}
                 self.assertEqual(adm_sp["pa"]["cards"], 2.0)
                 self.assertEqual((adm_sc["people_n"], adm_sc["people_w"]), (2, 3.7))
+                self.assertEqual((adm_sc["cpeople_n"], adm_sc["cpeople_w"]), (2, 3.7))
 
 
 if __name__ == "__main__":

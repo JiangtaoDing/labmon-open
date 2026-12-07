@@ -135,7 +135,9 @@ class PersonShareTest(unittest.TestCase):
             self.assertTrue(uh_sh["contended"])
             self.assertAlmostEqual(uh_sh["cuse_total"], 8.0, places=3)
             self.assertEqual(out_u["sched"]["cuse_sum"], 8.0)
+            self.assertEqual((out_u["sched"]["cpeople_n"], out_u["sched"]["cpeople_w"]), (2, 2.0))
         for out_a in (out_a1, out_a2):
+            self.assertEqual((out_a["sched"]["cpeople_n"], out_a["sched"]["cpeople_w"]), (2, 2.0))
             ah_sh = out_a["hosts"][0]["status"]["share"]
             self.assertNotIn("priv", ah_sh["cuse"])             # 管理员公共机视图裁剪他人私有机纯私有项目
             self.assertNotIn("priv", ah_sh["wait"])
@@ -1629,9 +1631,10 @@ class AuthTest(unittest.TestCase):
         with S.U._edit() as d:
             d["users"]["bob"]["fleet_person"] = "NEWP"
         self.assertEqual(self.call(self.lan + "/fleet/s-own.json", tok=bob)[0], 403)
-        # 4. /api/me 对普通用户返回本人 fleet_person，不泄露冲突报错
+        # 4. /api/me 对普通用户返回本人 fleet_person（不含 person 键，供前端 mySchedGroup 等直接消费，#832），不泄露冲突报错
         me_amy = json.loads(self.call(self.lan + "/api/me", tok=amy)[2])
         self.assertEqual(me_amy["fleet_person"], "OWNER")
+        self.assertNotIn("person", me_amy)
         self.assertNotIn("fleet_person_error", me_amy)
         # 5. GET /api/disk：仅返回总盘 + 本人目录；备用节点回 409 standby
         save_json(state_dir() / "snapshot.json", {

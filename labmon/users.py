@@ -2375,23 +2375,34 @@ def _clean_sched_flag(flag, allowed_hosts: set[str]):
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
                  detail_hosts: set[str] | None = None, vis_hosts: set[str] | None = None,
                  snap: dict | None = None, exclude_projs: set[str] | None = None) -> dict | None:
-    """调度卡投影的唯一实现（#441/#455/#479/#550，管理员与普通用户共用）：
-    - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n 与（有自定义权重时）people_w 供准确计算应得份额；
+    """调度卡投影的唯一实现（#441/#455/#479/#550/#832，管理员与普通用户共用）：
+    - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n（有自定义权重时附 people_w）及竞争期活跃人数 cpeople_n / 竞争期活跃总权重 cpeople_w，不泄露他人身份与明细；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
       排除仅在他人私有主机或他人个人共享机上运行的项目，扣减非 detail_hosts 的 cards/queued/waiting 贡献，并裁剪 focus/paused 中不可见主机引用。"""
     if not isinstance(sc, dict):
         return sc
     all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
+    contended = bool(sc.get("contended"))
     act_pw: dict = {}
+    cact_pw: dict = {}
     for p in all_ps:
-        if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting"):
-            pk = p.get("pk")
-            if pk not in act_pw:
-                v = p.get("pw", 1)
-                act_pw[pk] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
+        pk = p.get("pk")
+        v = p.get("pw", 1)
+        pw = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
+        busy = bool(p.get("cards") or p.get("queued") or p.get("waiting"))
+        if ((p.get("use") or 0) > 0.005 or busy) and pk not in act_pw:
+            act_pw[pk] = pw
+        if ((p.get("puse") or 0) > 0.005 or (contended and busy)) and pk not in cact_pw:
+            cact_pw[pk] = pw
     people_n = len(act_pw)
     has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
-    extra_sc = {"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}
+    cpeople_n = len(cact_pw)
+    cpeople_w = round(sum(cact_pw.values()), 3)
+    extra_sc = {
+        **({"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}),
+        "cpeople_n": cpeople_n,
+        "cpeople_w": cpeople_w,
+    }
     if not keep_others:
         return {**sc, "projects": [p for p in all_ps if p.get("id") in own_projects], "people_n": people_n, **extra_sc}
     if detail_hosts is None or snap is None:

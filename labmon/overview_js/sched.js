@@ -158,14 +158,18 @@ function schedFlag(p, k) {
       ${whenPick("schp", "到期", POP.until, "无期限", "无期限：用完点「恢复」", {fresh: POP.wnow})}${err()}`, go("pgo", "暂停"), true);
 }
 const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused")].filter(Boolean); return bs.length ? `<span class="sched-acts">${bs.join("")}</span>` : ""; };
-// 份额（调度卡与项目「管理」抽屉共用；#23 按人，#455 按池成员权重加权）：近期在用的项目 on（用过卡、占着卡、排着队）；su 是所有项目的用量和（use_sum，含已归档、卡上不列的）；
-// 同一人（pk，看板上没有的项目 pk 为 null、合起来算一份）的几个项目合起来算一份，应得是 该人权重 pw ÷ 在用人员总权重 totW（未配自定义权重时退化为 1 ÷ n），
-// 再按项目权重分给这人的项目（sw(pk) 是这人在用项目的权重和）；who 是这人的名字（普通用户看别人的为 null）
+// 份额（调度卡、总览「项目与调度」与项目「管理」抽屉共用；#23 按人，#455 池成员权重，#797/#832 人层竞争期与项目层本人内部分配解耦）：
+// - 全量活跃项目 on（用过卡、占着卡、排着队），全量活跃人数 n 与总权重 totW；
+// - 竞争期活跃项目 con（有竞争期用量 puse > 0.005，或当前 contended 态在跑/排队），竞争期活跃人数 cn 与总权重 ctotW（合并后端匿名 cpeople_n/cpeople_w）；
+// - 同一人（pk）的项目层 shareBar 只比本人名下多项目全量内部分配（p.use / myUse(pk) 对比 w / sw(pk)），单活跃项目收起项目条；
+// - 人层 personBar 只比竞争期用量占比（puse / cuse_sum 对比 pw / ctotW），低于有效基数 CUSE_MIN_BASE（2 卡·时）时降噪为中性文字。
 const pkOf = p => p.pk ?? null;
 const pwOf = p => (typeof p?.pw === "number" && Number.isFinite(p.pw) && p.pw > 0) ? p.pw : 1;
 const who = p => p.person || (p.pk ? "其他人" : "看板上没有的项目");
+const CUSE_MIN_BASE = 2;
 function schedOn() {
-  const on = (D.sched?.projects || []).filter(p => p.use > 0.005 || p.cards || p.queued || p.waiting);
+  const ps = D.sched?.projects || [], contended = !!D.sched?.contended;
+  const on = ps.filter(p => p.use > 0.005 || p.cards || p.queued || p.waiting);
   const byPk = new Map();
   for (const p of on) { const k = pkOf(p); if (!byPk.has(k)) byPk.set(k, pwOf(p)); }
   const localN = byPk.size;
@@ -173,36 +177,100 @@ function schedOn() {
   const n = Number.isInteger(D.sched?.people_n) && D.sched.people_n > 0 ? Math.max(D.sched.people_n, localN) : localN;
   const totW = typeof D.sched?.people_w === "number" && Number.isFinite(D.sched.people_w) && D.sched.people_w > 0
     ? Math.max(D.sched.people_w, localW) : (n > localN ? localW + (n - localN) : localW);
-  return {on, su: D.sched?.use_sum || 0, n, totW,
-          sw: pk => on.filter(p => pkOf(p) === pk).reduce((a, p) => a + swVal(p), 0)};
+  const con = ps.filter(p => (p.puse || 0) > 0.005 || (contended && (p.cards || p.queued || p.waiting)));
+  const cByPk = new Map();
+  for (const p of con) { const k = pkOf(p); if (!cByPk.has(k)) cByPk.set(k, pwOf(p)); }
+  const localCN = cByPk.size;
+  const localCW = [...cByPk.values()].reduce((a, v) => a + v, 0);
+  const cn = Number.isInteger(D.sched?.cpeople_n) && D.sched.cpeople_n >= 0 ? Math.max(D.sched.cpeople_n, localCN) : localCN;
+  const ctotW = typeof D.sched?.cpeople_w === "number" && Number.isFinite(D.sched.cpeople_w) && D.sched.cpeople_w > 0
+    ? Math.max(D.sched.cpeople_w, localCW) : (cn > localCN ? localCW + (cn - localCN) : localCW);
+  const myOn = pk => on.filter(p => pkOf(p) === pk);
+  const myUse = pk => ps.filter(p => pkOf(p) === pk).reduce((a, p) => a + (p.use || 0), 0);
+  return {on, su: D.sched?.use_sum || 0, n, totW, con, cn, ctotW, contended,
+          myOn, myUse,
+          sw: pk => myOn(pk).reduce((a, p) => a + swVal(p), 0)};
 }
 // 几个人在用卡（调度卡按人分组、排位解释写不写人都看它）：近期在用的人超过一个
 const schedPeople = () => schedOn().n > 1;
+// 本人名下存在 ≥2 个活跃项目时才展示项目层内部分配条（#832）
+function hasMultiProjShare(p) {
+  if (!p) return false;
+  const {on, myOn} = schedOn();
+  return on.some(x => x.id === p.id) && myOn(pkOf(p)).length > 1;
+}
 function shareBar(p) {
-  const {on, su, n, totW, sw} = schedOn(), w = swVal(p), pw = pwOf(p), u = su ? 100 * p.use / su : 0, ws = sw(pkOf(p));
-  const weighted = Math.abs(pw - 1) > 1e-6 || (n > 0 && Math.abs(totW - n) > 1e-6);
-  const d = on.some(x => x.id === p.id) && ws && totW ? (100 * pw / totW) * w / ws : null;
-  const pSplit = weighted ? `${who(p)} 权重 ×${wtxt(pw)} ÷ 总权重 ${wtxt(totW)}` : `${who(p)} 应得 1 ÷ ${n} 人`;
-  const split = n > 1 ? `${pSplit}，在这人近期在用的项目之间按权重分（${wtxt(w)} ÷ ${wtxt(ws)}）` : `${wtxt(w)} ÷ ${wtxt(ws)}`;
+  const {on, myOn, myUse, sw} = schedOn(), pk = pkOf(p);
+  if (!on.some(x => x.id === p.id)) return `<span class="sm mut">近期没用卡</span>`;
+  if (myOn(pk).length <= 1) {
+    return `<span class="sm mut" ${tip(`${who(p)} 名下仅 1 个活跃项目（近期全量用量 ${g1(p.use)} 卡·时），无需在本人项目间再分配；跨人份额见人层竞争期条`)}>—</span>`;
+  }
+  const w = swVal(p), ws = sw(pk), pu = myUse(pk), u = pu > 0 ? 100 * p.use / pu : 0;
+  const d = ws > 0 ? 100 * w / ws : null;
   return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: color(p.id)}], {
     cls: "bar thin", style: "flex:1;min-width:90px",
-    tip: `近期用量 ${g1(p.use)} 卡·时，占 ${Math.round(u)}%；权重 ${wtxt(w)}，应得 ${Math.round(d)}%（${split}）\n先比人：这人几个项目的用量合起来${weighted ? `除以人员权重（×${wtxt(pw)}）` : ""}比别人小的先放；同一人的项目之间比用量 ÷ 权重（${g1(p.use / w)}），小的先\n竖线是应得的位置`,
+    tip: `${who(p)} 名下全量用量 ${g1(p.use)} / ${g1(pu)} 卡·时，占本人 ${Math.round(u)}%；权重 ${wtxt(w)}，本人内应得 ${Math.round(d)}%（${wtxt(w)} ÷ ${wtxt(ws)}）\n同一人的项目之间比全量用量 ÷ 权重（${g1(p.use / w)}），小的先放；跨人份额看上方人层竞争期条\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
-// 一个人的「已用 / 应得」（调度卡按人分组时人那一行）：颜色条是这人名下各项目竞争期用量占比（puse：仅多人并用/排队时按动态切片记账，单人独用不计入人层，
-// 分母为全员竞争期用量和 cuse_sum；兼容旧快照回退 use_sum），竖线是 该人权重 ÷ 在用人员总权重（无自定义权重时退化为 1 ÷ n）
+// 一个人的「已用 / 应得」（人层竞争期份额唯一实现，#797/#832）：
+// 分子分母严格按竞争期用量（puse / cuse_sum），应得竖线分母仅计竞争期活跃人员（cn / ctotW）；
+// cuse_sum == 0 显式提示独用免记账，低于 CUSE_MIN_BASE（2 卡·时）改中性文字避免小样本极度放大。
 function personBar(ps) {
-  const {on, su, n, totW} = schedOn(), csu = D.sched?.cuse_sum ?? su, use = ps[0].puse, pw = pwOf(ps[0]), u = csu ? 100 * use / csu : 0;
-  const d = ps.some(p => on.includes(p)) && totW ? 100 * pw / totW : null;
-  const weighted = Math.abs(pw - 1) > 1e-6 || (n > 0 && Math.abs(totW - n) > 1e-6);
-  const rule = weighted ? `人员权重 ×${wtxt(pw)}（占在用 ${n} 人总权重 ${wtxt(totW)} 的 ${Math.round(d)}%）` : `份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%`;
-  const scope = csu ? `竞争期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%` : `近期无多人竞争（独用免记人层账）`;
-  return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
+  const {su, con, cn, ctotW, contended} = schedOn(), csu = D.sched?.cuse_sum ?? su, use = ps[0].puse || 0, pw = pwOf(ps[0]);
+  const inComp = ps.some(p => con.includes(p));
+  if (csu <= 0.005) {
+    if (contended && inComp) {
+      return `<span class="sm mut num" ${tip(`${who(ps[0])} 刚进入多人竞争（当前累计 ${g1(use)} / ${g1(csu)} 卡·时，满 ${CUSE_MIN_BASE} 卡·时后展示比例条）\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债`)}>刚进入竞争 · ${g1(use)} / ${g1(csu)} 卡·时</span>`;
+    }
+    return `<span class="sm mut" ${tip(`${who(ps[0])} 近期无多人竞争（人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用免记人层账）`)}>暂无竞争（独用免记账）</span>`;
+  }
+  if (!inComp || !ctotW) {
+    return `<span class="sm mut" ${tip(`${who(ps[0])} 近期仅单人独用，未参与多人竞争（不计入人层分母，独用免记人层账）`)}>未参与竞争（独用免记账）</span>`;
+  }
+  const d = 100 * pw / ctotW;
+  const weighted = Math.abs(pw - 1) > 1e-6 || (cn > 0 && Math.abs(ctotW - cn) > 1e-6);
+  const rule = weighted ? `人员权重 ×${wtxt(pw)}（占竞争期活跃 ${cn} 人总权重 ${wtxt(ctotW)} 的 ${Math.round(d)}%）` : `份额按人算，竞争期活跃的 ${cn} 人各应得 ${Math.round(d)}%`;
+  if (csu < CUSE_MIN_BASE) {
+    return `<span class="sm mut num" ${tip(`${who(ps[0])} 名下竞争期用量合计 ${g1(use)} / ${g1(csu)} 卡·时（低于 ${CUSE_MIN_BASE} 卡·时有效基数，暂不画百分比条）；${rule}\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债`)}>刚进入竞争 · ${g1(use)} / ${g1(csu)} 卡·时</span>`;
+  }
+  const u = 100 * use / csu;
+  return `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
     cls: "bar thin", style: "flex:1;min-width:90px",
-    tip: `${who(ps[0])} 名下${scope}；${rule}\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债\n竖线是应得的位置`,
+    tip: `${who(ps[0])} 名下竞争期用量合计 ${g1(use)} / ${g1(csu)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；${rule}\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
+}
+function mySchedGroup(ps) {
+  if (!ps?.length) return [];
+  const mePerson = String(ME?.fleet_person || "").trim().toLowerCase();
+  if (mePerson) {
+    const hit = ps.filter(p => String(p.person || "").trim().toLowerCase() === mePerson);
+    if (hit.length) return hit;
+    // 已绑定 fleet_person 的管理员若名下无匹配项目（仅有其他默认管理员/历史无主项目），绝不冒用首组
+    if (ME?.admin) return [];
+  }
+  // 普通用户（后端 _clean_sched 已裁剪仅含本人项目）或未绑定人员/离线预览：仅当列表只含单一人员键时返回该组
+  const pks = new Set(ps.map(pkOf));
+  if (pks.size === 1) return ps;
+  if (ME && !ME.admin) {
+    const first = ps.find(p => p.pk != null) || ps[0];
+    const pk = pkOf(first);
+    return ps.filter(p => pkOf(p) === pk);
+  }
+  return [];
+}
+// 总览「项目与调度」卡与普通用户算力池页调度卡共用（#832）：多人活跃或存在竞争时顶部紧凑露出「我的竞争期份额」（复用唯一 personBar）
+function myPersonShareStrip(ps) {
+  const S = D.sched;
+  if (!S || !ps?.length) return "";
+  const {n, cn} = schedOn();
+  if (!(n > 1 || cn > 1 || S.contended)) return "";
+  const g = mySchedGroup(ps);
+  if (!g.length) return "";
+  const pw = pwOf(g[0]);
+  const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok" ${tip(`你在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
+  return `<div class="my-cshare"><span class="sm nw"><b>我的竞争期份额</b>${pwBadge}</span><div class="my-cshare-bar">${personBar(g)}</div></div>`;
 }
 // 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
@@ -262,7 +330,7 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
     const isMe = meLow && String(r.user || "").toLowerCase() === meLow;
     const whoLabel = r.name || r.user || "?";
     const acctNote = r.user && whoLabel.toLowerCase() !== String(r.user).toLowerCase() ? `（${r.user}）` : "";
-    const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：近期用量 ÷ 权重，越小越先放行`;
+    const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：竞争期用量 ÷ 权重，越小越先放行（单人独用不计入人层）`;
     segs.push({w: pctV, bg, tip: tipStr});
     const avHtml = r.raw || r.user
       ? (avatarInfo(r.raw || r.user, "user") ? accAv(r.raw || r.user, " xs") : "")
@@ -1660,7 +1728,8 @@ function schedCard() {
   return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
       <span class="ii" ${tip(how)}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
-    <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
+    ${grouped ? "" : myPersonShareStrip(ps)}
+    <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("人行：竞争期用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
     ${grouped ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起

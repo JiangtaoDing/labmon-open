@@ -874,6 +874,42 @@ class ViewTest(UsersBase):
         self.assertEqual(vc["sched"]["people_w"], 3.0)
         self.assertNotIn("a100", json.dumps(vc, ensure_ascii=False))
 
+    def test_clean_sched_contended_people_anonymized_and_solo_excluded(self):
+        """#832：_clean_sched 下发纯匿名竞争期活跃人数 cpeople_n 与总权重 cpeople_w，排除纯独用人员且不泄露他人身份。"""
+        amy = U.Ident("amy", "user", frozenset({"read", "write"}), "session", "s1")
+        boss = U.Ident("boss", "admin", frozenset({"read", "write", "admin"}), "session", "s0")
+        sc = {
+            "cap_min": 30.0, "hl_h": 24.0, "use_sum": 154.0, "cuse_sum": 4.0, "contended": False, "pool_only": True,
+            "projects": [
+                {"id": "p-amy", "person": "AMY", "pk": "pk-amy", "puse": 2.0, "pw": 2, "w": 1, "use": 102.0, "cards": 0, "queued": 0, "waiting": 0},
+                {"id": "p-bob", "person": "BOB", "pk": "pk-bob", "puse": 2.0, "pw": 1, "w": 1, "use": 2.0, "cards": 0, "queued": 0, "waiting": 0},
+                {"id": "p-solo", "person": "CAROL", "pk": "pk-carol", "puse": 0.0, "pw": 3, "w": 1, "use": 50.0, "cards": 0, "queued": 0, "waiting": 0},
+                {"id": "p-dave", "person": "DAVE", "pk": "pk-dave", "puse": 0.0, "pw": 1.5, "w": 1, "use": 0.0, "cards": 0, "queued": 1, "waiting": 1},
+            ],
+        }
+        snap = {"generated": 1000.0, "hosts": [], "projects": [], "sched": sc}
+        # 1. 非竞争态（contended=False）：仅 AMY/BOB 有竞争期用量（puse > 0.005），CAROL(独用) 与 DAVE(puse=0) 不计入 cpeople
+        vu = U.view(amy, snap, U.Access({"p-amy"}, set(), set()))
+        va = U.view(boss, snap)
+        self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (4, 7.5))
+        self.assertEqual((vu["sched"]["cpeople_n"], vu["sched"]["cpeople_w"]), (2, 3.0))
+        self.assertEqual((va["sched"]["cpeople_n"], va["sched"]["cpeople_w"]), (2, 3.0))
+        self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p-amy"])
+        dumped = json.dumps(vu["sched"], ensure_ascii=False)
+        for secret in ("p-bob", "p-solo", "p-dave", "BOB", "CAROL", "DAVE"):
+            self.assertNotIn(secret, dumped)
+        # 2. 竞争态（contended=True）：正在排队的 DAVE 同步计入竞争期分母（2 + 1 + 1.5 = 4.5），仅曾独用未在跑/排队的 CAROL 仍不计入
+        sc_cont = {**sc, "contended": True}
+        vu_cont = U.view(amy, {**snap, "sched": sc_cont}, U.Access({"p-amy"}, set(), set()))
+        self.assertEqual((vu_cont["sched"]["cpeople_n"], vu_cont["sched"]["cpeople_w"]), (3, 4.5))
+        # 3. 无人有竞争期用量且非竞争态：cpeople_n = 0, cpeople_w = 0.0
+        sc_zero = {
+            "cap_min": 30.0, "hl_h": 24.0, "use_sum": 50.0, "cuse_sum": 0.0, "contended": False, "pool_only": True,
+            "projects": [{"id": "p-amy", "person": "AMY", "pk": "pk-amy", "puse": 0.0, "pw": 2, "w": 1, "use": 50.0, "cards": 1, "queued": 0, "waiting": 0}],
+        }
+        vu_zero = U.view(amy, {**snap, "sched": sc_zero}, U.Access({"p-amy"}, set(), set()))
+        self.assertEqual((vu_zero["sched"]["cpeople_n"], vu_zero["sched"]["cpeople_w"]), (0, 0.0))
+
     def test_user_view_clean_host_full_isolation(self):
         """#442：普通用户共享主机快照经唯一 _clean_host 彻底隔离他人项目/任务/命令/路径/日志/份额/存储/进程明细。"""
         from labmon.worker.pure import other_load

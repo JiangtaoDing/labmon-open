@@ -172,20 +172,34 @@ module.exports = function register(ctx) {
     has(r[0], "按人轮流（"); has(r[0], 'class="sch-pp"'); has(r[0], "<b>张三</b>"); has(r[0], "<b>其他人</b>", "普通用户看别人的项目没有主人名");
     has(r[0], "在各自主人的项目里", "优先只在同一人的项目里排前");
     ok(r[0].indexOf("<b>其他人</b>") < r[0].indexOf("<b>张三</b>"), "人按近期用量合计从小到大排（与放行先后一致）");
-    has(r[1], "/ 50%", "两个人各应得一半"); has(r[2], "/ 25%", "张三的一半再按权重分给他的两个项目");
-    has(tips(r[2]), "应得 1 ÷ 2 人"); ok(tips(r[0]).includes("份额按人算"), "ⓘ 说明份额按人算");
+    has(r[1], "—", "其他人名下仅 1 个活跃项目时 shareBar 应收起为 —");
+    has(r[2], "/ 50%", "张三名下 2 个同权重活跃项目，proj-a 本人内应得 50%（1 ÷ 2）");
+    has(tips(r[2]), "本人内应得 50%"); ok(tips(r[0]).includes("份额按人算"), "ⓘ 说明份额按人算");
     has(r[3], "先比人：其他人名下几个项目的竞争期用量合计 1.0 卡·时"); has(r[3], "这人近期用得更少（0.5 < 1.0 卡·时）");
-    // #797：人层竞争期用量（cuse_sum）与项目层全量（use_sum）解耦：独用攒下 100 卡·时不影响人层占比分母
+    // #797/#832：人层竞争期份额（cuse_sum + 竞争期活跃分母）与小样本降噪、独用免记账、项目层本人内部分配
     const pb = run(O, `(() => { const S = D.sched, old = JSON.stringify(S);
-      S.use_sum = 104.0; S.cuse_sum = 4.0; S.contended = true;
+      S.use_sum = 154.0; S.cuse_sum = 4.0; S.contended = true;
       S.projects = [
-        {...S.projects[0], id: "proj-a", person: "张三", pk: "k1", puse: 2.0, pw: 1, w: 1, use: 102.0, cards: 1},
-        {...S.projects[1], id: "proj-b", person: "李四", pk: "k2", puse: 2.0, pw: 1, w: 1, use: 2.0, cards: 1},
+        {...S.projects[0], id: "proj-a", person: "张三", pk: "k1", puse: 2.0, pw: 1, w: 1, use: 102.0, cards: 1, queued: 0, waiting: 0},
+        {...S.projects[1], id: "proj-b", person: "李四", pk: "k2", puse: 2.0, pw: 1, w: 1, use: 2.0, cards: 1, queued: 0, waiting: 0},
+        {...S.projects[1], id: "proj-solo", person: "王五", pk: "k3", puse: 0.0, pw: 1, w: 1, use: 50.0, cards: 0, queued: 0, waiting: 0},
       ];
-      const out = personBar([S.projects[0]]);
-      Object.assign(S, JSON.parse(old)); return out; })()`);
-    has(pb, "50% ", "人层占比应按竞争期 cuse_sum=4.0 计算（2/4=50%），不被独用全量 104 压扁");
-    has(tips(pb), "竞争期用量合计 2.0 卡·时");
+      const pA = personBar([S.projects[0]]), pSolo = personBar([S.projects[2]]);
+      // 小样本（cuse_sum < 2 卡·时）降噪
+      S.cuse_sum = 0.52; S.projects[0].puse = 0.5; S.projects[1].puse = 0.02;
+      const pSmall = personBar([S.projects[0]]);
+      // 无竞争（cuse_sum == 0, contended = false）显式提示独用免记账
+      S.cuse_sum = 0; S.contended = false; S.projects[0].puse = 0; S.projects[1].puse = 0;
+      const pZero = personBar([S.projects[0]]);
+      Object.assign(S, JSON.parse(old)); return [pA, pSolo, pSmall, pZero]; })()`);
+    has(pb[0], "50% ", "人层占比应按竞争期 cuse_sum=4.0 计算（2/4=50%），不被独用全量 104 压扁");
+    has(pb[0], "/ 50%", "曾独用但无竞争期用量的王五不应稀释张三/李四的竞争期应得（仍为 50% 而非 33%）");
+    has(tips(pb[0]), "竞争期用量合计 2.0 / 4.0 卡·时");
+    has(pb[1], "未参与竞争（独用免记账）", "仅独用未参与竞争的人行不画空条");
+    has(pb[2], "刚进入竞争 · 0.5 / 0.5 卡·时", "cuse_sum < 2 卡·时应降噪为中性文字而非夸张百分比条");
+    ok(!pb[2].includes('class="due"'), "小样本降噪态不应画进度条");
+    has(pb[3], "暂无竞争（独用免记账）", "cuse_sum == 0 时应显示暂无竞争（独用免记账）");
+    ok(!pb[3].includes('class="due"'), "无竞争态不应画 0% / 50% 空条");
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
     const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
     // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
@@ -194,6 +208,8 @@ module.exports = function register(ctx) {
   });
   t("overview", "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);
+    snap.sched.projects[0].person = "ME";
+    snap.sched.projects[1].person = "ME";
     snap.sched.projects.push({id: "proj-x", person: "bob", pk: "kb", puse: 9.0, pw: 1, w: 3, use: 9.0, cards: 2, queued: 1, waiting: 1, wait_avg: null, wait_n: 0, focus: null, paused: null});
     snap.sched.use_sum += 9.0;
     const A = accCtx(snap, ADMIN_ME);
@@ -203,11 +219,38 @@ module.exports = function register(ctx) {
     ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览项目与调度融合卡不该出现他人项目或人名：" + card);
     ok(!home.includes('data-p="proj-x"') && !/<b>bob<\/b>/.test(home), "总览页面上不该有他人项目的调度行");
     has(card, 'href="#/pool">全部项目 →</a>', "藏了他人项目时给出去算力池页的入口");
-    has(tips(run(A, "shareBar(D.sched.projects[0])")), "应得 1 ÷ 2 人", "应得仍按全站两人算");
+    has(card, "我的竞争期份额", "多人活跃时管理员总览项目与调度融合卡顶部应紧凑露出我的竞争期份额");
+    has(tips(run(A, "shareBar(D.sched.projects[0])")), "本人内应得 33%", "项目层 shareBar 应按本人名下多项目内部分配（1 ÷ 3）");
+    has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
     has(pool, 'data-sch="wu" data-p="proj-x"', "算力池页的调度卡仍能改他人项目的权重"); has(pool, "<b>bob</b>");
     ok(!run(accCtx(OV, ADMIN_ME), "projectsSchedCard()").includes("全部项目 →</a>"), "没藏项目时不写入口");
+    // #832：真实 /api/me 字段为 fleet_person（无 person）：管理员总览含排在前面的历史无主项目（归属另一默认管理员人员）时，
+    // mySchedGroup 必须严格按 ME.fleet_person 匹配本人组，绝不冒用首组；无匹配本人项目时不渲染错误的「我的竞争期份额」
+    const snapMix = clone(OV);
+    snapMix.projects = [
+      {...OV.projects[0], id: "proj-legacy", title: "历史无主", owner: null},
+      {...OV.projects[1], id: "proj-mine", title: "管理员本人", owner: "boss"},
+    ];
+    snapMix.sched = {
+      ...OV.sched, use_sum: 20.0, cuse_sum: 20.0, contended: true, people_n: 2, cpeople_n: 2, cpeople_w: 3.0,
+      projects: [
+        {...OV.sched.projects[0], id: "proj-legacy", person: "LEGACY_ADMIN", pk: "k-leg", puse: 16.0, pw: 1, w: 1, use: 16.0, cards: 1},
+        {...OV.sched.projects[1], id: "proj-mine", person: "ME", pk: "k-me", puse: 4.0, pw: 2, w: 1, use: 4.0, cards: 1},
+      ],
+    };
+    const A2 = accCtx(snapMix, ADMIN_ME);
+    const cardMix = run(A2, "projectsSchedCard()");
+    has(cardMix, "我的竞争期份额", "匹配到 ME.fleet_person 组时应展示本人竞争期份额");
+    has(cardMix, "20% ", "应取 ME(4/20=20%) 而非首组 LEGACY_ADMIN(16/20=80%)");
+    has(cardMix, "/ 67%", "应取 ME 权重 2/(1+2)=67% 而非首组 33%");
+    ok(!cardMix.includes("80% "), "绝不能冒用排在前面的历史无主项目组份额");
+    const snapNoMe = clone(snapMix);
+    snapNoMe.projects = [snapMix.projects[0]];
+    snapNoMe.sched.projects = [snapMix.sched.projects[0]];
+    const A3 = accCtx(snapNoMe, ADMIN_ME);
+    ok(!run(A3, "projectsSchedCard()").includes("我的竞争期份额"), "管理员名下无匹配 fleet_person 的项目时，不应冒用历史无主项目组展示我的竞争期份额");
   });
   t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
     const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);
@@ -1250,20 +1293,21 @@ module.exports = function register(ctx) {
     has(h, 'data-hjump="hmod-projects"', "预计全部跑完 KPI 应定位项目与调度");
     has(h, 'data-hjump="home-alerts"', "有告警时告警 KPI 应定位告警框");
 
-    // 4. 项目与调度融合卡：双项目时展开份额条；单人单项目且默认权重 ×1 时自动收起份额条；改为非 ×1 权重时重新展开
-    has(h, 'class="prow-share"', "多项目时应展示份额对比条");
+    // 4. 项目与调度融合卡：多项目时展开本人内部分配条；本人仅 1 个活跃项目时一律收起项目条（#832），不再画无意义的 100%/100%
+    has(h, 'class="prow-share"', "本人多项目时应展示本人内部分配条");
     const S1 = clone(S);
     S1.projects = [S1.projects[0]];
     S1.sched.projects = [{...S1.sched.projects[0], w: 1, pk: "k1"}];
-    S1.sched.people_n = 1; S1.sched.people_w = 1;
+    S1.sched.people_n = 1; S1.sched.people_w = 1; S1.sched.cpeople_n = 1; S1.sched.cpeople_w = 1;
     C.__S1 = S1;
     const h1 = run(C, "(() => { const old = D; D = __S1; const r = home(); D = old; return r; })()");
-    clean(h1, "#789 单项目默认权重");
-    ok(!h1.includes('class="prow-share"'), "单人单项目且权重 ×1 时应自动收起份额对比条");
+    clean(h1, "#789/#832 单项目收起项目条");
+    ok(!h1.includes('class="prow-share"'), "本人仅 1 个活跃项目时应自动收起项目份额对比条");
+    ok(!h1.includes('class="my-cshare"'), "单人无竞争时不露出冗余的我的竞争期份额条");
     has(h1, 'data-sch="wu" data-p="proj-a"', "收起份额条后仍保留权重胶囊与优先/暂停按钮");
     S1.sched.projects[0].w = 2;
     const h1w = run(C, "(() => { const old = D; D = __S1; const r = home(); D = old; return r; })()");
-    has(h1w, 'class="prow-share"', "单项目自定义非 ×1 权重时应展开份额对比条");
+    ok(!h1w.includes('class="prow-share"'), "本人仅 1 个活跃项目时即使权重 ×2 也无需内部分配条");
 
     // 5. 任务卡时间线一键折叠并按端形态记忆（宽屏默认展开）
     has(h, 'data-hact="tl-toggle" aria-expanded="true"', "宽屏时间线应默认展开");

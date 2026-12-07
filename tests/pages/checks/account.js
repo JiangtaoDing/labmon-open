@@ -67,13 +67,20 @@ module.exports = function register(ctx) {
     has(uOvr, "可在调度卡撤销", "普通用户本人项目的全局 focus 应提示可在调度卡撤销");
     has(uOvr, 'data-ovr="open" data-kind="focus" data-host="srv-a" data-target="proj-a"', "普通用户本人项目在有权主机上的单机 focus 应有撤销按钮");
     ok(!uOvr.includes('data-host="srv-unauth"'), "无权主机上的单机 focus 不应给普通用户撤销按钮");
-    // 全站多人参与时（people_n = 2），普通用户只见自己项目行、不渲染多余分组头，但应得份额准确按 1 ÷ people_n 计算
-    const multi = run(U, `(() => { const old = D.sched.people_n; D.sched.people_n = 2; const out = [schedCard(), shareBar(D.sched.projects[0])]; D.sched.people_n = old; return out; })()`);
+    // 全站多人参与时（people_n = 2, cpeople_n = 2），普通用户只见自己项目行、不渲染多余分组头，顶部紧凑露出「我的竞争期份额」（复用 personBar），本人单活跃项目收起项目条（#441/#832）
+    const multi = run(U, `(() => { const S = D.sched, old = JSON.stringify({people_n: S.people_n, cpeople_n: S.cpeople_n, cpeople_w: S.cpeople_w, cuse_sum: S.cuse_sum, contended: S.contended, p0: S.projects[0].puse});
+      S.people_n = 2; S.cpeople_n = 2; S.cpeople_w = 2; S.cuse_sum = 10; S.contended = true; S.projects[0].puse = 5;
+      const out = [schedCard(), shareBar(S.projects[0]), personBar([S.projects[0]])];
+      const o = JSON.parse(old); S.people_n = o.people_n; S.cpeople_n = o.cpeople_n; S.cpeople_w = o.cpeople_w; S.cuse_sum = o.cuse_sum; S.contended = o.contended; S.projects[0].puse = o.p0; return out; })()`);
     ok(!multi[0].includes("sch-pp"), "普通用户仅 1 组本人项目时不渲染按人分组头");
     ok(!multi[0].includes("proj-b"), "多人场景下普通用户调度卡仍不得含他人项目");
     has(multi[0], "按份额轮流（");
-    has(multi[1], "/ 50%", "people_n=2 时本人单项目应得份额应为 50%");
-    has(tips(multi[1]), "应得 1 ÷ 2 人");
+    has(multi[0], "我的竞争期份额", "多人竞争时普通用户算力池页顶部应紧凑露出我的竞争期份额");
+    has(multi[0], "/ 50%", "cpeople_n=2 时本人竞争期应得份额应为 50%");
+    ok(!multi[1].includes('class="due"'), "本人仅 1 个活跃项目时 shareBar 应收起项目条");
+    has(multi[2], "50% ", "personBar 竞争期已用应为 50%");
+    has(multi[2], "/ 50%", "personBar 竞争期应得应为 50%");
+    has(tips(multi[2]), "竞争期活跃的 2 人各应得 50%");
     // 共享主机上他人等待任务的 rankTip（#441）：他人调度条目不在 D.sched.projects 时，省略不可见的权重与归属，不误写「权重 1」或「看板上没有的项目」
     const rt = run(U, `(() => { const old = D.sched.people_n, h = D.hosts[0]; D.sched.people_n = 2;
       const other1 = {project: "proj-b", name: "b1", h, pos: {n: 1, puse: 0.5, focus: false, ratio: 0.2}, since: D.generated - 60, why: "放不下"};

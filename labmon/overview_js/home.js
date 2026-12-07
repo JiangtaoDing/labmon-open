@@ -569,8 +569,7 @@ function projectsSchedCard() {
       if (t1 > (endBy.get(l.project) || 0)) endBy.set(l.project, t1);
     }
   }
-  const manyPeople = hasSched && schedPeople();
-  const showShare = sp => !!sp && (manyPeople || matchedSched.length > 1 || Math.abs(swVal(sp) - 1) > 1e-6);
+  const showShare = sp => hasMultiProjShare(sp);
   const pins = homePins(), pinnedProjSet = new Set(pins.projects);
   const orderedProjects = sortPinnedFirst(D.projects, pins.projects);
   const rowsHtml = !orderedProjects.length
@@ -603,7 +602,7 @@ function projectsSchedCard() {
         ? `<span class="prow-wt sm mut nw" ${sp.wait_n ? tip(`近 1 天开始的 ${sp.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>平均等 ${dur(sp.wait_avg * 60)}</span>` : "";
       const needShare = showShare(sp);
       const ctlHtml = sp ? `<div class="prow-ctl">${schedW(sp)}${canWrite(p.id) ? schedBtns(sp) : ""}</div>` : "";
-      const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw">已用 / 应得</span>${shareBar(sp)}</div>` : "";
+      const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw" ${tip("本人名下多项目间的全量用量占比与应得比例（跨人份额见上方「我的竞争期份额」）")}>名下份额</span>${shareBar(sp)}</div>` : "";
       return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
         + `<div class="prow-main"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
         + `<div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div></div>`
@@ -614,8 +613,10 @@ function projectsSchedCard() {
   const hdSub = hasSched
     ? `<span class="sm mut prow-rule">${meta.rule} <span class="ii" ${tip(meta.how)}>ⓘ</span>${hid ? ` <a href="#/pool">全部项目 →</a>` : ""}</span>`
     : hid ? `<span class="sm mut"><a href="#/pool">全部项目调度 →</a></span>` : "";
+  const myCompHtml = hasSched ? myPersonShareStrip(matchedSched) : "";
   return `<div class="card"><div class="chd wrap"><b>${hasSched ? "项目与调度" : "项目"}</b>${hasSched ? helpTip("sched") : ""}${hdSub}<span class="sp"></span>${newProjBtn}</div>`
     + (SMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(SMSG)}</div>` : "")
+    + myCompHtml
     + rowsHtml + `</div>`;
 }
 // 总览「主机概况（含算力池摘要）」卡（#789）：默认紧凑条，支持一键切换紧凑/卡片，窄屏超 4 台优先露异常/快到期/在跑
