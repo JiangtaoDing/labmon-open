@@ -68,7 +68,7 @@ class _Env(unittest.TestCase):
 
 class ServerConfTest(_Env):
     def test_defaults_without_section(self):
-        self.assertEqual(K.server(), {"lan_bind": "127.0.0.1", "tls_cert": None, "tls_key": None, "ca_cert": None, "min_client_commit": None, "ephemeral_urls": [], "lan_hosts": [], "public_hosts": []})
+        self.assertEqual(K.server(), {"lan_bind": "127.0.0.1", "tls_cert": None, "tls_key": None, "ca_cert": None, "min_client_commit": None, "public_url": None, "ephemeral_urls": [], "lan_hosts": [], "public_hosts": []})
 
     def test_reads_and_expands(self):
         self.hosts('[server]\nlan_bind = "0.0.0.0"\ntls_cert = "tls/dashboard-host.crt"\ntls_key = "~/k.pem"\n'
@@ -93,6 +93,43 @@ class ServerConfTest(_Env):
             self.assertIn(word, str(e.exception), text)
         self.hosts('[server]\nlan_bind = "127.0.0.2"\n')                              # 回环地址不要证书
         self.assertEqual(K.server()["lan_bind"], "127.0.0.2")
+
+    def test_public_url_valid_and_invalid(self):
+        # 合法：带子路径前缀、多级路径、保留路径大小写、去尾斜杠、带端口与 IPv6
+        for raw, expected in (
+            ("https://board.example.com/prefix/", "https://board.example.com/prefix"),
+            ("https://board.example.com/LabMon/Sub-1/", "https://board.example.com/LabMon/Sub-1"),
+            ("https://board.example.com:8443/pfx", "https://board.example.com:8443/pfx"),
+            ("https://board.example.com/", "https://board.example.com"),
+            ("https://[2001:db8::1]:8443/pfx/", "https://[2001:db8::1]:8443/pfx"),
+        ):
+            self.hosts(f'[server]\npublic_url = "{raw}"\n')
+            self.assertEqual(K.server()["public_url"], expected, raw)
+        # 非法：非字符串、空串、http、空白/控制字符/逗号、凭据、query/fragment、端口越界、./.. 或非法路径字符
+        for bad in (
+            'public_url = 123',
+            'public_url = ["https://board.example.com/prefix"]',
+            'public_url = ""',
+            'public_url = "http://board.example.com/prefix"',
+            'public_url = " https://board.example.com/prefix"',
+            'public_url = "https://board.example.com/a b"',
+            'public_url = "https://board.example.com/pfx\\n"',
+            'public_url = "https://a.example.com,https://b.example.com"',
+            'public_url = "https://user:pass@board.example.com/prefix"',
+            'public_url = "https://board.example.com/prefix?a=1"',
+            'public_url = "https://board.example.com/prefix?"',
+            'public_url = "https://board.example.com/prefix#frag"',
+            'public_url = "https://board.example.com/prefix#"',
+            'public_url = "https://board.example.com:70000/prefix"',
+            'public_url = "https://board.example.com:0/prefix"',
+            'public_url = "https://"',
+            'public_url = "https://board.example.com/a/../b"',
+            'public_url = "https://board.example.com/a/./b"',
+            'public_url = "https://board.example.com/中文"',
+        ):
+            self.hosts(f"[server]\n{bad}\n")
+            with self.assertRaises(ConfigError, msg=bad):
+                K.server()
 
     def test_serve_refuses_bad_section(self):
         self.hosts('[server]\nlan_bind = "0.0.0.0"\n')

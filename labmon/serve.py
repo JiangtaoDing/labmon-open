@@ -887,7 +887,7 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
 
 
 def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
-    """看板内网/公网双入口根地址与 CA 状态（唯一实现，#822）：
+    """看板内网/公网双入口根地址与 CA 状态（唯一实现，#822、#852）：
     供 GET /api/me、GET /api/users 与离线安装脚本（_client_dist）共用，只含公开入口地址与布尔标志，绝不含凭据或私钥路径。"""
     conf = conf or {}
     lan_hosts = conf.get("lan_hosts") or []
@@ -898,11 +898,16 @@ def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
         if DI.parse_base(cand):
             lan_url = cand.rstrip("/")
     pub_url = None
-    if pub_hosts:
+    pub_exact = False
+    raw_pub = conf.get("public_url")
+    if isinstance(raw_pub, str) and raw_pub.startswith("https://") and DI.parse_base(raw_pub):
+        pub_url = raw_pub.rstrip("/")
+        pub_exact = True
+    elif pub_hosts:
         cand = f"https://{pub_hosts[0]}"
         if DI.parse_base(cand):
             pub_url = cand.rstrip("/")
-    return {"lan": lan_url, "public": pub_url, "has_ca": bool(conf.get("ca_cert"))}
+    return {"lan": lan_url, "public": pub_url, "public_exact": pub_exact, "has_ca": bool(conf.get("ca_cert"))}
 
 
 class Server(ThreadingHTTPServer):
@@ -1901,9 +1906,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             b_urls = board_urls(server_conf(), lan_secure=self.board.secure)
         except ConfigError:
-            b_urls = {"lan": None, "public": None, "has_ca": False}
+            b_urls = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
         out["has_ca"] = b_urls["has_ca"]                          # 是否配置了内网自签 CA 公钥（#477，不含路径）
-        out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"]}   # 内网/公网双入口根地址（#822，不含凭据）
+        out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}   # 内网/公网双入口根地址（#822、#852，不含凭据）
         return out
 
     def _me_packed(self, who: U.Ident) -> tuple[str, tuple]:
@@ -2008,7 +2013,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 got["board"] = board_urls(server_conf(), lan_secure=self.board.secure)
             except ConfigError:
-                got["board"] = {"lan": None, "public": None, "has_ca": False}
+                got["board"] = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
             return self._json(200, got)
         if path == "/api/pools/options":
             try:

@@ -2545,16 +2545,16 @@ class AuthTest(unittest.TestCase):
             self.assertNotIn("PRIVATE KEY", body.decode("ascii", errors="replace") if isinstance(body, bytes) else body)
             me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
             self.assertTrue(me1["has_ca"])
-            self.assertEqual(me1.get("board_urls"), {"lan": None, "public": None})
+            self.assertEqual(me1.get("board_urls"), {"lan": None, "public": None, "public_exact": False})
             # #824：复用唯一 board_urls，双入口配置时内网与公网 /api/me 均下发完整双入口根地址
             write_atomic(
                 K.hosts_file(),
                 f'[server]\nca_cert = "{ca_crt}"\nlan_hosts = ["127.0.0.1:8765"]\npublic_hosts = ["pub.example"]\n',
             )
             me_lan = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
-            self.assertEqual(me_lan.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example"})
+            self.assertEqual(me_lan.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
             me_pub = json.loads(self.call(self.wan + "/api/me", tok=tok)[2])
-            self.assertEqual(me_pub.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example"})
+            self.assertEqual(me_pub.get("board_urls"), {"lan": "http://127.0.0.1:8765", "public": "https://pub.example", "public_exact": False})
             # 误配私钥文件时服务端拒绝分发（503）
             write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_key}"\n')
             self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)
@@ -6851,12 +6851,14 @@ class UiVersionHeader559Test(unittest.TestCase):
                 '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n',
                 encoding="utf-8",
             )
-            # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置）
+            # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置 / 显式 public_url 含子路径前缀）
             u_http = S.board_urls({"lan_hosts": ["192.0.2.10:8765"], "public_hosts": ["board.example"], "ca_cert": str(ca_path)}, lan_secure=False)
-            self.assertEqual(u_http, {"lan": "http://192.0.2.10:8765", "public": "https://board.example", "has_ca": True})
+            self.assertEqual(u_http, {"lan": "http://192.0.2.10:8765", "public": "https://board.example", "public_exact": False, "has_ca": True})
             u_https = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "ca_cert": None}, lan_secure=True)
-            self.assertEqual(u_https, {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": False})
-            self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "has_ca": False})
+            self.assertEqual(u_https, {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": False})
+            u_exact = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "public_url": "https://board.example.com/prefix/", "ca_cert": str(ca_path)}, lan_secure=True)
+            self.assertEqual(u_exact, {"lan": "https://192.0.2.10:8443", "public": "https://board.example.com/prefix", "public_exact": True, "has_ca": True})
+            self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "public_exact": False, "has_ca": False})
 
             FB.set_person("BOSS", create=True, roster_only=True)
             U.add("boss", "admin", "test", person="BOSS")
@@ -6882,7 +6884,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                     self.assertTrue(by_name["boss"]["admin"])
                     self.assertFalse(by_name["amy"]["admin"])
                     for m in (m1, m2):
-                        self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example"})
+                        self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False})
                         self.assertTrue(m["has_ca"])
                         self.assertNotIn(str(ca_path), json.dumps(m))
 
@@ -6890,7 +6892,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                 st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
                 self.assertEqual(st_u, 200)
                 data = json.loads(bd_u)
-                self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "has_ca": True})
+                self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False, "has_ca": True})
                 self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
                 self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
                 ssh_ids = [h["id"] for h in data["ssh_hosts"]]
@@ -6920,3 +6922,75 @@ class UiVersionHeader559Test(unittest.TestCase):
                 pub.server_close()
                 srv.shutdown()
                 srv.server_close()
+
+    def test_public_url_prefix_and_unauth_boundary(self):
+        """#852：[server].public_url 带反代子路径前缀在 /api/me、/api/users、install.sh 完整透传，且未登录接口与 403 报错绝不泄露。"""
+        from labmon import fleetboot as FB
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            hosts_f = root / "hosts.toml"
+            secret_pfx = "secret-pfx-852"
+            pub_url = f"https://board.example.com/{secret_pfx}"
+            hosts_f.write_text(
+                '[server]\n'
+                'lan_hosts = ["192.0.2.10:8443"]\n'
+                'public_hosts = ["board.example.com"]\n'
+                f'public_url = "{pub_url}/"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hosts_f)}):
+                FB.set_person("BOSS", create=True, roster_only=True)
+                U.add("boss", "admin", "test", person="BOSS")
+                boss_sid, _ = U.setup("boss", U.reset("boss", "test", self_ok=True), "boss-secret-pw", "lan")
+
+                conf = K.server()
+                srv = Server(("127.0.0.1", 0), [], conf=conf)
+                pub = Listener(("127.0.0.1", 0), srv, conf["public_hosts"])
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                threading.Thread(target=pub.serve_forever, daemon=True).start()
+                lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
+                pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
+                try:
+                    # 1. 已登录 /api/me（内网与公网）与 /api/users 均透出完整 public_url 与 public_exact=True
+                    st_me, _, bd_me = self._req(lan_base, "/api/me", cookie=boss_sid)
+                    self.assertEqual(st_me, 200)
+                    self.assertEqual(json.loads(bd_me)["board_urls"], {"lan": "http://192.0.2.10:8443", "public": pub_url, "public_exact": True})
+
+                    st_pm, _, bd_pm = self._req(pub_base, "/api/me", cookie=boss_sid)
+                    self.assertEqual(st_pm, 200)
+                    self.assertEqual(json.loads(bd_pm)["board_urls"], {"lan": "http://192.0.2.10:8443", "public": pub_url, "public_exact": True})
+
+                    st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
+                    self.assertEqual(st_u, 200)
+                    self.assertEqual(json.loads(bd_u)["board"], {"lan": "http://192.0.2.10:8443", "public": pub_url, "public_exact": True, "has_ca": False})
+
+                    # 2. 内网下载离线安装脚本：内嵌 client.toml 完整保留公网路径前缀
+                    q = urllib.parse.urlencode({"base": f"{lan_base}/"})
+                    with mock.patch.object(S.DI, "wheel", return_value=("labmon.whl", b"wheel", "a" * 40)):
+                        st_sh, _, bd_sh = self._req(lan_base, f"/api/client/install.sh?{q}", cookie=boss_sid)
+                    self.assertEqual(st_sh, 200)
+                    sh_txt = bd_sh.decode("utf-8")
+                    self.assertIn(f'url = "{pub_url}"', sh_txt)
+
+                    # 3. 安全边界：未登录 /login、/、/healthz、/api/me 与 403 Host 错误绝不泄露 public_url 或其路径前缀
+                    for base_u in (lan_base, pub_base):
+                        for path in ("/login", "/", "/healthz", "/api/me"):
+                            st_x, hd_x, bd_x = self._req(base_u, path)
+                            raw = bd_x.decode("utf-8", errors="replace") + "\n" + "\n".join(f"{k}:{v}" for k, v in hd_x.items())
+                            self.assertNotIn(secret_pfx, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url 前缀")
+                            self.assertNotIn(pub_url, raw, f"未登录 {base_u}{path}（状态 {st_x}）不得泄露 public_url")
+                        # 403 Host 不认错误回显同样绝不泄露 public_url
+                        req = urllib.request.Request(base_u + "/healthz", headers={"Host": "evil.example"})
+                        try:
+                            urllib.request.urlopen(req, timeout=5)
+                            self.fail("预期 403")
+                        except urllib.error.HTTPError as e:
+                            self.assertEqual(e.code, 403)
+                            err_txt = e.read().decode("utf-8", errors="replace")
+                            self.assertNotIn(secret_pfx, err_txt)
+                            self.assertNotIn(pub_url, err_txt)
+                finally:
+                    pub.shutdown()
+                    pub.server_close()
+                    srv.shutdown()
+                    srv.server_close()

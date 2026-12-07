@@ -488,7 +488,7 @@ const HELP_TIPS = {
     title: "命令行怎么一次性配好",
     def: "先按下方命令装好客户端，再在终端运行 labmon login，按提示登录即自动写入看板地址与令牌。",
     pts: [
-      "内网自签 HTTPS 时请先在当前已登录浏览器下载 ca.crt，再直接运行下方已附带 --ca-file / -CaFile 的命令（配置双入口时已自动补齐公网备用入口）。",
+      "内网自签 HTTPS 时请先在当前已登录浏览器下载 ca.crt，再直接运行下方已附带 --ca-file / -CaFile 的命令（配置双入口与完整公网地址时，AI 提示词与安装命令均已自动带齐内网与公网双入口）。",
       "不用手工编辑配置文件；看板升级后提示版本过旧时跑 labmon update，后续新装 AI 客户端（Claude Code / Codex / Gemini / Cursor）跑 labmon skill sync。",
     ],
     sec: "quickstart",

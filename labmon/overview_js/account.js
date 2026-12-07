@@ -514,23 +514,28 @@ function guideSelectedSsh(name, u, L) {
 function guideBoardUrls(base, opts = {}) {
   const explicitBase = base != null && String(base).trim() !== "";
   const curUrl = String(explicitBase ? base : _boardBaseUrl()).trim().replace(/\/+$/, "");
-  const board = opts.board || opts.listing?.board || (!explicitBase && ME?.board_urls ? {lan: ME.board_urls.lan, public: ME.board_urls.public, has_ca: ME.has_ca} : null);
+  const me = opts.me || (typeof ACC !== "undefined" && ACC.me) || (typeof ME !== "undefined" ? ME : null);
+  const board = opts.board || opts.listing?.board || (!explicitBase && me?.board_urls ? {lan: me.board_urls.lan, public: me.board_urls.public, public_exact: me.board_urls.public_exact, has_ca: me.has_ca} : null);
   let lanUrl = String(board?.lan || "").trim().replace(/\/+$/, "");
   let pubUrl = String(board?.public || "").trim().replace(/\/+$/, "");
+  let pubExact = !!board?.public_exact;
   if (curUrl) {
-    if (ME?.entry === "public" && pubUrl && curUrl.startsWith(pubUrl + "/")) pubUrl = curUrl;
+    if (me?.entry === "public" && pubUrl && !pubExact && curUrl.startsWith(pubUrl + "/")) {
+      pubUrl = curUrl;
+      pubExact = true;
+    }
     if (!lanUrl && !pubUrl) {
-      if (ME?.entry === "public" && !explicitBase) pubUrl = curUrl;
+      if (me?.entry === "public" && !explicitBase) pubUrl = curUrl;
       else lanUrl = curUrl;
-    } else if (!lanUrl && ME?.entry === "lan" && !explicitBase && curUrl !== pubUrl) {
+    } else if (!lanUrl && me?.entry === "lan" && !explicitBase && curUrl !== pubUrl) {
       lanUrl = curUrl;
-    } else if (!pubUrl && ME?.entry === "public" && !explicitBase && curUrl !== lanUrl) {
+    } else if (!pubUrl && me?.entry === "public" && !explicitBase && curUrl !== lanUrl) {
       pubUrl = curUrl;
     }
   }
-  const hasCa = board ? !!board.has_ca : (opts.hasCa ?? (!explicitBase && ME?.entry !== "public" && ME?.has_ca !== false));
+  const hasCa = board ? !!board.has_ca : (opts.hasCa ?? (!explicitBase && me?.entry !== "public" && me?.has_ca !== false));
   const primary = lanUrl || pubUrl || curUrl;
-  return {lanUrl, pubUrl, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
+  return {lanUrl, pubUrl, pubExact, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
 }
 function guideAccessSummary(u, L) {
   if (!u) return {pools: [], hosts: [], rootPrefixes: []};
@@ -554,13 +559,15 @@ function setupGuideText(name, base, opts = {}) {
   const sshHost = opts.sshHost || null;
   const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   const caBrowserNote = urls.hasCa ? "（首次在浏览器打开若出现自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
+  const pubPrefixNote = urls.pubExact ? "" : "（如管理员另告知公网路径前缀，请补在域名后）";
   const loginLines = [];
   if (urls.dual) {
     loginLines.push(`   - 校内（内网）：${setupLoginUrl(urls.lanUrl, name)}${caBrowserNote}`);
-    loginLines.push(`   - 校外（公网）：${setupLoginUrl(urls.pubUrl, name)}（如管理员另告知公网路径前缀，请补在域名后）`);
+    loginLines.push(`   - 校外（公网）：${setupLoginUrl(urls.pubUrl, name)}${pubPrefixNote}`);
   } else if (urls.primary) {
     const needWarn = urls.hasCa && urls.primary.startsWith("https://") && urls.primary === urls.lanUrl;
-    loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : ""}`);
+    const needPubNote = !urls.pubExact && urls.primary === urls.pubUrl;
+    loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : needPubNote ? pubPrefixNote : ""}`);
   } else {
     loginLines.push(`   - 打开 看板网址/login?setup&name=${encodeURIComponent(name)}`);
   }
@@ -1201,17 +1208,17 @@ function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLa
 }
 function clientSec(M) {
   const norm = u => String(u || "").trim().replace(/\/+$/, "");
-  const base = new URL(".", location.href).href;
-  const peerBase = norm(M.entry === "public" ? M.board_urls?.lan : M.board_urls?.public);
-  const primaryUrl = (M.entry === "public" && peerBase) ? peerBase : base;
-  const publicUrl = peerBase ? (M.entry === "public" ? base : peerBase) : "";
+  const base = _boardBaseUrl();
+  const urls = guideBoardUrls(null, {me: M});
+  const primaryUrl = urls.primary;
+  const publicUrl = urls.dual ? urls.pubUrl : "";
   const os = ACC.cliOs || (typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent || "") ? "win" : "unix");
   const showCa = (M.entry !== "public" && M.has_ca !== false) ||
-    (M.entry === "public" && /^https:\/\//i.test(peerBase) && M.has_ca === true);
+    (M.entry === "public" && /^https:\/\//i.test(urls.lanUrl) && M.has_ca === true);
   const defaultCa = showCa ? (os === "win" ? "~\\Downloads\\labmon-ca.crt" : "~/Downloads/labmon-ca.crt") : "";
   const cmd = clientInstallCmd(primaryUrl, os, {publicUrl, caFile: defaultCa});
   const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
-  const prompt = aiOnboardPrompt(base, M.entry, {hasCa: M.has_ca === true, peerBase});
+  const prompt = aiOnboardPrompt(urls.primary, M.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
   const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="客户端操作系统">
     <button type="button" role="radio" aria-checked="${os === "unix"}" class="${os === "unix" ? "on" : ""}" data-acc="cli-os" data-os="unix">macOS / Linux</button>
     <button type="button" role="radio" aria-checked="${os === "win"}" class="${os === "win" ? "on" : ""}" data-acc="cli-os" data-os="win">Windows</button>
@@ -2181,7 +2188,8 @@ function extHostDrawer(id, mode = "") {
     const isServer = st.aiGroup === "server";
     const sceneId = isServer ? (st.aiServerType === "server_fixed" ? "server_fixed" : "server_temp") : "personal";
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
-    const prompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry, {kind: "host", scene: curScene.id, hasCa: ME?.has_ca === true, lanUrl: ME?.board_urls?.lan, publicUrl: ME?.board_urls?.public});
+    const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+    const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
     const colabBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colab())}">查看 Colab 额度</button>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
     return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({
@@ -2229,7 +2237,8 @@ function extHostDrawer(id, mode = "") {
 
 // 轻量「+ 新项目」引导抽屉（#/project/new，#690 U3b / Q16）：仅复制 AI 登记项目提示词，不新增网页直接建项目的后端写接口
 function newProjectDrawer() {
-  const prompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry, {kind: "project"});
+  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "project", hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
   const steps = `<ol class="onboard-list sm">
     <li>在本地项目代码根目录打开 AI 编码助手（如 Claude Code、Codex），粘贴上方提示词。</li>
     <li>AI 会按 <code>lab-experiments</code> skill 查看可用算力、生成 <code>monitor.toml</code> 并经命令行登记到看板。</li>

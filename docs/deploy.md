@@ -148,6 +148,7 @@ tls_key  = "tls/dashboard-host.key"
 ca_cert  = "tls/ca.crt"            # dashboard-host 的私有 CA 公钥，内网客户端安装包随附
 lan_hosts = ["<dashboard-host 内网 IP>:8443"]
 public_hosts = ["<TX 公网 IP>"]
+public_url = "https://board.example.com/prefix"   # 可选：完整公网访问基地址（可含反向代理子路径前缀，#852）；配置后全站接入提示词、管理员指引与安装命令自动带上完整公网路径前缀
 # ephemeral_urls = ["https://edge.example.com"]   # 可选：海外推模式边缘入口（#435），经 /api/me 下发给 labmon url 自动拼接 Colab LABMON_URL
 ```
 
@@ -166,7 +167,7 @@ openssl pkcs12 -export -inkey dev.key -in dev.crt -certfile ca.crt -out dev.p12
 
 `ca.crt` 装进各设备的信任列表（内网入口的 HTTPS 才不报警）并拷到 TX 的 `/etc/nginx/labmon-ca.crt`；`dashboard-host.crt`、`dashboard-host.key` 放到 dashboard-host 上 `[server]` 指的位置（私钥 600、属服务账号）。
 
-dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` 指定的位置，确保看板服务用户可读。相对路径以运行用户的主机清单目录为准。安装下载接口每次请求都读取该项，只补这项及其文件无需重启。CA 私钥仍只留在签发机器上。当 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论组员从内网还是公网下载 `labmon-install.sh`，都会自动把内网入口（带 `ca`）排前、公网入口（不钉内网自签 CA）排后写入 `client.toml`（新组员接入与 AI 一键上手见 [onboarding.md](onboarding.md)）。
+dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` 指定的位置，确保看板服务用户可读。相对路径以运行用户的主机清单目录为准。安装下载接口每次请求都读取该项，只补这项及其文件无需重启。CA 私钥仍只留在签发机器上。当 `[server]` 同时配置了 `lan_hosts` 与 `public_url`（或 `public_hosts`）时，无论组员从内网还是公网访问，全站 AI 接入提示词、手动一键安装命令与离线 `labmon-install.sh` 都会自动把内网入口（带 `ca`）排前、完整公网入口（含路径前缀、不钉内网自签 CA）排后写入 `client.toml`（新组员接入与 AI 一键上手见 [onboarding.md](onboarding.md)）。
 
 核对时从生产内网「我的 → 账号与安装」重新下载安装脚本，在干净的用户目录运行。确认生成的 `client.toml` 已填 `ca`，对应文件与现有 CA 公钥一致，再用这次安装的命令运行 `labmon login` 和 `labmon host list`。可以先用未登录的 `labmon host list` 验证能收到看板的登录提示，随后使用获授权的验收账号验证成功。浏览器信任与命令行信任分别核对。
 

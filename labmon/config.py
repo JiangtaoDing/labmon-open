@@ -1043,7 +1043,38 @@ COMMIT_HEADER = "X-Labmon-Commit"
 SKILL_CHANGED_HEADER = "X-Labmon-Skill-Changed"
 UI_VERSION_HEADER = "X-Labmon-UI-Version"
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "ca_cert", "min_client_commit", "ephemeral_urls")
+SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "public_url", "ca_cert", "min_client_commit", "ephemeral_urls")
+_PUBLIC_URL_PATH_RE = re.compile(r"(?:/[a-zA-Z0-9_.~/-]*)?")
+
+
+def _check_public_url(hf: Path, raw) -> str | None:
+    """校验 [server].public_url（#852）：可选完整公网入口 https:// URL（允许反向代理子路径前缀），
+    禁止空白、控制字符、逗号、凭据、query/fragment、非安全路径字符与 ./.. 路径段，规范去除尾斜杠。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        raise ConfigError(f"{hf} 的 [server] public_url 要写成非空 \"https://...\" 字符串，写的是 {raw!r}")
+    if any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in raw) or "," in raw:
+        raise ConfigError(f"{hf} 的 [server] public_url 不能含空白、控制字符或逗号：{raw!r}")
+    if not raw.startswith("https://"):
+        raise ConfigError(f"{hf} 的 [server] public_url 只接受 https:// 入口：{raw!r}")
+    try:
+        u = urlsplit(raw)
+        port = u.port
+    except ValueError:
+        raise ConfigError(f"{hf} 的 [server] public_url 不是合法的 https:// URL：{raw!r}") from None
+    hp = host_pair(u.netloc, 443)
+    if (
+        "?" in raw or "#" in raw
+        or u.username is not None or u.password is not None
+        or u.query or u.fragment
+        or not u.hostname or hp is None or not (1 <= hp[1] <= 65535)
+        or (port is not None and port == 0)
+        or not _PUBLIC_URL_PATH_RE.fullmatch(u.path)
+        or bool({".", ".."} & set(u.path.split("/")))
+    ):
+        raise ConfigError(f"{hf} 的 [server] public_url 须为不含凭据与查询串的合法 https:// URL（可带子路径前缀）：{raw!r}")
+    return raw.rstrip("/")
 
 
 def _check_ephemeral_urls(hf: Path, raw) -> list[str]:
@@ -1071,6 +1102,7 @@ def _check_ephemeral_urls(hf: Path, raw) -> list[str]:
 def server() -> dict:
     """看板服务的两个入口（主机清单的 [server]，#165）：内网入口绑哪（lan_bind，缺省 127.0.0.1）、它的 HTTPS 证书（tls_cert、tls_key，PEM；相对路径按主机清单所在目录）、
     两个入口各另认哪些 Host（lan_hosts、public_hosts：浏览器地址栏里的“主机[:端口]”，公网入口的是反代传进来的）；
+    public_url：可选的完整公网访问基地址（https://...，可含反向代理子路径前缀，#852），用于生成公网双入口链接与安装命令（与 Host 白名单 public_hosts 职责分离）；
     ca_cert：签这些证书的小 CA 的公钥证书（不是私钥），看板发客户端时随包附上（#167，dist.py），没写不附。没有这一段时与以前一样：只绑本机、明文、只认 127.0.0.1 与 localhost。
     写错抛 ConfigError：不认识的键（拼错的安全设置不能悄悄不生效）、证书只给了一半、内网入口绑到非本机地址却没配证书（口令不在内网上明文传）。
     min_client_commit：可选的最低客户端提交号（启动时再核对提交历史，#199）。
@@ -1088,6 +1120,7 @@ def server() -> dict:
     if minimum is not None and (not isinstance(minimum, str) or not COMMIT_RE.fullmatch(minimum)):
         raise ConfigError(f"{hf} 的 [server] min_client_commit 要写完整的 40 位小写提交号")
     out["min_client_commit"] = minimum
+    out["public_url"] = _check_public_url(hf, d.get("public_url"))
     out["ephemeral_urls"] = _check_ephemeral_urls(hf, d.get("ephemeral_urls"))
     for k in ("tls_cert", "tls_key", "ca_cert"):
         if d.get(k):
