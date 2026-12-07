@@ -291,7 +291,27 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 
 ## 原生 Windows Worker 常驻计划任务（不依赖 WSL2）
 
-仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS，#403）。仓库在 `tools/win/` 下提供安装与卸载脚本（沿用 `install-wu-task.ps1` 的安全规范与 SID ACL 校验）：
+仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS，#403）。原生 Windows 提供两条按场景互补的常驻安装路径：
+
+### 方式一：出站 Agent 一键常驻安装（推荐，`labmon_agent.py install/uninstall`）
+
+面向所有原生 Windows 个人机与免开入站 SSH 的出站 Agent 独立机，直接与 macOS `launchd` / Linux `systemd --user` 对齐（零外部依赖、无 `.vbs`/`wscript.exe`）：
+
+```powershell
+$env:LABMON_AGENT_TOKEN='<主机Agent令牌>'
+python "$HOME\.local\share\labmon\labmon_agent.py" install --url 'https://<看板地址>' --host '<主机id>'
+# 若已安装 labmon 客户端，也可直接执行（跨 labmon update 自动复用最新版本）：
+python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<主机id>'
+```
+
+- **默认免提权登录自启**：自动注册 Task Scheduler 计划任务 `labmon-agent-<主机id>`（`AtLogOn` / `InteractiveToken` / `LeastPrivilege`，普通用户无需管理员权限即可安装）；若需无人登录开机自启，以管理员身份运行并加 `--at-startup`（当前用户 `BootTrigger` + `S4U` + `HighestAvailable`）。
+- **零黑框与跨 `labmon update` 复用**：直接由 `pythonw.exe`（缺省回退 `python.exe`）承载运行，避免弹窗；客户端 `versions/<commit>/` 安装场景下自动选基础 Python（`sys.base_prefix`）并落位极薄稳定启动器 `%LOCALAPPDATA%\labmon\agent-launcher-<主机id>.py`，启动时动态解析 `%LOCALAPPDATA%\labmon\bin\` 固定命令入口（`labmon.exe` / `.labmon-target`，兼容历史 `labmon.cmd`）指向的最新版本（不锁旧版本目录、`labmon update` 清理旧版后照常生效）；独立单文件场景落位稳定路径 `~/.local/share/labmon/labmon_agent.py`。
+- **稳定性、日志与安全边界**：Task Scheduler XML 强制配置 `ExecutionTimeLimit = PT0S`、异常退出每 1 分钟重试最多 999 次、电池供电不中断、`MultipleInstances = IgnoreNew`；自动附带 `--log-file ~/.local/state/labmon/agent-<主机id>.log`（单份 5 MiB 自动 `.1` 轮转，解决 `pythonw.exe` `sys.stderr is None` 丢日志问题）；`--python` 与 `--worker-home` 全平台完整透传；令牌写入 `~/.config/labmon/agent-<主机id>.token` 并调用 `icacls` 移除继承仅保留当前用户访问，绝不进命令行或 XML。
+- **卸载**：运行 `python "$HOME\.local\share\labmon\labmon_agent.py" uninstall --host '<主机id>'`（或 `python -m labmon.labmon_agent uninstall --host '<主机id>'`），先优雅停止对应 Agent 进程（不误杀在跑 worker 与训练任务），再注销计划任务并清理启动器与令牌文件，完整保留实验数据与历史状态。
+
+### 方式二：高级 PowerShell 脚本（纯本地 Worker 或固定服务器 `MachineBoot` SYSTEM 模式）
+
+仓库在 `tools/win/` 下提供安装与卸载脚本（沿用 `install-wu-task.ps1` 的安全规范与 SID ACL 校验），适用于需要 `SYSTEM` / 独立服务账号开机常驻或无出站 Agent 的纯本地 Worker 场景：
 
 1. **个人机登录自启（`-Mode UserLogon`，默认，免管理员权限）**：
    ```powershell

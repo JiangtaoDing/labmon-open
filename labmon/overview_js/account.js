@@ -2088,6 +2088,7 @@ function extHostDrawer(id, mode = "") {
         <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
         ${st.agentTok ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button>` : ""}
         ${st.agentGuide?.install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button>` : ""}
+        ${st.agentGuide?.win_install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">复制 Windows 安装命令</button>` : ""}
         ${can && !st.isNew ? `<button class="btn mini-btn" type="button" data-ext="rotate_token" ${dis}>轮换令牌</button>` : ""}</div>
       ${st.agentTok
         ? `<div class="sm mut" style="margin:4px 0">一次性主机令牌原文（仅显示这一次，看板只存哈希，仅绑定此主机且绝不开放任意 shell）：</div>
@@ -2095,8 +2096,10 @@ function extHostDrawer(id, mode = "") {
         : `<div class="sm mut" style="margin:4px 0">看板只存令牌哈希不保留明文；如需在目标机重新配置请点右上角「轮换令牌」。</div>`}
       ${st.agentGuide?.install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">在目标机（macOS / Linux）先下载 <code>/api/client/agent.py</code> 到 <code>~/.local/share/labmon/labmon_agent.py</code>，再执行：</div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.install_cmd)}</code>` : ""}
+      ${st.agentGuide?.win_install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">原生 Windows（PowerShell，免提权无弹窗计划任务；已装客户端也可直接 <code>python -m labmon.labmon_agent install …</code>）：</div>
+        <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
     </div>`
-    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限 Agent 令牌与 macOS/Linux 常驻启动命令（无需开放入站 SSH，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
+    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限 Agent 令牌与 macOS / Linux / Windows 常驻安装命令（无需开放入站 SSH，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
   const keyCard = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
       <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>

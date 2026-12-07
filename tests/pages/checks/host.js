@@ -703,12 +703,15 @@ module.exports = function register(ctx) {
     has(drw, "资源上限（防卡顿）");
     has(drw, 'data-extf="mem_quota_gb"');
     has(drw, 'data-extf="vram_quota_gb"');
-    run(C, 'EXT.form.transport = "agent"; EXT.agentTok = "lma_demo_token_once"; EXT.agentGuide = {install_cmd: "export LABMON_AGENT_TOKEN=... && python3 labmon_agent.py install"}; render(false)');
+    run(C, 'EXT.form.transport = "agent"; EXT.agentTok = "lma_demo_token_once"; EXT.agentGuide = {install_cmd: "export LABMON_AGENT_TOKEN=... && python3 labmon_agent.py install", win_install_cmd: "$env:LABMON_AGENT_TOKEN=\'...\'\\npython \\"$HOME\\\\.local\\\\share\\\\labmon\\\\labmon_agent.py\\" install --url \'https://b\' --host \'win-pc\'"}; render(false)');
     const agDrw = el(C, "drwp").innerHTML;
     clean(agDrw, "出站 Agent 模式抽屉");
     has(agDrw, "保存并生成 Agent 令牌");
     has(agDrw, "出站 HTTPS Agent 令牌（免入站 SSH）");
     has(agDrw, "lma_demo_token_once");
+    has(agDrw, "复制常驻安装命令");
+    has(agDrw, "复制 Windows 安装命令");
+    has(agDrw, "$env:LABMON_AGENT_TOKEN=");
     has(agDrw, "授权使用成员（可选）", "管理员配置公共固定 Agent 机应显示可视化成员芯片选择器");
     has(agDrw, 'data-upick-box="users"');
     ok(!agDrw.includes('data-extf="users"') && !agDrw.includes('data-extf="owner"'), "彻底移除手输 owner/users 文本框");
@@ -725,7 +728,7 @@ module.exports = function register(ctx) {
     ok(!uDrw.includes('data-extf="users"') && !uDrw.includes('data-extf="owner"'), "普通用户抽屉不应出现手输 owner/users 文本框");
     has(uDrw, "个人主机，最多 3 台；可在下方选择共享给指定成员");
     // 恶意命令字符串转义
-    run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + '}; render(false)');
+    run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + ', win_install_cmd: "ps " + ' + JSON.stringify(BAD) + '}; render(false)');
     clean(el(C, "drwp").innerHTML, "Agent 抽屉恶意令牌与命令转义");
   });
   t("overview", "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）", () => {

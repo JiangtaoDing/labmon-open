@@ -3770,5 +3770,623 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertTrue(seen[1][2].get("all_tags"))
 
 
+class TestWindowsAgentInstallAndLog(unittest.TestCase):
+    """Issue #828：原生 Windows Task Scheduler 无弹窗安装/卸载、跨 labmon update 稳定入口、全平台 --python/--worker-home 透传与 --log-file 轮转。"""
+
+    def test_all_platforms_install_passes_python_and_worker_home(self):
+        """全平台修复：macOS / Linux / Windows _install_service() 均透传 --worker-home 与 --python。"""
+        import argparse
+        import plistlib
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            dr = d / "work"
+            wh = d / "custom_wh"
+            py_abs = d / "my_venv" / "bin" / "python"
+            base_args = dict(
+                url="https://board.example.com",
+                host="dev-01",
+                token="lma_secret_tok_828",
+                token_file=None,
+                ca=None,
+                tls_server_name=None,
+                data_root=str(dr),
+                worker_home=str(wh),
+                python=str(py_abs),
+                interval=15,
+            )
+
+            # 1. macOS launchd
+            mac_home = d / "mac_home"
+            mac_home.mkdir()
+            with mock.patch.object(LA.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
+                    mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
+            plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.dev-01.plist").read_bytes())
+            pa = plist["ProgramArguments"]
+            self.assertIn("--worker-home", pa)
+            self.assertEqual(pa[pa.index("--worker-home") + 1], str(wh))
+            self.assertIn("--python", pa)
+            self.assertEqual(pa[pa.index("--python") + 1], str(py_abs))
+            self.assertNotIn("lma_secret_tok_828", " ".join(pa))
+
+            # 2. Linux systemd（同时验证纯命令名 --python python3.11 原样保留不被错误拼接为当前目录路径）
+            lin_home = d / "lin_home"
+            lin_home.mkdir()
+            lin_args = dict(base_args, python="python3.11")
+            with mock.patch.object(LA.sys, "platform", "linux"), \
+                    mock.patch.dict(os.environ, {"HOME": str(lin_home)}), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(argparse.Namespace(**lin_args)), 0)
+            unit_txt = (lin_home / ".config" / "systemd" / "user" / "labmon-agent-dev-01.service").read_text(encoding="utf-8")
+            self.assertIn(f'"--worker-home" "{wh}"', unit_txt)
+            self.assertIn('"--python" "python3.11"', unit_txt)
+            self.assertNotIn("lma_secret_tok_828", unit_txt)
+
+            # 3. Windows Task Scheduler
+            win_home = d / "win_home"
+            win_local = d / "win_local"
+            win_home.mkdir()
+            win_local.mkdir()
+            captured_xml = []
+
+            def fake_win_run(argv, **kw):
+                if argv[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(argv, 0, '"WINPC\\alice","S-1-5-21-1001"\n', "")
+                if argv[:2] == ["schtasks", "/Create"]:
+                    xml_p = argv[argv.index("/XML") + 1]
+                    captured_xml.append(Path(xml_p).read_text(encoding="utf-16"))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+                self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
+            self.assertEqual(len(captured_xml), 1)
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            root = ET.fromstring(captured_xml[0])
+            args_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+            self.assertIn("--worker-home", args_txt)
+            self.assertIn(str(wh), args_txt)
+            self.assertIn("--python", args_txt)
+            self.assertIn(str(py_abs), args_txt)
+            self.assertNotIn("lma_secret_tok_828", captured_xml[0])
+
+            # 4. 非法 host_id 拒绝
+            with self.assertRaises(ValueError):
+                LA._install_service(argparse.Namespace(**dict(base_args, host="../bad host")))
+
+    def test_log_file_when_stderr_none_and_rotation(self):
+        """pythonw.exe 无窗启动（sys.stderr is None）通过 --log-file 完整落盘，超上限自动轮转到 .1。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lf = d / "logs" / "agent-win.log"
+            prev_f, prev_m = LA._LOG_FILE, LA._LOG_MAX_BYTES
+            try:
+                LA._configure_log_file(str(lf), max_bytes=1024)
+                with mock.patch.object(LA.sys, "stderr", None):
+                    LA._log("首条无窗日志 hello")
+                    self.assertTrue(lf.is_file())
+                    self.assertIn("首条无窗日志 hello", lf.read_text(encoding="utf-8"))
+                    # 写入超过 1024 字节触发单份轮转
+                    for i in range(20):
+                        LA._log("轮转测试载荷-%02d-" % i + "x" * 80)
+                bak = Path(str(lf) + ".1")
+                self.assertTrue(bak.is_file(), "超过 max_bytes 后应生成 .1 轮转备份")
+                self.assertLessEqual(lf.stat().st_size, 1024)
+                self.assertIn("轮转测试载荷-19-", lf.read_text(encoding="utf-8"))
+            finally:
+                LA._configure_log_file(prev_f, prev_m)
+
+            # 验证 main(["run", ..., "--log-file", ...]) 在异常退出时同样落盘并恢复模块状态
+            lf2 = d / "logs" / "main_err.log"
+            with mock.patch.object(LA.sys, "stderr", None), \
+                    mock.patch.dict(os.environ, {"HOME": str(d)}, clear=False):
+                os.environ.pop("LABMON_AGENT_TOKEN", None)
+                with self.assertRaises(RuntimeError):
+                    LA.main(["run", "--url", "https://board.example.com", "--host", "win-no-tok", "--log-file", str(lf2)])
+            self.assertTrue(lf2.is_file())
+            self.assertIn("未找到 Agent 令牌", lf2.read_text(encoding="utf-8"))
+            self.assertEqual(LA._LOG_FILE, prev_f)
+
+    def test_win_install_at_logon_at_startup_icacls_xml_and_pythonw(self):
+        """Windows install 默认免提权 AtLogOn、--at-startup S4U、icacls 收紧 ACL、pythonw.exe 优先与回退、XML 全部稳定性配置。"""
+        import argparse
+        import io
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home = d / "home"
+            win_local = d / "local"
+            py_dir = d / "py311"
+            win_home.mkdir()
+            win_local.mkdir()
+            py_dir.mkdir()
+            py_exe = py_dir / "python.exe"
+            pyw_exe = py_dir / "pythonw.exe"
+            py_exe.write_text("", encoding="utf-8")
+            pyw_exe.write_text("", encoding="utf-8")
+            src_script = d / "Downloads" / "labmon_agent.py"
+            src_script.parent.mkdir()
+            src_script.write_text("# standalone agent copy\n", encoding="utf-8")
+
+            calls = []
+            xmls = []
+
+            def fake_run(argv, **kw):
+                calls.append(list(argv))
+                if argv[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(argv, 0, '"DESK\\bob","S-1-5-21-999"\n', "")
+                if argv[:2] == ["schtasks", "/Create"]:
+                    xml_p = argv[argv.index("/XML") + 1]
+                    xmls.append(Path(xml_p).read_text(encoding="utf-16"))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            args = argparse.Namespace(
+                url="https://board.example.com", host="win-pc", token="lma_win_secret_1",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=None, at_startup=False,
+            )
+            buf = io.StringIO()
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.object(LA.sys, "executable", str(py_exe)), \
+                    mock.patch.object(LA, "__file__", str(src_script)), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(buf):
+                self.assertEqual(LA._install_service(args), 0)
+
+            out_txt = buf.getvalue()
+            self.assertIn("--at-startup", out_txt)
+            # 独立单文件应落位稳定 ~/.local/share/labmon/labmon_agent.py
+            stable_agent = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
+            self.assertTrue(stable_agent.is_file())
+            self.assertEqual(stable_agent.read_text(encoding="utf-8"), "# standalone agent copy\n")
+
+            # icacls 收紧 token 文件权限
+            tok_file = win_home / ".config" / "labmon" / "agent-win-pc.token"
+            icacls_calls = [c for c in calls if c and c[0] == "icacls"]
+            self.assertEqual(len(icacls_calls), 1)
+            self.assertEqual(icacls_calls[0], ["icacls", str(tok_file), "/inheritance:r", "/grant:r", "*S-1-5-21-999:(F)"])
+
+            # 校验默认 AtLogOn XML 字段
+            root = ET.fromstring(xmls[-1])
+            self.assertIsNotNone(root.find(".//t:Triggers/t:LogonTrigger", ns))
+            self.assertIsNone(root.find(".//t:Triggers/t:BootTrigger", ns))
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:LogonType", namespaces=ns), "InteractiveToken")
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:RunLevel", namespaces=ns), "LeastPrivilege")
+            self.assertEqual(root.findtext(".//t:Settings/t:ExecutionTimeLimit", namespaces=ns), "PT0S")
+            self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Count", namespaces=ns), "999")
+            self.assertEqual(root.findtext(".//t:Settings/t:RestartOnFailure/t:Interval", namespaces=ns), "PT1M")
+            self.assertEqual(root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns), "false")
+            self.assertEqual(root.findtext(".//t:Settings/t:StopIfGoingOnBatteries", namespaces=ns), "false")
+            self.assertEqual(root.findtext(".//t:Settings/t:MultipleInstancesPolicy", namespaces=ns), "IgnoreNew")
+            cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
+            arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+            self.assertEqual(cmd_txt, str(pyw_exe))
+            self.assertNotIn(".vbs", cmd_txt.lower() + arg_txt.lower())
+            self.assertNotIn("wscript", cmd_txt.lower() + arg_txt.lower())
+            self.assertIn(str(stable_agent), arg_txt)
+            self.assertIn("--log-file", arg_txt)
+            self.assertNotIn("lma_win_secret_1", xmls[-1])
+            self.assertIn(["schtasks", "/Run", "/TN", "labmon-agent-win-pc"], calls)
+            # 临时 XML 已清理
+            self.assertEqual(list((win_home / ".local" / "state" / "labmon").glob(".task-*.xml")), [])
+
+            # 场景 2：--at-startup 模式（S4U + BootTrigger + HighestAvailable）且无 pythonw.exe 时回退 python.exe
+            pyw_exe.unlink()
+            args_boot = argparse.Namespace(**dict(vars(args), at_startup=True))
+            buf2 = io.StringIO()
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.object(LA.sys, "executable", str(py_exe)), \
+                    mock.patch.object(LA, "__file__", str(src_script)), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(buf2):
+                self.assertEqual(LA._install_service(args_boot), 0)
+            root2 = ET.fromstring(xmls[-1])
+            self.assertIsNotNone(root2.find(".//t:Triggers/t:BootTrigger", ns))
+            self.assertIsNone(root2.find(".//t:Triggers/t:LogonTrigger", ns))
+            self.assertEqual(root2.findtext(".//t:Principals/t:Principal/t:LogonType", namespaces=ns), "S4U")
+            self.assertEqual(root2.findtext(".//t:Principals/t:Principal/t:RunLevel", namespaces=ns), "HighestAvailable")
+            self.assertEqual(root2.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns), str(py_exe))
+            self.assertNotIn("--at-startup", buf2.getvalue())
+
+            # 场景 3：LabmonAgent 在 pythonw.exe 下未传 --python 时自动用同目录 python.exe 跑子进程
+            pyw_exe.write_text("", encoding="utf-8")
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.object(LA.sys, "executable", str(pyw_exe)), \
+                    mock.patch.object(LA, "_HttpClient", return_value=mock.MagicMock()):
+                self.assertEqual(LA._prefer_console_python(str(pyw_exe)), str(py_exe))
+                ag_auto = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"))
+                self.assertEqual(ag_auto.python_bin, str(py_exe))
+                ag_explicit = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"), python_bin=str(pyw_exe))
+                self.assertEqual(ag_explicit.python_bin, str(pyw_exe))
+
+    def test_win_install_dist_launcher_survives_labmon_update_and_matches_dist_resolve_fixed(self):
+        """真实上游集成断言：客户端 versions/<commit> 场景生成极薄稳定启动器，与 dist.resolve_fixed 同口径，跨 labmon update 删旧版后照常运行。"""
+        import argparse
+        import shutil
+        import subprocess
+        import sys
+        import xml.etree.ElementTree as ET
+        from labmon import dist as DS
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home = d / "home"
+            win_local = d / "local"
+            base_py_dir = d / "base_py311"
+            win_home.mkdir()
+            win_local.mkdir()
+            base_py_dir.mkdir()
+            base_pyw = base_py_dir / "pythonw.exe"
+            base_pyw.write_text("", encoding="utf-8")
+
+            dist_root = win_local / "labmon"
+            v1_dir = dist_root / "versions" / "1111111"
+            v2_dir = dist_root / "versions" / "2222222"
+            v1_cmd = v1_dir / "Scripts" / "labmon.exe"
+            v2_cmd = v2_dir / "Scripts" / "labmon.exe"
+            v1_py = v1_dir / "Scripts" / "python.exe"
+            v1_agent = v1_dir / "Lib" / "site-packages" / "labmon" / "labmon_agent.py"
+            v2_agent = v2_dir / "Lib" / "site-packages" / "labmon" / "labmon_agent.py"
+            for p in (v1_cmd, v2_cmd, v1_py, v1_agent, v2_agent):
+                p.parent.mkdir(parents=True, exist_ok=True)
+            v1_cmd.write_text("", encoding="utf-8")
+            v2_cmd.write_text("", encoding="utf-8")
+            v1_py.write_text("", encoding="utf-8")
+            v1_agent.write_text('import sys; print("VER=v1 ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
+            v2_agent.write_text('import sys; print("VER=v2 ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
+
+            # 1. 按 #837 dist._install_win_entry 真实原生 .exe + .labmon-target 布局验证（兼容历史 .cmd）
+            bin_dir = dist_root / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            fixed_exe = bin_dir / "labmon.exe"
+            fixed_exe.write_text("", encoding="utf-8")
+            target_mark = bin_dir / DS.WIN_TARGET_MARK
+            target_mark.write_text(f"{v1_cmd}\n", encoding="utf-8")
+
+            # 真实上游集成断言：dist.resolve_fixed 与 LA._resolve_agent_from_dist_bin 解析出同一版本目录
+            self.assertEqual(DS.resolve_fixed(fixed_exe), v1_cmd.resolve())
+            self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v1_agent.resolve())
+
+            captured_xml = []
+
+            def fake_run(argv, **kw):
+                if argv[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(argv, 0, b'"DESK\\alice","S-1-5-21-555"\r\n', b"")
+                if argv[:2] == ["schtasks", "/Create"]:
+                    captured_xml.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            args = argparse.Namespace(
+                url="https://board.example.com", host="win-upd", token="lma_upd_tok",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=None, at_startup=False,
+            )
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.object(LA.sys, "executable", str(v1_py)), \
+                    mock.patch.object(LA.sys, "base_prefix", str(base_py_dir)), \
+                    mock.patch.object(LA, "__file__", str(v1_agent)), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(LA._install_service(args), 0)
+
+            launcher = dist_root / "agent-launcher-win-upd.py"
+            self.assertTrue(launcher.is_file())
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            root = ET.fromstring(captured_xml[0])
+            # Command 指向稳定 base_prefix 的 pythonw.exe，绝不指向 versions/1111111；UserId 优先写纯 ASCII SID
+            cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
+            arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+            self.assertEqual(cmd_txt, str(base_pyw))
+            self.assertNotIn("1111111", cmd_txt + arg_txt)
+            self.assertIn(str(launcher), arg_txt)
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-555")
+
+            # 模拟 labmon update（原生 .exe + .labmon-target）：切换到 v2 并彻底删除 v1 目录
+            target_mark.write_text(f"{v2_cmd}\n", encoding="utf-8")
+            shutil.rmtree(v1_dir)
+            self.assertEqual(DS.resolve_fixed(fixed_exe), v2_cmd.resolve())
+
+            # 直接执行极薄稳定启动器：自动动态解析 .labmon-target 并运行 v2，且透传参数
+            r_exec = subprocess.run(
+                [sys.executable, str(launcher), "run", "--host", "win-upd"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            self.assertIn("VER=v2 ARGS=run --host win-upd", r_exec.stdout)
+
+            # 2. 兼容历史/回退 bin/labmon.cmd：移除 .exe/.labmon-target 改为 labmon.cmd 仍能解析运行 v2
+            fixed_exe.unlink()
+            target_mark.unlink()
+            fixed_cmd = bin_dir / "labmon.cmd"
+            fixed_cmd.write_text(DS._win_cmd_content(v2_cmd), encoding="utf-8")
+            self.assertEqual(DS.resolve_fixed(fixed_cmd), v2_cmd.resolve())
+            self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v2_agent.resolve())
+            r_cmd = subprocess.run(
+                [sys.executable, str(launcher), "run", "--host", "win-upd"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
+            self.assertIn("VER=v2 ARGS=run --host win-upd", r_cmd.stdout)
+
+            # 3. 固定入口全部丢失时回退到稳定副本 ~/.local/share/labmon/labmon_agent.py
+            fixed_cmd.unlink()
+            fb = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
+            fb.parent.mkdir(parents=True, exist_ok=True)
+            fb.write_text('import sys; print("VER=fallback ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
+            r_fb = subprocess.run(
+                [sys.executable, str(launcher), "run", "--host", "win-upd"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+            self.assertIn("VER=fallback ARGS=run --host win-upd", r_fb.stdout)
+
+    def test_win_current_user_cp936_chinese_name_uses_ascii_sid_without_corruption(self):
+        """P2 回归：非 UTF-8 代码页（CP936）含中文用户名时，_win_current_user 完整解码或安全丢弃损坏名，Task XML UserId 优先写纯 ASCII SID。"""
+        import argparse
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        # 合成 CP936 编码的中文用户名 + ASCII SID（在 UTF-8 环境下固定 UTF-8 解码会产出 \ufffd）
+        cp936_out = '"DESK\\张三","S-1-5-21-8888-1001"\r\n'.encode("gbk")
+        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, cp936_out, b"")):
+            acct, sid = LA._win_current_user()
+        self.assertEqual(sid, "S-1-5-21-8888-1001")
+        self.assertEqual(acct, "DESK\\张三")
+
+        # 若出现不可识别代码页导致解码出 \ufffd，绝不把含 \ufffd 的损坏用户名当作有效身份，改从 Unicode 环境变量回退且 SID 仍优先
+        bad_bytes = b'"DESK\\\x80\x81","S-1-5-21-8888-1002"\r\n'
+        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, bad_bytes, b"")), \
+                mock.patch.dict(os.environ, {"USERDOMAIN": "DESK", "USERNAME": "张三"}, clear=False):
+            acct2, sid2 = LA._win_current_user()
+        self.assertEqual(sid2, "S-1-5-21-8888-1002")
+        self.assertNotIn("\ufffd", acct2 or "")
+        self.assertEqual(acct2, "DESK\\张三")
+
+        # 端到端验证 Windows install 在 CP936 中文用户名下将纯 ASCII SID 写入 Task XML 的 LogonTrigger/Principal UserId
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home, win_local = d / "home", d / "local"
+            win_home.mkdir()
+            win_local.mkdir()
+            xmls = []
+
+            def fake_win_run(argv, **kw):
+                if argv[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(argv, 0, cp936_out, b"")
+                if argv[:2] == ["schtasks", "/Create"]:
+                    xmls.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            args = argparse.Namespace(
+                url="https://board.example.com", host="win-cn", token="lma_cn_tok",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=None, at_startup=False,
+            )
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+                self.assertEqual(LA._install_service(args), 0)
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            root = ET.fromstring(xmls[0])
+            self.assertEqual(root.findtext(".//t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns), "S-1-5-21-8888-1001")
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-8888-1001")
+            self.assertNotIn("\ufffd", xmls[0])
+
+    def test_win_uninstall_stops_process_before_delete_and_cleans_files(self):
+        """Windows uninstall 先优雅停进程（.stop → schtasks /End → 仅按 PID 兜底 taskkill 无 /T），再注销任务并清理启动器/token，保留数据目录。"""
+        import argparse
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home = d / "home"
+            win_local = d / "local"
+            data_root = d / "work"
+            (data_root / "projects" / "p1").mkdir(parents=True)
+            (data_root / "projects" / "p1" / "keep.txt").write_text("ok", encoding="utf-8")
+            win_home.mkdir()
+            win_local.mkdir()
+
+            st_dir = win_home / ".local" / "state" / "labmon"
+            st_dir.mkdir(parents=True)
+            pid_file = st_dir / "agent-win-rm.pid"
+            rec_start = 1700000100
+            pid_file.write_text(
+                json.dumps({"pid": 43210, "host": "win-rm", "t": float(rec_start + 1), "proc_start": rec_start}),
+                encoding="utf-8",
+            )
+            tok_file = win_home / ".config" / "labmon" / "agent-win-rm.token"
+            tok_file.parent.mkdir(parents=True)
+            tok_file.write_text("lma_old\n", encoding="utf-8")
+            launcher = win_local / "labmon" / "agent-launcher-win-rm.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text("# launcher\n", encoding="utf-8")
+
+            calls = []
+
+            def fake_run(argv, **kw):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # 模拟已核验属于该 Agent 的进程未在宽限期内自停，验证顺序：schtasks /End -> taskkill /PID (无 /T) -> schtasks /Delete
+            orig_stop = LA._stop_win_agent
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA, "_pid_alive", return_value=True), \
+                    mock.patch.object(LA, "_win_proc_start", return_value=rec_start), \
+                    mock.patch.object(LA, "_win_proc_cmdline", return_value='C:\\Python311\\pythonw.exe C:\\Users\\u\\AppData\\Local\\labmon\\agent-launcher-win-rm.py run --host win-rm'), \
+                    mock.patch.object(LA.time, "sleep", return_value=None), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
+                rc = LA._uninstall_service(argparse.Namespace(host="win-rm"))
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                calls,
+                [
+                    ["schtasks", "/End", "/TN", "labmon-agent-win-rm"],
+                    ["taskkill", "/PID", "43210", "/F"],
+                    ["schtasks", "/Delete", "/TN", "labmon-agent-win-rm", "/F"],
+                ],
+            )
+            self.assertFalse(tok_file.exists())
+            self.assertFalse(launcher.exists())
+            self.assertFalse(pid_file.exists())
+            self.assertTrue((data_root / "projects" / "p1" / "keep.txt").is_file(), "卸载绝不能删除实验数据目录")
+
+        # 额外验证 run_forever 在收到匹配当前 PID 的 .stop 信号文件后优雅退出并清理 .pid/.stop
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            ag = LA.LabmonAgent(["https://board.example.com"], "win-grace", "lma_t", data_root=str(d / "work"), interval=30)
+            ag.sync_once = lambda: (True, 200)
+            ag._poll_loop = lambda: None
+
+            def trigger_stop():
+                time.sleep(0.15)
+                LA._write_atomic(LA._stop_file_path("win-grace"), json.dumps({"pid": os.getpid(), "t": time.time()}))
+
+            with mock.patch.dict(os.environ, {"HOME": str(d), "USERPROFILE": str(d)}):
+                t = threading.Thread(target=trigger_stop, daemon=True)
+                t.start()
+                rc = ag.run_forever()
+                t.join(timeout=2.0)
+                self.assertEqual(rc, 0)
+                self.assertFalse(os.path.exists(LA._pid_file_path("win-grace")))
+                self.assertFalse(os.path.exists(LA._stop_file_path("win-grace")))
+
+    def test_win_stop_refuses_to_kill_reused_or_stale_pid(self):
+        """P1 回归：强杀前必须核实进程创建时间与命令行身份；PID 复用、其他程序或陈旧无元数据记录绝不 taskkill，仅清理残留文件。"""
+        import argparse
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home = d / "home"
+            win_local = d / "local"
+            st_dir = win_home / ".local" / "state" / "labmon"
+            st_dir.mkdir(parents=True)
+            win_local.mkdir()
+            pid_file = st_dir / "agent-win-safe.pid"
+            rec_start = 1700000100
+
+            cases = [
+                # (名称, pid_file 内容, cur_start, cmdline)
+                ("创建时间不匹配（PID 已复用给新训练进程）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start + 3600,
+                 'C:\\Python311\\pythonw.exe agent-launcher-win-safe.py run --host win-safe'),
+                ("命令行属于训练脚本而非 Agent（即使末尾带 python.exe）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start,
+                 '"C:\\Python311\\python.exe" train.py --bin C:\\tools\\python.exe'),
+                ("命令行属于另一台主机 Agent",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host other-box'),
+                ("旧版纯数字 PID 文件缺少创建时刻（fail-closed）",
+                 "54321\n",
+                 rec_start,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host win-safe'),
+                ("无法读取进程创建时刻（fail-closed）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 None,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host win-safe'),
+            ]
+            orig_stop = LA._stop_win_agent
+            for label, content, cur_start, cmdline in cases:
+                with self.subTest(case=label):
+                    pid_file.write_text(content, encoding="utf-8")
+                    calls = []
+
+                    def fake_run(argv, **kw):
+                        calls.append(list(argv))
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+
+                    with mock.patch.object(LA.sys, "platform", "win32"), \
+                            mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                            mock.patch.object(LA, "_pid_alive", return_value=True), \
+                            mock.patch.object(LA, "_win_proc_start", return_value=cur_start), \
+                            mock.patch.object(LA, "_win_proc_cmdline", return_value=cmdline), \
+                            mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                            mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
+                        rc = LA._uninstall_service(argparse.Namespace(host="win-safe"))
+                    self.assertEqual(rc, 0)
+                    self.assertFalse(any(c and c[0] == "taskkill" for c in calls), f"{label} 不应触发 taskkill，实际：{calls}")
+                    self.assertFalse(pid_file.exists(), f"{label} 应清理陈旧 pid 文件")
+
+    def test_pid_helpers_reuse_worker_osutil_is_pid_alive(self):
+        """P1 回归（真实上游集成断言）：存在 worker/osutil.py 时必须调用其导出的 is_pid_alive / win_proc_start / win_cmdline。"""
+        osutil = LA._load_worker_osutil()
+        self.assertIsNotNone(osutil, "仓库同目录应加载真实 worker/osutil.py")
+        self.assertTrue(hasattr(osutil, "is_pid_alive"))
+        self.assertTrue(hasattr(osutil, "win_proc_start"))
+        self.assertTrue(hasattr(osutil, "win_cmdline"))
+        with mock.patch.object(osutil, "is_pid_alive", return_value=True) as m_alive, \
+                mock.patch.object(osutil, "win_proc_start", return_value=1700000123) as m_start, \
+                mock.patch.object(osutil, "win_cmdline", return_value="pythonw.exe labmon_agent.py run --host h1") as m_cmd:
+            self.assertTrue(LA._pid_alive(12345))
+            self.assertEqual(LA._win_proc_start(12345), 1700000123)
+            self.assertEqual(LA._win_proc_cmdline(12345), "pythonw.exe labmon_agent.py run --host h1")
+            m_alive.assert_called_once_with(12345)
+            m_start.assert_called_once_with(12345)
+            m_cmd.assert_called_once_with(12345)
+
+    def test_macos_install_creates_custom_log_file_parent_dir(self):
+        """P2 回归：macOS 传入尚不存在目录的自定义 --log-file 时，install 必须先创建其父目录避免 launchd 启动失败。"""
+        import argparse
+        import plistlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            mac_home = d / "mac_home"
+            mac_home.mkdir()
+            custom_log = mac_home / "new-logs" / "nested" / "agent.log"
+            self.assertFalse(custom_log.parent.exists())
+            args = argparse.Namespace(
+                url="https://board.example.com", host="mac-log", token="lma_mac_log",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=str(custom_log), at_startup=False,
+            )
+            with mock.patch.object(LA.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
+                    mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(args), 0)
+            self.assertTrue(custom_log.parent.is_dir(), "install 必须提前创建自定义 --log-file 的父目录")
+            plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.mac-log.plist").read_bytes())
+            self.assertEqual(plist["StandardOutPath"], str(custom_log))
+            self.assertEqual(plist["StandardErrorPath"], str(custom_log))
+
+    def test_start_guide_includes_windows_powershell_commands_and_quotes(self):
+        """agent.start_guide 返回 POSIX 与原生 Windows PowerShell 双套命令，正确转义单引号且令牌不进命令行参数。"""
+        g = AG.start_guide("win-4090", token="lma_a'b", base_url="https://board.example.com/")
+        self.assertIn("export LABMON_AGENT_TOKEN='lma_a'\\''b'", g["install_cmd"])
+        self.assertIn("python3 ~/.local/share/labmon/labmon_agent.py install", g["install_cmd"])
+        self.assertIn("$env:LABMON_AGENT_TOKEN='lma_a''b'", g["win_install_cmd"])
+        self.assertIn('python "$HOME\\.local\\share\\labmon\\labmon_agent.py" install', g["win_install_cmd"])
+        self.assertIn("--url 'https://board.example.com' --host 'win-4090'", g["win_install_cmd"])
+        self.assertIn("$env:LABMON_AGENT_TOKEN='lma_a''b'", g["win_run_cmd"])
+        self.assertIn('python "$HOME\\.local\\share\\labmon\\labmon_agent.py" run', g["win_run_cmd"])
+        # 令牌只进环境变量，不出现在命令行 --token 参数中
+        self.assertNotIn("--token", g["win_install_cmd"])
+        self.assertNotIn("--token", g["win_run_cmd"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@
 - 携带绑定单台 host_id 的受限主机令牌（lma_...），明文绝不打印或写日志；
 - 仅执行硬编码白名单结构化控制动作（shell=False），绝不开放任意远程 shell；
 - 自动拉取 main 上已提交的 worker_bundle 与 probe.py 热更新，休眠/断网指数退避重连；
-- 内置 macOS launchd 与 Linux systemd --user 常驻安装/卸载命令。
+- 内置 macOS launchd、Linux systemd --user 与原生 Windows Task Scheduler 无弹窗常驻安装/卸载命令。
 
 用法：
     export LABMON_AGENT_TOKEN='lma_...'
@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import gzip
 import http.client
 import io
 import json
+import locale
 import os
 import plistlib
 import random
@@ -39,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as _xml_escape
 
 try:
     import fcntl
@@ -112,16 +115,78 @@ ALLOWED_OVERRIDE_ACTIONS = frozenset({"add", "rm"})
 ALLOWED_OVERRIDE_KINDS = frozenset({"pause", "focus", "drain", "guest", "deadline"})
 
 
+_LOG_LOCK = threading.Lock()
+_LOG_FILE: Optional[str] = None
+_LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 单份日志默认 5 MiB 上限，超限轮转保留 1 份 .1 备份
+
+
+def _configure_log_file(path: Optional[str], max_bytes: int = 5 * 1024 * 1024) -> Optional[str]:
+    """配置可选日志落盘文件（解决 Windows pythonw.exe 无窗启动 sys.stderr is None 丢日志问题）。"""
+    global _LOG_FILE, _LOG_MAX_BYTES
+    with _LOG_LOCK:
+        if path and str(path).strip():
+            norm = _expand(str(path).strip())
+            parent = os.path.dirname(norm)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            _LOG_FILE = norm
+            _LOG_MAX_BYTES = max(1024, int(max_bytes))
+            return _LOG_FILE
+        _LOG_FILE = None
+        _LOG_MAX_BYTES = max(1024, int(max_bytes))
+        return None
+
+
+def _write_log_file(line: str) -> None:
+    with _LOG_LOCK:
+        path = _LOG_FILE
+        limit = _LOG_MAX_BYTES
+        if not path:
+            return
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            need = len(line.encode("utf-8"))
+            if os.path.isfile(path) and (os.path.getsize(path) + need > limit):
+                bak = path + ".1"
+                try:
+                    os.replace(path, bak)
+                except OSError:
+                    # Windows 并发读取旧日志时无法重命名，回退截断写入避免撑爆磁盘或中断 Agent
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(line)
+                    return
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
+
 def _log(msg: str) -> None:
-    err = sys.stderr
-    if err is None:
-        return
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    try:
-        err.write("[labmon-agent %s] %s\n" % (ts, msg))
-        err.flush()
-    except OSError:
-        pass
+    line = "[labmon-agent %s] %s\n" % (ts, msg)
+    err = sys.stderr
+    if err is not None:
+        try:
+            err.write(line)
+            err.flush()
+        except OSError:
+            pass
+    if _LOG_FILE:
+        _write_log_file(line)
+
+
+def _prefer_console_python(exe: str) -> str:
+    """Windows 下当 Agent 自身由 pythonw.exe 无窗承载时，为子进程 worker/probe 优先选用同目录 python.exe
+    （子进程一律附带 CREATE_NO_WINDOW 不弹黑框，且保证标准管道与控制台信号完整）。"""
+    if (os.name == "nt" or sys.platform == "win32") and exe:
+        base = os.path.basename(exe).lower()
+        if base == "pythonw.exe":
+            cand = os.path.join(os.path.dirname(exe), "python.exe")
+            if os.path.isfile(cand):
+                return cand
+    return exe
 
 
 def _no_window_kwargs() -> dict:
@@ -578,7 +643,7 @@ class LabmonAgent:
         )
         self.data_root = _expand(data_root)
         self.worker_home = _expand(worker_home) if worker_home else os.path.join(self.data_root, "labmon")
-        self.python_bin = python_bin or sys.executable or "python3"
+        self.python_bin = python_bin or _prefer_console_python(sys.executable or "python3")
         self.interval = max(5, int(interval))
         self.poll_timeout = max(1, int(poll_timeout))
 
@@ -1788,39 +1853,88 @@ class LabmonAgent:
             self._stop.wait(backoff + jitter)
             backoff = min(30.0, backoff * 2.0)
 
-    def run_forever(self) -> int:
-        """启动 Sync + Poll 双线程常驻运行，直到收到 SIGTERM/SIGINT。"""
-        _log("启动出站 Agent：host=%s，url=%s，data_root=%s" % (self.host_id, self.http.current_url(), self.data_root))
-        t_poll = threading.Thread(target=self._poll_loop, name="agent-poll", daemon=True)
-        t_poll.start()
-        backoff = 2.0
-        last_wall = time.time()
+    def _wait_or_stop(self, timeout_s: float, stop_file: Optional[str], my_pid: int, started_at: float) -> bool:
+        """等待唤醒或超时；在 Windows 无控制台窗口（pythonw.exe）下轮询 .stop 信号文件实现优雅停机。"""
+        rem = max(0.0, float(timeout_s))
+        deadline = time.monotonic() + rem
         while not self._stop.is_set():
-            now_wall = time.time()
-            if now_wall - last_wall > 60.0:
-                backoff = 2.0
-            last_wall = now_wall
-            ok = False
-            code = 0
-            try:
-                ok, code = self.sync_once()
-            except Exception as e:  # noqa: BLE001
-                _log("同步异常：%s，%.1f 秒后重试" % (e, backoff))
-            if ok:
-                backoff = 2.0
-                self._wake_sync.wait(self.interval)
+            if stop_file and _stop_file_matches(stop_file, my_pid, started_at):
+                _log("收到停止信号文件，准备优雅退出")
+                self.stop()
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                break
+            step = min(left, 1.0) if stop_file else left
+            if self._wake_sync.wait(step):
                 self._wake_sync.clear()
-            else:
-                if code == 401:
-                    _log("同步认证失败（401）：令牌无效或已吊销，60 秒后重试")
-                    self._wake_sync.wait(60.0)
-                    self._wake_sync.clear()
+                return False
+        return self._stop.is_set()
+
+    def run_forever(self) -> int:
+        """启动 Sync + Poll 双线程常驻运行，直到收到 SIGTERM/SIGINT 或停止信号文件。"""
+        _log("启动出站 Agent：host=%s，url=%s，data_root=%s" % (self.host_id, self.http.current_url(), self.data_root))
+        my_pid = os.getpid()
+        started_at = time.time()
+        pid_file = _pid_file_path(self.host_id)
+        stop_file = _stop_file_path(self.host_id)
+        proc_start = _win_proc_start(my_pid, self.worker_home) if (os.name == "nt" or sys.platform == "win32") else None
+        pid_meta: Dict[str, Any] = {"pid": my_pid, "host": self.host_id, "t": started_at}
+        if proc_start is not None:
+            pid_meta["proc_start"] = proc_start
+        try:
+            _write_atomic(pid_file, json.dumps(pid_meta))
+        except OSError:
+            pass
+        # 清理早于本次启动或其他旧 PID 残留的停止信号文件
+        try:
+            if os.path.isfile(stop_file) and not _stop_file_matches(stop_file, my_pid, started_at):
+                os.unlink(stop_file)
+        except OSError:
+            pass
+        try:
+            t_poll = threading.Thread(target=self._poll_loop, name="agent-poll", daemon=True)
+            t_poll.start()
+            backoff = 2.0
+            last_wall = time.time()
+            while not self._stop.is_set():
+                if _stop_file_matches(stop_file, my_pid, started_at):
+                    _log("收到停止信号文件，准备优雅退出")
+                    self.stop()
+                    break
+                now_wall = time.time()
+                if now_wall - last_wall > 60.0:
+                    backoff = 2.0
+                last_wall = now_wall
+                ok = False
+                code = 0
+                try:
+                    ok, code = self.sync_once()
+                except Exception as e:  # noqa: BLE001
+                    _log("同步异常：%s，%.1f 秒后重试" % (e, backoff))
+                if ok:
+                    backoff = 2.0
+                    self._wait_or_stop(self.interval, stop_file, my_pid, started_at)
                 else:
-                    jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
-                    self._wake_sync.wait(backoff + jitter)
-                    self._wake_sync.clear()
-                    backoff = min(30.0, backoff * 2.0)
-        return 0
+                    if code == 401:
+                        _log("同步认证失败（401）：令牌无效或已吊销，60 秒后重试")
+                        self._wait_or_stop(60.0, stop_file, my_pid, started_at)
+                    else:
+                        jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
+                        self._wait_or_stop(backoff + jitter, stop_file, my_pid, started_at)
+                        backoff = min(30.0, backoff * 2.0)
+            return 0
+        finally:
+            try:
+                if _read_pid_file(pid_file) == my_pid:
+                    os.unlink(pid_file)
+            except OSError:
+                pass
+            try:
+                if os.path.isfile(stop_file) and _stop_file_matches(stop_file, my_pid, started_at):
+                    os.unlink(stop_file)
+            except OSError:
+                pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -2703,9 +2817,704 @@ def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argp
     return p
 
 
-# ---------------- 常驻安装/卸载（macOS launchd & Linux systemd --user） ----------------
+# ---------------- 常驻安装/卸载（macOS launchd / Linux systemd --user / Windows Task Scheduler） ----------------
+HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_WIN_SID_RE = re.compile(r"^S-\d+(?:-\d+)+$")
+# 与 labmon.dist.resolve_fixed 同一口径：解析 Windows 固定命令入口（labmon.exe / .labmon-target / 历史回退 labmon.cmd）
+_LABMON_CMD_RE = re.compile(r'"([^"]+(?:labmon(?:\.exe)?))"', re.IGNORECASE)
+_WIN_TARGET_MARK = ".labmon-target"
+
+
+def _validate_host_id(host_id: str) -> str:
+    hid = str(host_id or "").strip()
+    if not HOST_ID_RE.match(hid):
+        raise ValueError("主机 id 格式不合法：%r（仅允许字母、数字、_、.、-，且以字母或数字开头，长度 1–64）" % (host_id,))
+    return hid
+
+
 def _token_file_path(host_id: str) -> str:
     return _expand(os.path.join("~/.config/labmon", "agent-%s.token" % host_id))
+
+
+def _agent_state_dir() -> str:
+    return _expand("~/.local/state/labmon")
+
+
+def _pid_file_path(host_id: str) -> str:
+    return os.path.join(_agent_state_dir(), "agent-%s.pid" % host_id)
+
+
+def _stop_file_path(host_id: str) -> str:
+    return os.path.join(_agent_state_dir(), "agent-%s.stop" % host_id)
+
+
+def _default_log_file_path(host_id: str) -> str:
+    return os.path.join(_agent_state_dir(), "agent-%s.log" % host_id)
+
+
+def _read_pid_info(path: str) -> Optional[Dict[str, Any]]:
+    """读取 agent-<hid>.pid 元数据（兼容纯数字与 JSON，保留 host / t / proc_start 供防 PID 复用核验）。"""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.isdigit():
+        val = int(raw)
+        return {"pid": val, "host": None, "t": None, "proc_start": None} if val > 0 else None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and obj["pid"] > 0:
+            ps = obj.get("proc_start")
+            ts = obj.get("t")
+            return {
+                "pid": int(obj["pid"]),
+                "host": str(obj["host"]) if obj.get("host") else None,
+                "t": float(ts) if isinstance(ts, (int, float)) else None,
+                "proc_start": int(ps) if isinstance(ps, (int, float)) else None,
+            }
+    except ValueError:
+        pass
+    return None
+
+
+def _read_pid_file(path: str) -> Optional[int]:
+    info = _read_pid_info(path)
+    return int(info["pid"]) if info else None
+
+
+def _stop_file_matches(path: str, my_pid: int, started_at: float) -> bool:
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return False
+    if raw.isdigit():
+        return int(raw) == my_pid
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                if isinstance(obj.get("pid"), int):
+                    return int(obj["pid"]) == my_pid
+                if isinstance(obj.get("t"), (int, float)):
+                    return float(obj["t"]) >= started_at - 1.0
+        except ValueError:
+            pass
+    try:
+        return os.path.getmtime(path) >= started_at - 1.0
+    except OSError:
+        return False
+
+
+def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:
+    """检查单个 PID 是否存活：优先复用唯一实现 worker.osutil.is_pid_alive，仅独立单文件无共享模块时薄兜底。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "is_pid_alive"):
+        try:
+            return bool(osutil.is_pid_alive(pid))
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _win_proc_start(pid: int, worker_home: Optional[str] = None) -> Optional[int]:
+    """获取 Windows 进程创建时刻（整型 epoch 秒）：优先复用唯一实现 worker.osutil.win_proc_start，无共享模块时薄兜底。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "win_proc_start"):
+        try:
+            return osutil.win_proc_start(pid)
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class _FT(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return None
+        try:
+            ct, et, kt, ut = _FT(), _FT(), _FT(), _FT()
+            if not k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            v = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            diff = 116444736000000000
+            if v <= diff:
+                return None
+            return int((v - diff) // 10000000)
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _win_proc_cmdline(pid: int, worker_home: Optional[str] = None) -> str:
+    """获取 Windows 进程命令行或可执行路径：优先复用唯一实现 worker.osutil.win_cmdline，无共享模块时回退 QueryFullProcessImageNameW。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return ""
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "win_cmdline"):
+        try:
+            return str(osutil.win_cmdline(pid) or "")
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = ctypes.c_uint32(len(buf))
+            if k32.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(sz)):
+                return str(buf.value or "")
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _verify_win_agent_pid(info: Optional[Dict[str, Any]], host_id: str, worker_home: Optional[str] = None) -> bool:
+    """强杀/停止前核实 PID 仍属于目标 host_id 的 Agent 实例（防崩溃/重启后 PID 复用误杀训练任务或其他程序，fail-closed）：
+    1. host 字段（若存在）必须匹配；
+    2. 进程必须存活；
+    3. 进程创建时间（GetProcessTimes）必须与记录的 proc_start（误差 <=5s）或写入时刻 t 吻合；
+    4. 进程命令行/映像名必须属于该 Agent 实例（完整命令行匹配 labmon_agent/agent-launcher-<hid> 与 host_id；
+       回退为仅可执行路径时至少须为 python.exe / pythonw.exe）。"""
+    if not isinstance(info, dict):
+        return False
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if info.get("host") and str(info["host"]) != str(host_id):
+        return False
+    if not _pid_alive(pid, worker_home):
+        return False
+    cur_start = _win_proc_start(pid, worker_home)
+    if cur_start is None:
+        return False
+    rec_start = info.get("proc_start")
+    rec_t = info.get("t")
+    if isinstance(rec_start, (int, float)):
+        if abs(int(cur_start) - int(rec_start)) > 5:
+            return False
+    elif isinstance(rec_t, (int, float)):
+        if cur_start > float(rec_t) + 15.0 or (float(rec_t) - cur_start) > 300.0:
+            return False
+    else:
+        return False
+    cmd = _win_proc_cmdline(pid, worker_home).strip()
+    if not cmd:
+        return False
+    cmd_low = cmd.lower()
+    hid_low = str(host_id).lower()
+    launcher_tag = ("agent-launcher-%s" % hid_low)
+    # 若因跨位宽仅回退拿到纯可执行文件路径（无任何命令行参数），须为单个 python.exe / pythonw.exe 映像路径
+    stripped_path = cmd.strip('"')
+    norm_low = stripped_path.replace("\\", "/").lower()
+    is_plain_py_image = (
+        '"' not in stripped_path
+        and " -" not in stripped_path
+        and " /" not in stripped_path
+        and norm_low.count(".exe") == 1
+        and os.path.basename(norm_low) in ("python.exe", "pythonw.exe")
+    )
+    if is_plain_py_image:
+        return True
+    has_agent_entry = ("labmon_agent" in cmd_low) or (launcher_tag in cmd_low)
+    has_host = bool(re.search(r"(?:^|[\s=\"'\\/-])%s(?:$|[\s\"'.])" % re.escape(hid_low), cmd_low))
+    return has_agent_entry and has_host
+
+
+def _norm_python_arg(py_arg: str) -> str:
+    """规范化用户显式传入的 --python 参数：路径/波浪号绝对化，纯命令名（如 python3.11）原样保留。"""
+    raw = str(py_arg).strip()
+    if not raw:
+        return raw
+    if raw.startswith("~") or os.path.sep in raw or (os.path.altsep and os.path.altsep in raw) or (len(raw) >= 2 and raw[1] == ":"):
+        return _expand(raw)
+    return raw
+
+
+def _win_dist_root() -> str:
+    """Windows 客户端安装根目录（与 labmon.dist._data_root 同口径）。"""
+    if os.environ.get("XDG_DATA_HOME"):
+        return _expand(os.path.join(os.environ["XDG_DATA_HOME"], "labmon"))
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return _expand(os.path.join(base, "labmon"))
+
+
+def _win_launcher_path(host_id: str) -> str:
+    return os.path.join(_win_dist_root(), "agent-launcher-%s.py" % host_id)
+
+
+def _stable_agent_script_path() -> str:
+    return _expand(os.path.join("~/.local/share/labmon", "labmon_agent.py"))
+
+
+def _win_task_name(host_id: str) -> str:
+    return "labmon-agent-%s" % host_id
+
+
+def _is_in_dist_versions(script_path: str, dist_root: Optional[str] = None) -> bool:
+    root = dist_root or _win_dist_root()
+    ver_dir = os.path.abspath(os.path.join(root, "versions")).replace("\\", "/").rstrip("/").lower() + "/"
+    scr = os.path.abspath(script_path).replace("\\", "/").lower()
+    return scr.startswith(ver_dir)
+
+
+def _agent_path_from_fixed_exe(exe_raw: str) -> Optional[str]:
+    """从 versions/<commit>/{Scripts,bin}/labmon(.exe) 路径定位同版本 labmon_agent.py。"""
+    raw = str(exe_raw or "").strip()
+    if not raw:
+        return None
+    if "\\" in raw and "/" not in raw and os.name != "nt":
+        # 兼容在 POSIX 离线测试中读取含反斜杠的模拟路径
+        parts = [p for p in raw.rstrip("\\").split("\\")]
+        venv_dir = "\\".join(parts[:-2]) if len(parts) > 2 else ""
+    else:
+        venv_dir = os.path.dirname(os.path.dirname(os.path.abspath(raw)))
+    if not venv_dir:
+        return None
+    cand = os.path.join(venv_dir, "Lib", "site-packages", "labmon", "labmon_agent.py")
+    if os.path.isfile(cand):
+        return cand
+    # 兼容非常规 POSIX 样式测试布局
+    lib_dir = os.path.join(venv_dir, "lib")
+    if os.path.isdir(lib_dir):
+        try:
+            for nm in sorted(os.listdir(lib_dir)):
+                if nm.startswith("python"):
+                    c2 = os.path.join(lib_dir, nm, "site-packages", "labmon", "labmon_agent.py")
+                    if os.path.isfile(c2):
+                        return c2
+        except OSError:
+            pass
+    return None
+
+
+def _resolve_agent_from_dist_bin(bin_dir: str) -> Optional[str]:
+    """解析 Windows 客户端固定入口目录（bin/）指向的最新版本 labmon_agent.py（与 dist._win_fixed_entry / dist.resolve_fixed 同口径）：
+    优先解析原生 labmon.exe（软链或同目录 .labmon-target），兼容历史/回退 labmon.cmd。"""
+    exe_p = os.path.join(bin_dir, "labmon.exe")
+    if os.path.islink(exe_p):
+        got = _agent_path_from_fixed_exe(os.path.realpath(exe_p))
+        if got:
+            return got
+    if os.path.isfile(exe_p):
+        mark = os.path.join(bin_dir, _WIN_TARGET_MARK)
+        if os.path.isfile(mark):
+            try:
+                with open(mark, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read().strip()
+                if raw:
+                    got = _agent_path_from_fixed_exe(raw)
+                    if got:
+                        return got
+            except OSError:
+                pass
+    cmd_p = os.path.join(bin_dir, "labmon.cmd")
+    if os.path.isfile(cmd_p):
+        try:
+            with open(cmd_p, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+            m = _LABMON_CMD_RE.search(text)
+            if m:
+                got = _agent_path_from_fixed_exe(m.group(1))
+                if got:
+                    return got
+        except OSError:
+            pass
+    return None
+
+
+def _win_service_python(in_dist_venv: bool) -> str:
+    """为 Windows Task Scheduler 选取无窗 pythonw.exe（缺省回退 python.exe）：
+    - 客户端 versions/<commit> venv 安装场景优先取 sys.base_prefix 基础 Python，避免被 labmon update 清理或锁住旧 venv；
+    - 独立单文件场景优先取 sys.executable 同目录 pythonw.exe。"""
+    def _pick_dir(d: Optional[str]) -> Optional[str]:
+        if not d:
+            return None
+        for name in ("pythonw.exe", "python.exe"):
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    exe = sys.executable or "python.exe"
+    if in_dist_venv:
+        bp = getattr(sys, "base_prefix", None)
+        for cand_dir in (bp, os.path.join(bp, "Scripts") if bp else None):
+            found = _pick_dir(cand_dir)
+            if found:
+                return found
+        real_dir = os.path.dirname(os.path.realpath(exe))
+        found = _pick_dir(real_dir)
+        if found:
+            return found
+    exe_dir = os.path.dirname(os.path.abspath(exe)) if exe else ""
+    pyw = os.path.join(exe_dir, "pythonw.exe") if exe_dir else ""
+    if pyw and os.path.isfile(pyw):
+        return pyw
+    return exe
+
+
+def _build_win_launcher_source(bin_dir: str, fallback_script: str) -> str:
+    """生成极薄纯标准库 Windows 稳定启动器：启动时动态解析 bin/ 固定入口（labmon.exe / .labmon-target / labmon.cmd）指向的最新版本 labmon_agent.py 并原地执行。"""
+    tmpl = (
+        '# -*- coding: utf-8 -*-\n'
+        '"""labmon Windows 出站 Agent 稳定入口（跨 labmon update 动态解析最新版本）。"""\n'
+        'import os\n'
+        'import re\n'
+        'import runpy\n'
+        'import sys\n'
+        '\n'
+        'LABMON_BIN_DIR = __LABMON_BIN_DIR__\n'
+        'FALLBACK_AGENT = __FALLBACK_AGENT__\n'
+        '_CMD_RE = re.compile(r\'"([^"]+(?:labmon(?:\\.exe)?))"\', re.IGNORECASE)\n'
+        '\n'
+        '\n'
+        'def _agent_from_exe(exe_raw):\n'
+        '    if not exe_raw:\n'
+        '        return None\n'
+        '    venv_dir = os.path.dirname(os.path.dirname(os.path.abspath(exe_raw)))\n'
+        '    cand = os.path.join(venv_dir, "Lib", "site-packages", "labmon", "labmon_agent.py")\n'
+        '    if os.path.isfile(cand):\n'
+        '        return cand\n'
+        '    lib_dir = os.path.join(venv_dir, "lib")\n'
+        '    if os.path.isdir(lib_dir):\n'
+        '        for nm in sorted(os.listdir(lib_dir)):\n'
+        '            if nm.startswith("python"):\n'
+        '                c2 = os.path.join(lib_dir, nm, "site-packages", "labmon", "labmon_agent.py")\n'
+        '                if os.path.isfile(c2):\n'
+        '                    return c2\n'
+        '    return None\n'
+        '\n'
+        '\n'
+        'def _resolve_agent_script():\n'
+        '    exe_p = os.path.join(LABMON_BIN_DIR, "labmon.exe")\n'
+        '    if os.path.islink(exe_p):\n'
+        '        got = _agent_from_exe(os.path.realpath(exe_p))\n'
+        '        if got:\n'
+        '            return got\n'
+        '    if os.path.isfile(exe_p):\n'
+        '        mark = os.path.join(LABMON_BIN_DIR, ".labmon-target")\n'
+        '        if os.path.isfile(mark):\n'
+        '            try:\n'
+        '                with open(mark, "r", encoding="utf-8", errors="ignore") as fh:\n'
+        '                    raw = fh.read().strip()\n'
+        '                got = _agent_from_exe(raw)\n'
+        '                if got:\n'
+        '                    return got\n'
+        '            except OSError:\n'
+        '                pass\n'
+        '    cmd_p = os.path.join(LABMON_BIN_DIR, "labmon.cmd")\n'
+        '    if os.path.isfile(cmd_p):\n'
+        '        try:\n'
+        '            with open(cmd_p, "r", encoding="utf-8", errors="ignore") as fh:\n'
+        '                text = fh.read()\n'
+        '            m = _CMD_RE.search(text)\n'
+        '            if m:\n'
+        '                got = _agent_from_exe(m.group(1))\n'
+        '                if got:\n'
+        '                    return got\n'
+        '        except OSError:\n'
+        '            pass\n'
+        '    if os.path.isfile(FALLBACK_AGENT):\n'
+        '        return FALLBACK_AGENT\n'
+        '    return None\n'
+        '\n'
+        '\n'
+        'def _main():\n'
+        '    target = _resolve_agent_script()\n'
+        '    if not target:\n'
+        '        log_p = None\n'
+        '        for i, a in enumerate(sys.argv[1:]):\n'
+        '            if a == "--log-file" and i + 2 < len(sys.argv):\n'
+        '                log_p = sys.argv[i + 2]\n'
+        '                break\n'
+        '        msg = "[labmon-agent] 无法定位最新版本 labmon_agent.py（未找到 %s 或 %s）\\n" % (LABMON_BIN_DIR, FALLBACK_AGENT)\n'
+        '        if log_p:\n'
+        '            try:\n'
+        '                parent = os.path.dirname(log_p)\n'
+        '                if parent:\n'
+        '                    os.makedirs(parent, exist_ok=True)\n'
+        '                with open(log_p, "a", encoding="utf-8") as fh:\n'
+        '                    fh.write(msg)\n'
+        '            except OSError:\n'
+        '                pass\n'
+        '        elif sys.stderr is not None:\n'
+        '            sys.stderr.write(msg)\n'
+        '        raise SystemExit(1)\n'
+        '    sys.argv = [target] + sys.argv[1:]\n'
+        '    runpy.run_path(target, run_name="__main__")\n'
+        '\n'
+        '\n'
+        'if __name__ == "__main__":\n'
+        '    _main()\n'
+    )
+    return (
+        tmpl.replace("__LABMON_BIN_DIR__", json.dumps(bin_dir, ensure_ascii=False))
+            .replace("__FALLBACK_AGENT__", json.dumps(fallback_script, ensure_ascii=False))
+    )
+
+
+def _decode_win_output(raw: Any) -> str:
+    """解码 Windows 原生系统工具输出（不受 PYTHONUTF8 控制，兼容 UTF-8 / 系统代码页 / mbcs / gbk）。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, (bytes, bytearray)):
+        return str(raw)
+    data = bytes(raw)
+    tried: List[str] = []
+    pref: Optional[str] = None
+    try:
+        pref = locale.getpreferredencoding(False)
+    except Exception:  # noqa: BLE001
+        pref = None
+    for enc in ("utf-8", pref, "mbcs", "gbk"):
+        if not enc:
+            continue
+        key = enc.lower()
+        if key in tried:
+            continue
+        tried.append(key)
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _run_win_cmd(argv: List[str], *, timeout: int = 30) -> Tuple[int, str, str]:
+    """统一执行 Windows 原生系统工具（whoami/icacls/schtasks/taskkill）并按系统代码页安全解码输出。"""
+    r = subprocess.run(
+        argv,
+        capture_output=True,
+        timeout=timeout,
+        shell=False,
+        **_no_window_kwargs(),
+    )
+    return r.returncode, _decode_win_output(r.stdout), _decode_win_output(r.stderr)
+
+
+def _win_env_account() -> Optional[str]:
+    """通过宽字符 Unicode 环境变量读取当前 Windows 账号名（无控制台代码页乱码风险）。"""
+    uname = (os.environ.get("USERNAME") or "").strip()
+    dom = (os.environ.get("USERDOMAIN") or os.environ.get("COMPUTERNAME") or "").strip()
+    if uname:
+        return "%s\\%s" % (dom, uname) if dom else uname
+    return None
+
+
+def _win_current_user() -> Tuple[Optional[str], Optional[str]]:
+    """解析当前 Windows 账号名（DOMAIN\\User）与纯 ASCII SID；兼容中文用户名与非 UTF-8 代码页（绝不返回含 \\ufffd 的损坏账号名）。"""
+    acct: Optional[str] = None
+    sid: Optional[str] = None
+    try:
+        rc, out, _ = _run_win_cmd(["whoami", "/user", "/fo", "csv", "/nh"], timeout=10)
+        if rc == 0 and out.strip():
+            rows = list(csv.reader(io.StringIO(out.strip())))
+            if rows and len(rows[0]) >= 2:
+                cand_acct = rows[0][0].strip() or None
+                cand_sid = rows[0][1].strip() or None
+                if cand_sid and _WIN_SID_RE.match(cand_sid):
+                    sid = cand_sid
+                if cand_acct and "\ufffd" not in cand_acct:
+                    acct = cand_acct
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if acct is None and sid is None:
+        try:
+            rc2, out2, _ = _run_win_cmd(["whoami"], timeout=10)
+            if rc2 == 0 and out2.strip():
+                cand = out2.strip().splitlines()[0].strip()
+                if cand and "\ufffd" not in cand:
+                    acct = cand
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if acct is None:
+        acct = _win_env_account()
+    return acct, sid
+
+
+def _secure_win_file(path: str) -> None:
+    """在 Windows 上用 icacls 收紧令牌文件 NTFS ACL：移除继承，仅允许当前用户访问（优先纯 ASCII SID）。"""
+    acct, sid = _win_current_user()
+    principal = ("*" + sid) if sid else acct
+    if not principal:
+        raise RuntimeError("无法识别当前 Windows 用户名，未能收紧令牌文件 NTFS 权限")
+    rc, out, err = _run_win_cmd(["icacls", path, "/inheritance:r", "/grant:r", "%s:(F)" % principal], timeout=15)
+    if rc != 0:
+        raise RuntimeError(
+            "收紧令牌文件 NTFS 权限失败（icacls 退出码 %d）：%s"
+            % (rc, (err or out).strip())
+        )
+
+
+def _build_win_task_xml(
+    host_id: str,
+    python_exe: str,
+    args: List[str],
+    work_dir: str,
+    *,
+    user_id: Optional[str] = None,
+    at_startup: bool = False,
+) -> str:
+    """构造 Windows Task Scheduler v1.2 XML（UTF-16 声明）：
+    - 默认 AtLogOn（InteractiveToken / LeastPrivilege，免提权）；
+    - 可选 at_startup（BootTrigger / S4U / HighestAvailable，当前用户无人登录开机自启，需提权）；
+    - PT0S 永不超时、异常退出每 1 分钟重试最多 999 次、电池不中断、IgnoreNew 防重复实例；
+    - 直接以 pythonw.exe（回退 python.exe）启动，无 .vbs / wscript.exe。"""
+    args_str = subprocess.list2cmdline(args)
+    if at_startup:
+        trigger_xml = "    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>"
+        logon_type = "S4U"
+        run_level = "HighestAvailable"
+    else:
+        uid_line = ("\n      <UserId>%s</UserId>" % _xml_escape(user_id)) if user_id else ""
+        trigger_xml = "    <LogonTrigger>\n      <Enabled>true</Enabled>%s\n    </LogonTrigger>" % uid_line
+        logon_type = "InteractiveToken"
+        run_level = "LeastPrivilege"
+    principal_uid = ("      <UserId>%s</UserId>\n" % _xml_escape(user_id)) if user_id else ""
+    desc = "labmon 出站 HTTPS Agent（主机 %s）" % host_id
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <RegistrationInfo>\n'
+        '    <Description>%s</Description>\n'
+        '  </RegistrationInfo>\n'
+        '  <Triggers>\n'
+        '%s\n'
+        '  </Triggers>\n'
+        '  <Principals>\n'
+        '    <Principal id="Author">\n'
+        '%s'
+        '      <LogonType>%s</LogonType>\n'
+        '      <RunLevel>%s</RunLevel>\n'
+        '    </Principal>\n'
+        '  </Principals>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <AllowHardTerminate>true</AllowHardTerminate>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
+        '    <IdleSettings>\n'
+        '      <StopOnIdleEnd>false</StopOnIdleEnd>\n'
+        '      <RestartOnIdle>false</RestartOnIdle>\n'
+        '    </IdleSettings>\n'
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
+        '    <Enabled>true</Enabled>\n'
+        '    <Hidden>false</Hidden>\n'
+        '    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n'
+        '    <WakeToRun>false</WakeToRun>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <Priority>7</Priority>\n'
+        '    <RestartOnFailure>\n'
+        '      <Interval>PT1M</Interval>\n'
+        '      <Count>999</Count>\n'
+        '    </RestartOnFailure>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        '      <Command>%s</Command>\n'
+        '      <Arguments>%s</Arguments>\n'
+        '      <WorkingDirectory>%s</WorkingDirectory>\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    ) % (
+        _xml_escape(desc),
+        trigger_xml,
+        principal_uid,
+        logon_type,
+        run_level,
+        _xml_escape(python_exe),
+        _xml_escape(args_str),
+        _xml_escape(work_dir),
+    )
+
+
+def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker_home: Optional[str] = None) -> None:
+    """优雅停止 Windows 上正在运行的 labmon-agent-<host_id> 进程（强杀前严格核验进程创建时间与身份，绝不误杀 PID 复用的无关进程或在跑任务）。"""
+    pid_file = _pid_file_path(host_id)
+    stop_file = _stop_file_path(host_id)
+    info = _read_pid_info(pid_file)
+    pid = int(info["pid"]) if info else None
+    if info is not None and _verify_win_agent_pid(info, host_id, worker_home):
+        try:
+            _write_atomic(stop_file, json.dumps({"pid": pid, "t": time.time()}))
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while time.monotonic() < deadline:
+            if not _verify_win_agent_pid(info, host_id, worker_home):
+                break
+            time.sleep(0.2)
+    try:
+        _run_win_cmd(["schtasks", "/End", "/TN", task_name], timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 强杀前二次复核 PID 身份与创建时间，防止等待/schtasks /End 间隙 PID 复用或陈旧记录误杀其他进程
+    if info is not None and _verify_win_agent_pid(info, host_id, worker_home):
+        try:
+            # 仅结束已核验的 Agent 自身 PID，严禁加 /T 避免误杀已独立进程组运行的 worker 与训练子进程
+            _run_win_cmd(["taskkill", "/PID", str(pid), "/F"], timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for fp in (stop_file, pid_file):
+        try:
+            if os.path.isfile(fp):
+                os.unlink(fp)
+        except OSError:
+            pass
 
 
 def _resolve_token(explicit: Optional[str], token_file: Optional[str], host_id: str) -> str:
@@ -2741,22 +3550,38 @@ def _ensure_linux_linger() -> Optional[str]:
 
 
 def _install_service(args: argparse.Namespace) -> int:
-    hid = args.host.strip()
+    hid = _validate_host_id(args.host)
     tok = _resolve_token(args.token, args.token_file, hid)
     tf = _token_file_path(hid)
     _write_atomic(tf, tok + "\n", mode=0o600)
+    if sys.platform == "win32":
+        _secure_win_file(tf)
     script = os.path.abspath(__file__)
     py = sys.executable or "python3"
-    argv = [py, script, "run", "--url", args.url, "--host", hid, "--token-file", tf,
-            "--data-root", _expand(args.data_root), "--interval", str(args.interval)]
+    data_root = _expand(args.data_root)
+    run_args = [
+        "run", "--url", args.url, "--host", hid, "--token-file", tf,
+        "--data-root", data_root, "--interval", str(args.interval),
+    ]
+    worker_home = getattr(args, "worker_home", None)
+    if worker_home and str(worker_home).strip():
+        run_args.extend(["--worker-home", _expand(worker_home)])
+    py_arg = getattr(args, "python", None)
+    if py_arg and str(py_arg).strip():
+        run_args.extend(["--python", _norm_python_arg(py_arg)])
     if args.ca:
-        argv.extend(["--ca", _expand(args.ca)])
+        run_args.extend(["--ca", _expand(args.ca)])
     tls_sni = _validate_tls_server_name(getattr(args, "tls_server_name", None))
     if tls_sni:
-        argv.extend(["--tls-server-name", tls_sni])
-    log_dir = _expand("~/.local/state/labmon")
+        run_args.extend(["--tls-server-name", tls_sni])
+    explicit_log = getattr(args, "log_file", None)
+    log_dir = _agent_state_dir()
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "agent-%s.log" % hid)
+    log_file = _expand(explicit_log) if (explicit_log and str(explicit_log).strip()) else _default_log_file_path(hid)
+    log_parent = os.path.dirname(log_file)
+    if log_parent:
+        os.makedirs(log_parent, exist_ok=True)
+    argv = [py, script] + list(run_args)
 
     if sys.platform == "darwin":
         label = "com.labmon.agent.%s" % hid
@@ -2782,6 +3607,8 @@ def _install_service(args: argparse.Namespace) -> int:
         return 0
 
     if sys.platform.startswith("linux"):
+        if explicit_log and str(explicit_log).strip():
+            argv.extend(["--log-file", log_file])
         unit_name = "labmon-agent-%s.service" % hid
         unit_dir = _expand("~/.config/systemd/user")
         os.makedirs(unit_dir, exist_ok=True)
@@ -2809,12 +3636,71 @@ def _install_service(args: argparse.Namespace) -> int:
             print("[labmon-agent] 提示：%s" % hint)
         return 0
 
+    if sys.platform == "win32":
+        task_name = _win_task_name(hid)
+        at_startup = bool(getattr(args, "at_startup", False))
+        dist_root = _win_dist_root()
+        dist_bin = os.path.join(dist_root, "bin")
+        stable_script = _stable_agent_script_path()
+        in_dist = _is_in_dist_versions(script, dist_root)
+        if in_dist:
+            launcher = _win_launcher_path(hid)
+            _write_atomic(launcher, _build_win_launcher_source(dist_bin, stable_script))
+            entry_script = launcher
+            py_exe = _win_service_python(True)
+        else:
+            if os.path.normcase(os.path.abspath(script)) != os.path.normcase(os.path.abspath(stable_script)):
+                with open(script, "r", encoding="utf-8") as sfh:
+                    _write_atomic(stable_script, sfh.read())
+            entry_script = stable_script
+            py_exe = _win_service_python(False)
+        os.makedirs(data_root, exist_ok=True)
+        win_run_args = [entry_script] + list(run_args) + ["--log-file", log_file]
+        acct, sid = _win_current_user()
+        # Task Scheduler XML <UserId> 优先写纯 ASCII SID（微软 Schema 官方支持且免疫中文用户名/非 UTF-8 代码页乱码）
+        task_user = sid or acct
+        xml_text = _build_win_task_xml(
+            hid, py_exe, win_run_args, data_root,
+            user_id=task_user, at_startup=at_startup,
+        )
+        # 重装前先停掉旧实例，防止 IgnoreNew 挡住新令牌与新配置生效
+        eff_wh = _expand(worker_home) if (worker_home and str(worker_home).strip()) else os.path.join(data_root, "labmon")
+        _stop_win_agent(hid, task_name, worker_home=eff_wh)
+        tmp_xml = os.path.join(log_dir, ".task-%s.%d.xml" % (hid, os.getpid()))
+        try:
+            with open(tmp_xml, "w", encoding="utf-16") as xfh:
+                xfh.write(xml_text)
+            rc_cr, out_cr, err_cr = _run_win_cmd(["schtasks", "/Create", "/TN", task_name, "/XML", tmp_xml, "/F"], timeout=30)
+            if rc_cr != 0:
+                detail = (err_cr or out_cr).strip()
+                if at_startup:
+                    _log("schtasks 注册开机自启（--at-startup / S4U）任务失败，请以管理员身份运行终端后重试：%s" % detail)
+                else:
+                    _log("schtasks 注册计划任务失败：%s" % detail)
+                return 1
+        finally:
+            try:
+                if os.path.isfile(tmp_xml):
+                    os.unlink(tmp_xml)
+            except OSError:
+                pass
+        rc_run, out_run, err_run = _run_win_cmd(["schtasks", "/Run", "/TN", task_name], timeout=30)
+        if rc_run != 0:
+            _log("计划任务已注册但立即启动失败（%s）：%s" % (task_name, (err_run or out_run).strip()))
+            return 1
+        mode_desc = "开机自启（S4U）" if at_startup else "当前用户登录自启（免提权）"
+        print("[labmon-agent] 已安装并启动 Windows 计划任务：%s（模式：%s，入口：%s，日志：%s）"
+              % (task_name, mode_desc, entry_script, log_file))
+        if not at_startup:
+            print("[labmon-agent] 提示：默认仅在当前用户登录 Windows 后自启；如需无人登录开机自启，请以管理员身份运行并加 --at-startup。")
+        return 0
+
     print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
     return 0
 
 
 def _uninstall_service(args: argparse.Namespace) -> int:
-    hid = args.host.strip()
+    hid = _validate_host_id(args.host)
     if sys.platform == "darwin":
         label = "com.labmon.agent.%s" % hid
         plist = _expand(os.path.join("~/Library/LaunchAgents", label + ".plist"))
@@ -2830,6 +3716,24 @@ def _uninstall_service(args: argparse.Namespace) -> int:
             os.unlink(unit_path)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, shell=False)
         print("[labmon-agent] 已卸载 systemd 用户服务：%s" % unit_name)
+    elif sys.platform == "win32":
+        task_name = _win_task_name(hid)
+        _stop_win_agent(hid, task_name)
+        rc_del, _, _ = _run_win_cmd(["schtasks", "/Delete", "/TN", task_name, "/F"], timeout=30)
+        if rc_del == 0:
+            print("[labmon-agent] 已注销 Windows 计划任务：%s" % task_name)
+        else:
+            print("[labmon-agent] 未找到或已注销 Windows 计划任务：%s（跳过）" % task_name)
+        launcher = _win_launcher_path(hid)
+        if os.path.isfile(launcher):
+            os.unlink(launcher)
+            print("[labmon-agent] 已删除启动器：%s" % launcher)
+    for fp in (_stop_file_path(hid), _pid_file_path(hid)):
+        if os.path.isfile(fp):
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
     tf = _token_file_path(hid)
     if os.path.isfile(tf):
         os.unlink(tf)
@@ -2845,7 +3749,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd）")):
+    for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd / Windows Task Scheduler）")):
         p = sub.add_parser(name, help=desc)
         p.add_argument("--url", "--server", dest="url", required=True, help="看板根地址（多个地址用逗号分隔，主备自动切换）")
         p.add_argument("--host", required=True, help="在看板注册的 host_id")
@@ -2861,8 +3765,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--worker-home", default=os.environ.get("LABMON_HOME") or None, help="worker 目录（缺省 <data-root>/labmon）")
         p.add_argument("--python", help="启动 worker 与探针使用的 Python 路径")
         p.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="状态同步间隔秒数（缺省 15）")
+        p.add_argument("--log-file", default=None, help="可选日志落盘文件路径（超 5 MiB 自动单份轮转，Windows 无窗模式自动启用）")
         if name == "run":
             p.add_argument("--once", action="store_true", help="仅同步一次并退出（用于连通测试）")
+        elif name == "install":
+            p.add_argument("--at-startup", action="store_true", help="仅 Windows：注册当前用户 S4U 开机自启任务（无人登录也可自启，需以管理员身份运行）")
 
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
@@ -2936,34 +3843,45 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
         return eph_agent.run_ephemeral()
 
-    tok = _resolve_token(args.token, args.token_file, args.host)
-    # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据
-    os.environ.pop("LABMON_AGENT_TOKEN", None)
-    tok_file = args.token_file or (_token_file_path(args.host) if os.path.isfile(_token_file_path(args.host)) else None)
-    urls = [u.strip() for u in args.url.split(",") if u.strip()]
-    agent = LabmonAgent(
-        urls, args.host, tok,
-        ca_path=args.ca,
-        data_root=args.data_root,
-        worker_home=args.worker_home,
-        python_bin=args.python,
-        interval=args.interval,
-        token_file=tok_file,
-        tls_server_name=args.tls_server_name,
-    )
-    if args.once:
-        ok, code = agent.sync_once()
-        return 0 if ok else (2 if code == 401 else 1)
+    prev_log_file, prev_log_max = _LOG_FILE, _LOG_MAX_BYTES
+    if getattr(args, "log_file", None):
+        _configure_log_file(args.log_file)
+    try:
+        tok = _resolve_token(args.token, args.token_file, args.host)
+        # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据
+        os.environ.pop("LABMON_AGENT_TOKEN", None)
+        tok_file = args.token_file or (_token_file_path(args.host) if os.path.isfile(_token_file_path(args.host)) else None)
+        urls = [u.strip() for u in args.url.split(",") if u.strip()]
+        agent = LabmonAgent(
+            urls, args.host, tok,
+            ca_path=args.ca,
+            data_root=args.data_root,
+            worker_home=args.worker_home,
+            python_bin=args.python,
+            interval=args.interval,
+            token_file=tok_file,
+            tls_server_name=args.tls_server_name,
+        )
+        if args.once:
+            ok, code = agent.sync_once()
+            return 0 if ok else (2 if code == 401 else 1)
 
-    def _on_sig(_signum, _frame):
-        agent.stop()
+        def _on_sig(_signum, _frame):
+            agent.stop()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _on_sig)
-        except (ValueError, OSError):
-            pass
-    return agent.run_forever()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _on_sig)
+            except (ValueError, OSError):
+                pass
+        return agent.run_forever()
+    except Exception as exc:
+        if getattr(args, "log_file", None):
+            _log("运行异常退出：%s" % exc)
+        raise
+    finally:
+        if getattr(args, "log_file", None):
+            _configure_log_file(prev_log_file, prev_log_max)
 
 
 if __name__ == "__main__":

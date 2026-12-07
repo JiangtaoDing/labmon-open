@@ -348,7 +348,7 @@ const HELP_TIPS = {
     title: "主动连（Agent）vs SSH 怎么选",
     def: "个人电脑或无公网 IP 的内网机选「主动连（Agent）」；有公网 SSH 地址的外部机可选 SSH。",
     pts: [
-      "主动连免开入站 SSH 端口，在目标机跑一条 agent 命令即可；SSH 模式只需把看板生成的公钥加进目标机 authorized_keys，绝不传私钥。",
+      "主动连免开入站 SSH 端口，在 macOS / Linux / 原生 Windows 目标机跑一条 agent install 命令即可注册免提权后台常驻（Windows 自动无弹窗且跨 labmon update 复用）；SSH 模式只需把看板生成的公钥加进目标机 authorized_keys，绝不传私钥。",
     ],
     sec: "standalone",
   },

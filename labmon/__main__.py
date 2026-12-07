@@ -327,7 +327,11 @@ def cmd_host(argv: list[str]) -> int:
         if r.get("agent_token"):
             print(f"  一次性 Agent 主机令牌（仅显示这一次，请妥善保存）：\n    {r['agent_token']}")
         if isinstance(r.get("agent_guide"), dict):
-            print(f"  目标机常驻安装命令：\n    {r['agent_guide'].get('install_cmd')}")
+            g = r["agent_guide"]
+            if g.get("install_cmd"):
+                print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
+            if g.get("win_install_cmd"):
+                print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
         return 0
     if sub == "token":
         ap = argparse.ArgumentParser(prog="labmon host token", description="查看或轮换出站 Agent 主机的专用受限令牌")
@@ -344,7 +348,11 @@ def cmd_host(argv: list[str]) -> int:
         elif isinstance(r.get("token_info"), dict):
             print(f"  当前令牌前缀：{r['token_info'].get('prefix') or '-'}…（明文不落盘，如需重新获取请加 --rotate）")
         if isinstance(r.get("agent_guide"), dict):
-            print(f"  目标机常驻安装命令：\n    {r['agent_guide'].get('install_cmd')}")
+            g = r["agent_guide"]
+            if g.get("install_cmd"):
+                print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
+            if g.get("win_install_cmd"):
+                print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
         return 0
     if sub == "test":
         ap = argparse.ArgumentParser(prog="labmon host test", description="单次测试外部主机 SSH 连通性、GPU、Python 与工作目录")

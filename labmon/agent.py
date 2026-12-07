@@ -348,16 +348,29 @@ def bootstrap_cmd(hid: str, *, token: str | None = None, base_url: str | None = 
     )
 
 
+def _sh_quote(val: str) -> str:
+    return "'" + str(val).replace("'", "'\\''") + "'"
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
 def start_guide(hid: str, *, token: str | None = None, base_url: str | None = None) -> dict:
-    """返回结构化接入指引：前台测试命令与常驻安装命令（macOS launchd / Linux systemd）。"""
+    """返回结构化接入指引：前台测试命令与常驻安装命令（macOS launchd / Linux systemd / Windows Task Scheduler）。"""
     url = (base_url or "https://<看板地址>").rstrip("/")
     tok_placeholder = token or "<主机Agent令牌>"
-    env_line = f"export LABMON_AGENT_TOKEN='{tok_placeholder}'"
-    run_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py run --url '{url}' --host '{hid}'"
-    install_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py install --url '{url}' --host '{hid}'"
+    env_line = f"export LABMON_AGENT_TOKEN={_sh_quote(tok_placeholder)}"
+    run_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py run --url {_sh_quote(url)} --host {_sh_quote(hid)}"
+    install_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py install --url {_sh_quote(url)} --host {_sh_quote(hid)}"
+    win_env_line = f"$env:LABMON_AGENT_TOKEN={_ps_quote(tok_placeholder)}"
+    win_run_cmd = f'{win_env_line}\npython "$HOME\\.local\\share\\labmon\\labmon_agent.py" run --url {_ps_quote(url)} --host {_ps_quote(hid)}'
+    win_install_cmd = f'{win_env_line}\npython "$HOME\\.local\\share\\labmon\\labmon_agent.py" install --url {_ps_quote(url)} --host {_ps_quote(hid)}'
     return {
         "run_cmd": run_cmd,
         "install_cmd": install_cmd,
+        "win_run_cmd": win_run_cmd,
+        "win_install_cmd": win_install_cmd,
         "download_path": "/api/client/agent.py",
     }
 
