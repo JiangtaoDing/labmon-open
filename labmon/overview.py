@@ -232,7 +232,13 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         if len(parts) > 7:
             files.update({reg_key(k, h["worker_home"]): (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
             read.add(home_key(h))
-    prev = {reg_key(x["host"], x.get("home")): x for x in old.get("regs") or []}
+    prev = {
+        reg_key(x["host"], x.get("home")): x
+        for x in old.get("regs") or []
+        if isinstance(x, dict) and x.get("host")
+        and caps_of_entry(x).source != "ephemeral"
+        and not EP.is_ephemeral(str(x["host"]))
+    }
     out = []
     for e in hosts:
         h, st = by[e["id"]], e.get("status") or {}
@@ -283,8 +289,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
              if x["host"] not in act and k not in seen and _prev_key(x["host"], x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
     rest = _shared_empty(rest, hosts)
-    from . import queuectl as QCTL
-    return QCTL.merge_recent_regs(out + rest, t)
+    return out + rest
 
 
 def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
@@ -1440,7 +1445,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     notice_groups: dict[str, list[str]] = {}
     notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                      user_groups=user_notice_groups, host_active=host_active)
-    regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg) + eph_regs
+    from . import queuectl as QCTL
+    regs = QCTL.merge_recent_regs(
+        _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg) + eph_regs,
+        t,
+    )
     pm: dict = {}
     try:
         pm = pools()
@@ -1481,7 +1490,6 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
     snap_path = sd / "snapshot.json"
     with _state_lock(snap_path):
-        from . import queuectl as QCTL
         QCTL.merge_recent_regs(snap["regs"], t, prune=False)
         save_json(snap_path, snap)
     if write_html:

@@ -432,6 +432,7 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         # 4. 经 AgentLink + worker/ops.py 查队列与读任务日志
         ls_res = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
         self.assertTrue(ls_res["ok"])
+        self.assertEqual(len(ls_res["queues"]), 1)
         rows = {r["name"]: r["status"] for r in ls_res["queues"][0]["rows"]}
         self.assertEqual(rows["j1"], "done")
         self.assertEqual(rows["j3"], "done")
@@ -454,7 +455,10 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         self.assertTrue(kill_res["ok"])
 
         def _slow_failed():
-            ls2 = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
+            s_now = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+            ls2 = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=s_now)
+            if len(ls2.get("queues") or []) != 1:
+                return False
             r2 = {r["name"]: r["status"] for r in ls2["queues"][0]["rows"]}
             return r2.get("j_slow") == "failed"
 
@@ -2531,6 +2535,94 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             if p_other.poll() is None:
                 p_other.kill()
                 p_other.wait(timeout=5)
+
+    def test_ephemeral_regs_no_dup_across_collects_offline_and_recent_reg(self):
+        """回归 #853：临时主机统一 worker 连续两轮采集 snap['regs'] 不重复、不继承历史僵尸项、
+        record_reg 与 eph_regs 合并去重且可 prune、下线后零僵尸残留。"""
+        reg_t0 = time.time()
+        st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-regs-853", "instance_id": "inst-regs-853",
+            "started_at": reg_t0, "ttl_s": 180,
+            "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 20, "mem_used": 1024, "mem_total": 40960}],
+        }, token=self.alice_tok)
+        self.assertEqual(st_reg, 200, reg)
+
+        q_root = str(self.tmp / "dr_853" / "proj")
+        st_cur = {
+            "t": reg_t0 + 10, "host": "colab-regs-853", "pid": 4321,
+            "info": {"os": "linux", "nproc": 4, "gpus": [{"i": 0, "uuid": "GPU-853", "name": "NVIDIA A100", "total": 40960, "used": 1024, "free": 39936, "util": 20}]},
+            "running": [], "waiting": [],
+            "queues": [{"file": "q853.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
+            "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": reg_t0 + 10, "lanes": []},
+        }
+        pr_cur = {
+            "t": reg_t0 + 10,
+            "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 20.0, "mem_used": 1024, "mem_total": 40960}],
+            "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {},
+        }
+        AG.sync("colab-regs-853", {
+            "clock": int(reg_t0 + 10), "status": st_cur, "probe": pr_cur,
+            "regs": [{"file": "q853.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
+            "ephemeral_meta": {"started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
+        }, t=reg_t0 + 10)
+
+        # 1. 连续两轮真实 O.collect：每轮 snap["regs"] 中该临时主机都恰好只有 1 条非 stale 记录
+        with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 15):
+            snap1 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        rows1 = [r for r in snap1["regs"] if r.get("host") == "colab-regs-853"]
+        self.assertEqual(len(rows1), 1, f"第 1 轮应只有 1 条：{rows1}")
+
+        with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 20):
+            snap2 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        rows2 = [r for r in snap2["regs"] if r.get("host") == "colab-regs-853"]
+        self.assertEqual(len(rows2), 1, f"第 2 轮不应继承出 stale 重复项：{rows2}")
+        self.assertFalse(rows2[0].get("stale"))
+        self.assertNotEqual(rows2[0].get("state"), "unlisted")
+
+        # 2. 模拟历史 snapshot.json 已残留僵尸项（无 ephemeral 标志但 host 为临时主机）：下一轮自然清掉
+        from labmon import state as ST
+        snap_path = ST.state_dir() / "snapshot.json"
+        disk_snap = ST.load_json(snap_path, {})
+        disk_snap["regs"].insert(0, {
+            "host": "colab-regs-853", "label": "colab-regs-853", "state": "unlisted",
+            "home": "/old/stale/home", "standalone": True, "stale": True, "t": reg_t0,
+            "queues": [{"root": q_root, "jobs": "jobs.txt", "project": "proj-a"}],
+        })
+        ST.save_json(snap_path, disk_snap)
+        with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 25):
+            snap3 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        rows3 = [r for r in snap3["regs"] if r.get("host") == "colab-regs-853"]
+        self.assertEqual(len(rows3), 1, f"历史僵尸项应自然清掉：{rows3}")
+        self.assertFalse(rows3[0].get("stale"))
+
+        # 3. record_reg 短期保护项与 eph_regs 合并去重：已上报清单不重复且被 prune，未上报新清单合并到同一 host 项
+        eph_home = rows3[0].get("home")
+        QCTL.record_reg(
+            None, host="colab-regs-853", root=q_root, jobs="jobs.txt", project="proj-a",
+            home=eph_home, standalone=True, now=reg_t0 + 26,
+        )
+        QCTL.record_reg(
+            None, host="colab-regs-853", root=q_root, jobs="jobs2.txt", project="proj-a",
+            home=eph_home, standalone=True, now=reg_t0 + 26,
+        )
+        with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 30):
+            snap4 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        rows4 = [r for r in snap4["regs"] if r.get("host") == "colab-regs-853"]
+        self.assertEqual(len(rows4), 1, f"record_reg + eph_regs 合并后仍应只有 1 条 host 记录：{rows4}")
+        q_names = sorted(q["jobs"] for q in rows4[0]["queues"])
+        self.assertEqual(q_names, ["jobs.txt", "jobs2.txt"])
+        # jobs.txt 已被 eph_regs 确认并 prune，只剩未上报的 jobs2.txt 留在 _RECENT_REGS
+        with QCTL._RECENT_REGS_LOCK:
+            rem_jobs = [v["queue"]["jobs"] for k, v in QCTL._RECENT_REGS.items() if k[0] == str(ST.state_dir()) and v["host"] == "colab-regs-853"]
+        self.assertEqual(rem_jobs, ["jobs2.txt"])
+
+        # 4. 临时主机下线后：清除未上报的短期保护项并释放下线，snap["regs"] 零僵尸残留
+        QCTL.forget_reg("colab-regs-853", q_root, "jobs2.txt", home=eph_home)
+        EP.sync_agent_state("colab-regs-853", meta={"closing": True, "release_reason": "测试释放"}, t=reg_t0 + 35)
+        with mock.patch("labmon.overview.time.time", return_value=reg_t0 + 40):
+            snap5 = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        rows5 = [r for r in snap5["regs"] if r.get("host") == "colab-regs-853"]
+        self.assertEqual(rows5, [], f"临时主机下线后 snap['regs'] 不应有僵尸残留：{rows5}")
 
 
 if __name__ == "__main__":

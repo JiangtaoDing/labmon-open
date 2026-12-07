@@ -2483,6 +2483,86 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertEqual(self.q_file.read_text(encoding="utf-8"), before)
         self.assertFalse((self.pa_root / "q_lockfail.txt").exists())
 
+    def test_ls_queues_and_resolve_dedup_prefer_non_stale(self):
+        """回归 #853：snap['regs'] 存在同 (host, root, jobs) 重复项（含 stale=True 与非 stale）时，
+        ls_queues 去重且优先保留非 stale 项，_resolve_reg / _resolve_env_source / _snap_running_names 同样优先非 stale。"""
+        q2 = self.pa_root / "q2.txt"
+        q2.write_text("j_ok | echo ok\n", encoding="utf-8")
+        stale_row = {
+            "host": "h1", "label": "h1", "state": "unlisted", "stale": True,
+            "home": "/stale/home/path", "standalone": True,
+            "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa"}],
+        }
+        fresh_row = {
+            "host": "h1", "label": "h1", "state": "active", "stale": False,
+            "home": str(self.work_home), "standalone": False,
+            "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa"}],
+        }
+
+        for order_name, regs in (("stale_first", [stale_row, fresh_row]), ("fresh_first", [fresh_row, stale_row])):
+            with self.subTest(order=order_name):
+                dup_snap = {"hosts": list(self.snap["hosts"]), "regs": regs}
+                seen_calls: list[tuple[str, str | None, list[dict]]] = []
+                real_run = QCTL._run_remote
+
+                def spy_run(host, home, op, cfg, **kw):
+                    seen_calls.append((host, home, list(cfg.get("items") or [])))
+                    return real_run(host, home, op, cfg, **kw)
+
+                with mock.patch.object(QCTL, "_run_remote", side_effect=spy_run):
+                    res = QCTL.ls_queues(self.amy, "pa", host="h1", snap=dup_snap, ssh_fn=self._ssh)
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(res["queues"]), 1, f"{order_name} 返回重复队列：{res['queues']}")
+                self.assertEqual(len(seen_calls), 1)
+                self.assertEqual(seen_calls[0][1], str(self.work_home))
+                self.assertEqual(len(seen_calls[0][2]), 1)
+
+                chosen = QCTL._resolve_reg(self.amy, "pa", "h1", "q2.txt", snap=dup_snap)
+                self.assertEqual(chosen["home"], str(self.work_home))
+                self.assertFalse(chosen["standalone"])
+
+                env_src = QCTL._resolve_env_source(self.amy, "pa", "q2.txt", snap=dup_snap)
+                self.assertEqual(env_src["home"], str(self.work_home))
+                self.assertFalse(env_src["standalone"])
+
+                run_snap = {
+                    "hosts": [{
+                        "id": "h1",
+                        "status": {"running": [{"name": "j_run", "root": str(self.pa_root), "queue": "q2.txt"}], "external": []},
+                    }],
+                    "regs": regs,
+                }
+                self.assertEqual(
+                    QCTL._snap_running_names(run_snap, str(self.pa_root), "q2.txt", host="h2", home=str(self.work_home), standalone=False),
+                    {"j_run"},
+                )
+
+        # Codex P2 回归：两块不同共享盘上同路径的 host="domain" 登记必须经 CF.reg_key(xh, xhome) 保留为 2 条；
+        # 同一共享盘上同路径的 domain 重复项（含 stale）则仍合并为 1 条。
+        home_a, home_b = str(self.work_home), str(self.work_home.parent / "disk_b_home")
+        dom_snap = {
+            "hosts": list(self.snap["hosts"]),
+            "regs": [
+                {"host": "domain", "home": home_a, "stale": True,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+                {"host": "domain", "home": home_a, "stale": False,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+                {"host": "domain", "home": home_b, "stale": False,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+            ],
+        }
+        dom_calls: list[str | None] = []
+
+        def fake_dom_run(host, home, op, cfg, **kw):
+            dom_calls.append(home)
+            return {"ok": True, "items": [{"root": it["root"], "jobs": it["jobs"], "par": 1, "rows": []} for it in cfg["items"]]}
+
+        with mock.patch.object(QCTL, "_run_remote", side_effect=fake_dom_run):
+            dom_res = QCTL.ls_queues(self.amy, "pa", host=None, snap=dom_snap)
+        self.assertTrue(dom_res["ok"])
+        self.assertEqual(len(dom_res["queues"]), 2, f"跨盘 domain 不应被误合并：{dom_res['queues']}")
+        self.assertEqual(sorted(dom_calls), sorted([home_a, home_b]))
+
 
 if __name__ == "__main__":
     unittest.main()

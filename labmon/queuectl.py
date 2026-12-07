@@ -619,11 +619,12 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                 raise QueueError(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
 
     norm_j = WP.norm_path(jobs.strip())
-    matches: list[dict] = []
+    matches: list[tuple[bool, dict]] = []
     foreign: list[str] = []
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
+        x_stale = bool(x.get("stale"))
         for q in x.get("queues") or []:
             qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
             if not (qr and qj):
@@ -634,12 +635,12 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             if not hit:
                 continue
             if qp == project:
-                matches.append({
+                matches.append((x_stale, {
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
                     "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
                     "is_pool": bool(WP.is_shared_host(xh)),
                     "shared": q.get("shared") or None,   # 共享清单的登记（算力池或域，#581、#671 B4）：清单逐行由几台认领
-                })
+                }))
             elif qp:
                 foreign.append(str(qp))
 
@@ -651,17 +652,23 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         code = 403 if (who is not None and who.role != "admin") else 404
         raise QueueError(code, f"看板上未找到项目 {project} 在 {hid} 上的队列登记 {jobs}（请先 worker add 登记，或等下一轮采集）")
 
-    # 同清单在池入口与某台主机上同时出现（登记刚搬、快照还没跟上）时优先取非池主机
-    uniq: dict[tuple[str, str], dict] = {}
-    for m in matches:
+    # 同清单在池入口与某台主机上同时出现（登记刚搬、快照还没跟上）时优先取非池主机；同级冲突优先取非 stale 项（#853）
+    uniq: dict[tuple[str, str], tuple[bool, dict]] = {}
+    for m_stale, m in matches:
         k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
-        if k not in uniq or (WP.is_shared_host(uniq[k]["host"]) and not WP.is_shared_host(m["host"])):
-            uniq[k] = m
+        prev = uniq.get(k)
+        if prev is None:
+            uniq[k] = (m_stale, m)
+        else:
+            prev_stale, prev_m = prev
+            prev_sh, new_sh = WP.is_shared_host(prev_m["host"]), WP.is_shared_host(m["host"])
+            if (prev_sh and not new_sh) or (prev_sh == new_sh and prev_stale and not m_stale):
+                uniq[k] = (m_stale, m)
     if len(uniq) > 1:
-        dirs = "、".join(sorted({m["root"] for m in uniq.values()}))
+        dirs = "、".join(sorted({m["root"] for _, m in uniq.values()}))
         raise QueueError(400, f"匹配到多条同名清单 {jobs}（目录：{dirs}），请用 --root 明确指定目录")
 
-    chosen = next(iter(uniq.values()))
+    chosen = next(iter(uniq.values()))[1]
     if who is not None and not WP.is_shared_host(chosen["host"]):
         if who.role == "admin":
             try:
@@ -685,12 +692,15 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
                         host: str | None = None, home: str | None = None,
                         standalone: bool = False) -> set[str]:
     """从全局快照中查该清单此刻正在运行的任务名集合（用于写前快速拦截），按主机或共享盘域隔离。"""
-    reg_meta: dict[str, tuple[str | None, bool]] = {}
+    reg_meta: dict[str, tuple[str | None, bool, bool]] = {}
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
         if xh:
+            x_stale = bool(x.get("stale"))
+            if xh in reg_meta and not reg_meta[xh][2] and x_stale:
+                continue
             xhome = x.get("home")
-            reg_meta[xh] = (xhome.rstrip("/") if isinstance(xhome, str) and xhome else None, bool(x.get("standalone")))
+            reg_meta[xh] = (xhome.rstrip("/") if isinstance(xhome, str) and xhome else None, bool(x.get("standalone")), x_stale)
 
     wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
     pool_hosts: set[str] | None = None
@@ -866,10 +876,11 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     cfg_by_id = {str(h.get("id")): h for h in CF.user_hosts() if h.get("id")} if who is not None else {}
     adm_projs = U.admin_projects(who) if (who is not None and who.role == "admin") else None
     blocked_personal = False
-    found: list[dict] = []
+    found_by_key: dict[tuple[str, str, str], tuple[bool, dict]] = {}
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
+        x_stale = bool(x.get("stale"))
         for q in x.get("queues") or []:
             if q.get("project") != project:
                 continue
@@ -894,11 +905,16 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             elif norm_j:
                 if WP.norm_path(str(qj)) != norm_j:
                     continue
-            found.append({
-                "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
-                "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
-                "standalone": bool(x.get("standalone")),
-            })
+            nr_q, nj_q = WP.norm_path(str(qr)), WP.norm_path(str(qj))
+            fk = (CF.reg_key(xh, xhome), WP.path_key(nr_q), WP.path_key(nj_q))
+            prev_it = found_by_key.get(fk)
+            if prev_it is None or (prev_it[0] and not x_stale):
+                found_by_key[fk] = (x_stale, {
+                    "host": xh, "root": nr_q, "jobs": nj_q,
+                    "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
+                    "standalone": bool(x.get("standalone")),
+                })
+    found = [it for _, it in found_by_key.values()]
     if blocked_personal and not found:
         raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
@@ -1478,11 +1494,12 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         raise QueueError(400, f"--env-from 清单路径无效：{raw}")
     norm_j = WP.norm_path(raw)
     norm_r = WP.norm_path(root.strip()) if root else None
-    matches: list[dict] = []
+    matches: list[tuple[bool, dict]] = []
     foreign: list[str] = []
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
+        x_stale = bool(x.get("stale"))
         for q in x.get("queues") or []:
             qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
             if not (qr and qj):
@@ -1494,11 +1511,11 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
                     qpool = _reg_pool_id(xh, q)
                     if not (qpool and PO.member(who, qpool)):
                         continue
-                matches.append({
+                matches.append((x_stale, {
                     "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
                     "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
                     "standalone": bool(x.get("standalone")),
-                })
+                }))
             elif qp:
                 foreign.append(str(qp))
     if not matches:
@@ -1509,20 +1526,26 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         code = 403 if (who is not None and who.role != "admin") else 404
         raise QueueError(code, f"未找到项目 {project} 的源清单 {raw}（用于 --env-from）")
 
-    uniq: dict[tuple[str, str], dict] = {}
-    for m in matches:
+    uniq: dict[tuple[str, str], tuple[bool, dict]] = {}
+    for m_stale, m in matches:
         k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
-        if k not in uniq or (WP.is_shared_host(uniq[k]["host"]) and not WP.is_shared_host(m["host"])):
-            uniq[k] = m
+        prev = uniq.get(k)
+        if prev is None:
+            uniq[k] = (m_stale, m)
+        else:
+            prev_stale, prev_m = prev
+            prev_sh, new_sh = WP.is_shared_host(prev_m["host"]), WP.is_shared_host(m["host"])
+            if (prev_sh and not new_sh) or (prev_sh == new_sh and prev_stale and not m_stale):
+                uniq[k] = (m_stale, m)
     if len(uniq) > 1 and norm_r:
         nr_k = WP.path_key(norm_r)
         filtered = {k: v for k, v in uniq.items() if k[0] == nr_k}
         if filtered:
             uniq = filtered
     if len(uniq) > 1:
-        dirs = "、".join(sorted({m["root"] for m in uniq.values()}))
+        dirs = "、".join(sorted({m["root"] for _, m in uniq.values()}))
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
-    chosen = next(iter(uniq.values()))
+    chosen = next(iter(uniq.values()))[1]
     eff_pool = pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else pool_for_target(chosen["host"], who=who)
     check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"], project=project)
     return chosen
