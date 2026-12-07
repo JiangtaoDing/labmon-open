@@ -717,7 +717,7 @@ const showHomeOnboard = () => homeOnboardState().show;
 // 首页新用户实时 4 步上手进度清单（#825）：复用 /api/me（ME）与当前快照（D），不加额外后端请求
 function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   const M = (typeof ACC !== "undefined" && ACC.me) || ME;
-  const setupPrompt = aiOnboardPrompt(_boardBaseUrl(), M?.entry);
+  const setupPrompt = aiOnboardPrompt(_boardBaseUrl(), M?.entry, {hasCa: M?.has_ca === true, lanUrl: M?.board_urls?.lan, publicUrl: M?.board_urls?.public});
   const projPrompt = aiOnboardPrompt(_boardBaseUrl(), M?.entry, {kind: "project"});
   const step1Ok = !noHost && !(!myHosts().length && poolAllReturned);
   const tokN = Array.isArray(M?.tokens) ? M.tokens.length : 0;

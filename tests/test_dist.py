@@ -791,8 +791,11 @@ raise SystemExit(main(["host", "list"]))
         ps_raw = ps_path.read_bytes()
         self.assertTrue(ps_raw.startswith(b"\xef\xbb\xbf"), "install.ps1 必须保留 UTF-8 BOM 以兼容 PS 5.1 powershell -File 中文读取")
         ps_text = ps_raw.decode("utf-8-sig")
-        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login", ".TrimStart([char]0xFEFF)"):
+        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login", ".TrimStart([char]0xFEFF)", '@("py", "-3")', "-ExecutionPolicy Bypass"):
             self.assertIn(kw, ps_text)
+        sh_text = sh_path.read_text(encoding="utf-8")
+        self.assertIn("python3.14", sh_text)
+        self.assertIn("import venv, ensurepip", sh_text)
         # #818：全仓 [scriptblock]::Create 一键命令均须剥离 UTF-8 BOM
         for rel in ("install.ps1", "labmon/overview_js/account.js", "docs/api.md"):
             txt = (repo_root / rel).read_text(encoding="utf-8-sig")
@@ -802,8 +805,10 @@ raise SystemExit(main(["host", "list"]))
         # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
         home = self.root / "sh_home"
         (home / ".claude").mkdir(parents=True)
+        (home / ".cursor").mkdir(parents=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update({"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                    "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin",
                     "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "PYTHON": sys.executable})
         env.pop("LABMON_CLIENT", None)
         res = subprocess.run(
@@ -811,6 +816,23 @@ raise SystemExit(main(["host", "list"]))
             env=env, capture_output=True, text=True, check=True,
         )
         self.assertIn(f"labmon {self.commit}", res.stdout)
+        # #824：PATH 不含 ~/.local/bin 时按 $SHELL 输出可复制写入 ~/.zshrc 命令与绝对路径登录兜底
+        self.assertIn(">> $HOME/.zshrc && source $HOME/.zshrc", res.stdout)
+        self.assertIn("~/.local/bin/labmon login", res.stdout)
+        # #824：缺 python3-venv（ensurepip）时输出清晰中文安装提示而非 traceback
+        fake_py = self.root / "no_venv_py.sh"
+        fake_py.write_text(
+            f'#!/bin/sh\nif [ "$1" = "-Ic" ]; then exit 1; fi\nexec "{sys.executable}" "$@"\n',
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+        no_venv = subprocess.run(
+            ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/"],
+            env={**env, "PYTHON": str(fake_py)}, capture_output=True, text=True,
+        )
+        self.assertEqual(no_venv.returncode, 1)
+        self.assertIn("python3-venv", no_venv.stderr)
+        self.assertNotIn("Traceback", no_venv.stderr)
         cli = home / ".local/bin/labmon"
         self.assertTrue(cli.is_symlink())
         chk = subprocess.run(
@@ -820,6 +842,7 @@ raise SystemExit(main(["host", "list"]))
         )
         self.assertEqual(chk.stdout.strip(), f"True {self.commit}")
         self.assertTrue((home / ".claude/skills/lab-experiments/SKILL.md").is_file())
+        self.assertTrue((home / ".cursor/skills/lab-experiments/SKILL.md").is_file())
         conf = home / ".config/labmon/client.toml"
         self.assertIn('url = "https://192.0.2.10:8443"', conf.read_text(encoding="utf-8"))
         # 已有证书配置时二次运行增量保留，绝不覆盖
@@ -848,16 +871,56 @@ raise SystemExit(main(["host", "list"]))
             env={**env, "PYTHONPATH": str(repo_root)}, capture_output=True, text=True, check=True,
         )
         self.assertEqual(win_probe.returncode, 0)
-        # dist.resolve_fixed 解析 Windows .cmd 固定入口返回实际版本可执行文件
+        # dist.resolve_fixed 解析 Windows 历史 .cmd 与新版原生 .exe 固定入口均返回实际版本可执行文件
         fake_exe = self.root / "versions" / self.commit / "Scripts" / "labmon.exe"
         fake_exe.parent.mkdir(parents=True, exist_ok=True)
         fake_exe.write_text("exe", encoding="utf-8")
-        fake_cmd = self.root / "bin" / "labmon.cmd"
-        fake_cmd.parent.mkdir(parents=True, exist_ok=True)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_cmd = bin_dir / "labmon.cmd"
         fake_cmd.write_text(f'@echo off\r\n"{fake_exe}" %*\r\n', encoding="utf-8")
         resolved = dist.resolve_fixed(fake_cmd)
         self.assertEqual(resolved, fake_exe.resolve())
         self.assertEqual(resolved.parent.parent.name, self.commit)
+        # #824：Windows 优先放置原生 labmon.exe（清理旧 labmon.cmd），无软链权限时走硬链/复制并经 .labmon-target 精确定位
+        with patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege")):
+            win_fixed = dist._install_win_entry(bin_dir, fake_exe)
+        self.assertEqual(win_fixed, bin_dir / "labmon.exe")
+        self.assertTrue(win_fixed.is_file())
+        self.assertFalse(fake_cmd.exists())
+        self.assertEqual(dist.resolve_fixed(win_fixed), fake_exe.resolve())
+        self.assertTrue(dist.path_entry_points_to_fixed(win_fixed, win_fixed))
+        # 原生 .exe 无法放置时回退加固后的 labmon.cmd（含 DisableDelayedExpansion）
+        fb_dir = self.root / "bin_fb"
+        fb_dir.mkdir(parents=True, exist_ok=True)
+        with (patch.object(Path, "symlink_to", side_effect=OSError("no symlink")),
+              patch.object(os, "link", side_effect=OSError("no hardlink")),
+              patch.object(shutil, "copy2", side_effect=OSError("blocked exe copy"))):
+            fb_fixed = dist._install_win_entry(fb_dir, fake_exe)
+        self.assertEqual(fb_fixed, fb_dir / "labmon.cmd")
+        self.assertIn("setlocal DisableDelayedExpansion", fb_fixed.read_text(encoding="utf-8"))
+        self.assertEqual(dist.resolve_fixed(fb_fixed), fake_exe.resolve())
+        # 已有旧 labmon.exe 且替换与改名均报 PermissionError 时，明确抛 Unavailable 而不静默写 labmon.cmd 假报成功
+        locked_dir = self.root / "bin_locked"
+        locked_dir.mkdir(parents=True, exist_ok=True)
+        old_exe = self.root / "versions" / ("0" * 40) / "Scripts" / "labmon.exe"
+        old_exe.parent.mkdir(parents=True, exist_ok=True)
+        old_exe.write_text("old-exe", encoding="utf-8")
+        with patch.object(Path, "symlink_to", side_effect=OSError("no symlink")):
+            dist._install_win_entry(locked_dir, old_exe)
+        with (patch.object(Path, "symlink_to", side_effect=OSError("no symlink")),
+              patch.object(Path, "replace", side_effect=PermissionError("locked by running process"))):
+            with self.assertRaises(dist.Unavailable):
+                dist._install_win_entry(locked_dir, fake_exe)
+        self.assertFalse((locked_dir / "labmon.cmd").exists(), "旧 exe 仍在时不应写入被遮蔽的 labmon.cmd")
+        self.assertEqual(dist.resolve_fixed(locked_dir / "labmon.exe"), old_exe.resolve())
+        # 未检测到任何 AI 客户端时，skill_status_lines 列出 ~/.cursor 并提醒 labmon skill sync
+        empty_home = self.root / "empty_ai_home"
+        empty_home.mkdir()
+        with patch.object(Path, "home", return_value=empty_home), patch.dict(os.environ, {"XDG_DATA_HOME": str(empty_home / "data")}):
+            empty_lines = "\n".join(dist.skill_status_lines())
+        self.assertIn("~/.cursor", empty_lines)
+        self.assertIn("labmon skill sync", empty_lines)
         # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
         win_home = self.root / "win_home"
         (win_home / ".claude").mkdir(parents=True)

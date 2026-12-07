@@ -159,22 +159,44 @@ module.exports = function register(ctx) {
     has(m, 'data-acc="cli-os" data-os="win"');
     ok(!m.includes("公网连接需向管理员申请客户端证书"), "公网入口不应再出现过时的申请客户端证书提示");
     ok(!m.includes("api/client/ca.crt"), "公网入口不应展示内网自签 CA 下载链接");
-    // 切换为 Windows PowerShell 命令（#818：剥离 UTF-8 BOM 以兼容 PS 5.1）
+    // 切换为 Windows PowerShell 命令（#818：剥离 UTF-8 BOM 以兼容 PS 5.1；#824：Windows 备用区不显示无法运行的 labmon-install.sh）
     run(U, 'accAct("cli-os", {os: "win"})');
     const mw = page(U, "#/me");
     has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1).TrimStart([char]0xFEFF)");
     has(mw, '-Url &quot;http://127.0.0.1:8765/pfx&quot;');
-    // 内网入口且 has_ca 时在折叠区展示轻量 ca.crt 下载链接
-    const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true});
+    ok(!mw.includes("labmon-install.sh"), "Windows 模式折叠备用区不应展示无法运行的 labmon-install.sh");
+    has(mw, "-ExecutionPolicy Bypass");
+    // 内网入口且 has_ca + 双入口 board_urls：ca.crt 下载按钮前置到手动安装主区，主命令自动带 --public-url 与 --ca-file
+    const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true, board_urls: {lan: "http://127.0.0.1:8765", public: "https://pub.example"}});
     run(lanU, "ACC.at.me = 1");
     const mLan = page(lanU, "#/me");
-    has(mLan, "内网 CA 证书与离线安装备用");
     has(mLan, 'href="api/client/ca.crt"');
     has(mLan, "下载内网 CA 证书（ca.crt）");
-    // 内网入口但 has_ca === false 时不展示 ca.crt 下载链接
-    const lanNoCa = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: false});
-    run(lanNoCa, "ACC.at.me = 1");
-    ok(!page(lanNoCa, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
+    ok(mLan.indexOf('href="api/client/ca.crt"') < mLan.indexOf("无 GitHub / 离线环境备用"), "内网 CA 下载按钮应前置到折叠区之外的主区域");
+    has(mLan, '--public-url &quot;https://pub.example&quot;');
+    has(mLan, '--ca-file &quot;~/Downloads/labmon-ca.crt&quot;');
+    run(lanU, 'accAct("cli-os", {os: "win"})');
+    const mLanWin = page(lanU, "#/me");
+    has(mLanWin, '-PublicUrl &quot;https://pub.example&quot;');
+    has(mLanWin, '-CaFile &quot;~\\Downloads\\labmon-ca.crt&quot;');
+    ok(!mLanWin.includes("labmon-install.sh"), "内网 Windows 模式同样不应展示 labmon-install.sh");
+    // 复用 lanU 沙盒测内网 has_ca === false（不新建 vm 上下文，控时）
+    run(lanU, 'ME = {...ME, has_ca: false}; ACC.me = ME; ACC.cliOs = "unix"');
+    ok(!page(lanU, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
+    // 复用 U 沙盒（公网 /pfx/）测双入口 board_urls：HTTP 内网不展示 CA，HTTPS 内网 + has_ca 前置展示 CA 与 --ca-file / -CaFile
+    run(U, 'ME = {...ME, entry: "public", has_ca: false, board_urls: {lan: "http://192.0.2.10:8765", public: "http://127.0.0.1:8765/pfx"}}; ACC.me = ME; ACC.cliOs = "unix"');
+    const mPubDual = page(U, "#/me");
+    has(mPubDual, '--url &quot;http://192.0.2.10:8765&quot; --public-url &quot;http://127.0.0.1:8765/pfx&quot;');
+    ok(!mPubDual.includes("api/client/ca.crt"), "内网为 HTTP 且未配 CA 时不应展示 ca.crt 下载");
+    run(U, 'ME = {...ME, entry: "public", has_ca: true, board_urls: {lan: "https://192.0.2.10:8443", public: "http://127.0.0.1:8765/pfx"}}; ACC.me = ME; ACC.cliOs = "unix"');
+    const mPubHttps = page(U, "#/me");
+    has(mPubHttps, 'href="api/client/ca.crt"');
+    ok(mPubHttps.indexOf('href="api/client/ca.crt"') < mPubHttps.indexOf("无 GitHub / 离线环境备用"), "公网双入口含内网自签 HTTPS 时同样应前置 CA 下载按钮");
+    has(mPubHttps, '--url &quot;https://192.0.2.10:8443&quot; --public-url &quot;http://127.0.0.1:8765/pfx&quot; --ca-file &quot;~/Downloads/labmon-ca.crt&quot;');
+    run(U, 'accAct("cli-os", {os: "win"})');
+    const mPubHttpsWin = page(U, "#/me");
+    has(mPubHttpsWin, '-Url &quot;https://192.0.2.10:8443&quot; -PublicUrl &quot;http://127.0.0.1:8765/pfx&quot; -CaFile &quot;~\\Downloads\\labmon-ca.crt&quot;');
+    has(run(U, 'aiOnboardPrompt("https://board.example/pfx/", "public", {hasCa: true, peerBase: "https://192.0.2.10:8443"})'), "本地 CA 公钥证书");
     has(m, "复制给 AI 的上手指令");
     has(m, "account-ai-preview");
     const prompt = run(U, 'aiOnboardPrompt("https://board.example/pfx/", "public")');

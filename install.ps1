@@ -2,6 +2,8 @@
 # 复用仓库唯一的 dist.bootstrap_install（dist.wheel + dist.install_wheel + dist.upsert_client_toml），兼容 PowerShell 5.1 与 7+。
 # 用法：
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1).TrimStart([char]0xFEFF))) -Url <看板地址> [-CaFile <路径>] [-PublicUrl <地址>] [-Repo <git地址>]
+#   本地下载后运行：
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Url <看板地址> [-CaFile <路径>] [-PublicUrl <地址>] [-Repo <git地址>]
 [CmdletBinding()]
 param(
     [string]$Url = "",
@@ -16,6 +18,8 @@ $ErrorActionPreference = "Stop"
 function Find-Python311 {
     $candidates = @()
     if ($Python) { $candidates += ,@($Python) }
+    $candidates += ,@("py", "-3")
+    $candidates += ,@("py", "-3.14")
     $candidates += ,@("py", "-3.13")
     $candidates += ,@("py", "-3.12")
     $candidates += ,@("py", "-3.11")
@@ -121,6 +125,7 @@ try {
     & $FixedCmd skill sync
     & $FixedCmd --version
 
+    Write-Host "[labmon] 如后续新装 AI 客户端（Claude Code / Codex / Gemini / Cursor），运行 labmon skill sync 即可同步 skill。"
     Write-Host "[labmon] 安装完成。下一步请在终端手动运行：labmon login"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $TmpDir -ErrorAction SilentlyContinue

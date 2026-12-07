@@ -10,7 +10,7 @@
   给 #199（看板认最低客户端版本、wait 自动更新）用；看板的版本是 /api/me 的 commit（在跑的代码）。
 - skill 随客户端分发（#57、#335）：wheel 里照仓库的相对位置带上 skills/lab-experiments，连同它链接到的 README.md、docs/*.md、examples/（MIRROR，放在包目录下，
   SKILL 里的 ../../docs/… 在装好的那份里也打得开）。装好后固定入口 <数据目录>/skills/lab-experiments（skill_entry）指到这一版的那份、跟着命令一起切换；
-  ~/.claude/skills、~/.codex/skills（或 ~/.agents/skills）、~/.gemini/config/skills 下的入口指着固定入口（_skill_entries、_link_skill），缺失与断链自动补修，
+  ~/.claude/skills、~/.codex/skills（或 ~/.agents/skills）、~/.gemini/config/skills、~/.cursor/skills 下的入口指着固定入口（_skill_entries、_link_skill），缺失与断链自动补修，
   已有旧副本或外部软链默认告警不覆盖，支持 force=True 一键覆盖；skill_status 统一体检各入口状态。wait 换版本及服务端/客户端版本漂移比对均复用 skill_changes。
 """
 from __future__ import annotations
@@ -318,12 +318,105 @@ def _swap(link: Path, target: Path) -> None:
 
 
 MANAGED_SKILL_MARK = ".labmon-managed"
+WIN_TARGET_MARK = ".labmon-target"
+
+
+def path_entry_points_to_fixed(path_entry: Path, fixed: Path) -> bool:
+    """判定 PATH 入口是否已指向固定命令入口：Windows 下两者本就是同一路径，POSIX 下须为指向 fixed 的软链。"""
+    if path_entry == fixed:
+        return True
+    return path_entry.is_symlink() and path_entry.readlink() == fixed
+
+
+def _win_fixed_entry(bin_dir: Path) -> Path | None:
+    """查找 Windows 固定命令入口：优先原生 labmon.exe，兼容历史 labmon.cmd。"""
+    for suffix in (".exe", ".cmd"):
+        p = bin_dir / f"{NAME}{suffix}"
+        if p.is_file() or p.is_symlink():
+            return p
+    return None
+
+
+def _win_cmd_content(cmd: Path) -> str:
+    """生成回退用 Windows .cmd 包装（仅在原生 .exe 入口无法创建时使用），关闭延迟展开。"""
+    s = str(cmd)
+    if any(ch in s for ch in ('"', "\r", "\n")):
+        raise Unavailable(f"命令路径含非法字符：{s}")
+    return f'@echo off\r\nsetlocal DisableDelayedExpansion\r\n"{s}" %*\r\n'
+
+
+def _install_win_entry(bin_dir: Path, cmd: Path) -> Path:
+    """在 Windows bin 目录原子放置固定命令入口：优先原生 labmon.exe（彻底绕开 cmd.exe 对 |/&/% 的二次转义）。
+    若目录内尚无 labmon.exe 且无法创建 .exe，安全回退 labmon.cmd；若已有旧 labmon.exe 但无法替换或改名，明确抛 Unavailable 避免新 .cmd 被旧 .exe 遮蔽。"""
+    exe = bin_dir / f"{NAME}.exe"
+    old_cmd = bin_dir / f"{NAME}.cmd"
+    mark = bin_dir / WIN_TARGET_MARK
+    backup = bin_dir / f".{NAME}.exe.old"
+    try:
+        backup.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        _swap(exe, cmd)
+    except OSError:
+        pending = bin_dir / f".{NAME}.exe.next"
+        moved_old = False
+        try:
+            pending.unlink(missing_ok=True)
+            try:
+                os.link(cmd, pending)
+            except OSError:
+                shutil.copy2(cmd, pending)
+            try:
+                pending.replace(exe)
+            except OSError:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if os.path.lexists(exe):
+                    exe.replace(backup)
+                    moved_old = True
+                pending.replace(exe)
+                moved_old = False
+        except OSError as err:
+            if moved_old and not os.path.lexists(exe) and os.path.lexists(backup):
+                try:
+                    backup.replace(exe)
+                except OSError:
+                    pass
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if os.path.lexists(exe):
+                raise Unavailable(
+                    f"无法更新固定命令入口 {exe}（可能正被占用或权限不足）：{_os_err(err)}；请关闭其他正在运行的 labmon 终端后重试"
+                ) from err
+            write_atomic(old_cmd, _win_cmd_content(cmd))
+            try:
+                mark.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return old_cmd
+    write_atomic(mark, str(cmd) + "\n")
+    try:
+        old_cmd.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return exe
 
 
 def resolve_fixed(fixed: Path) -> Path:
-    """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows .cmd 包装统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
+    """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows 原生 .exe 或回退 .cmd 统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
     if fixed.is_symlink():
         return fixed.resolve()
+    if fixed.suffix.lower() == ".exe" and fixed.is_file():
+        mark = fixed.parent / WIN_TARGET_MARK
+        if mark.is_file():
+            raw = mark.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                return Path(raw).resolve()
     if fixed.suffix.lower() == ".cmd" and fixed.is_file():
         text = fixed.read_text(encoding="utf-8", errors="ignore")
         m = re.search(r'"([^"]+(?:labmon(?:\.exe)?))"', text, re.IGNORECASE)
@@ -428,7 +521,7 @@ def _entry_label(info: dict) -> str:
 
 
 def _skill_entries() -> list[Path]:
-    """各客户端的 skill 入口：装了 Claude Code（~/.claude）、Codex（~/.agents 或 ~/.codex）、Gemini/Antigravity（~/.gemini）的才建；已有 ~/.codex/skills 下的就只认那个。"""
+    """各客户端的 skill 入口：装了 Claude Code（~/.claude）、Codex（~/.agents 或 ~/.codex）、Gemini/Antigravity（~/.gemini）、Cursor（~/.cursor）的才建；已有 ~/.codex/skills 下的就只认那个。"""
     home = Path.home()
     out = [home / ".claude/skills" / SKILL] if _path_is(home / ".claude", "is_dir") else []
     codex = home / ".codex/skills" / SKILL
@@ -438,6 +531,8 @@ def _skill_entries() -> list[Path]:
         out.append(home / ".agents/skills" / SKILL)
     if _path_is(home / ".gemini", "is_dir"):
         out.append(home / ".gemini/config/skills" / SKILL)
+    if _path_is(home / ".cursor", "is_dir"):
+        out.append(home / ".cursor/skills" / SKILL)
     return out
 
 
@@ -520,7 +615,7 @@ def skill_status_lines(st: dict | None = None) -> list[str]:
     lines = [f"skill 固定入口：{f['path']} [{_entry_label(f)}]" +
              (f" -> {f['target']}" if f.get("target") else "")]
     if not st["entries"]:
-        lines.append("客户端入口：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini")
+        lines.append("客户端入口：未检测到 ~/.claude、~/.agents、~/.codex、~/.gemini 或 ~/.cursor；后续新装 AI 客户端后运行 labmon skill sync 自动落位")
     for e in st["entries"]:
         extra = f" -> {e['target']}" if e.get("target") else ""
         lines.append(f"客户端入口：{e['path']} [{_entry_label(e)}]{extra}")
@@ -654,7 +749,7 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
             continue
         notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
     if not entries:
-        notes.append(f"skill 在 {fixed}（随命令行更新）：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini，把它软链到所用客户端的 skills 目录")
+        notes.append(f"skill 在 {fixed}（随命令行更新）：未检测到 ~/.claude、~/.agents、~/.codex、~/.gemini 或 ~/.cursor；后续新装 AI 客户端后运行 labmon skill sync 自动落位，或把它软链到所用客户端的 skills 目录")
     return notes
 
 
@@ -669,8 +764,8 @@ def ensure_skill(*, force: bool = False) -> list[str]:
             if cur is None:
                 return []
             if _is_win():
-                shim = root / "bin" / f"{NAME}.cmd"
-                if not shim.is_file() or resolve_fixed(shim).parent.parent != cur:
+                shim = _win_fixed_entry(root / "bin")
+                if shim is None or resolve_fixed(shim).parent.parent != cur:
                     return []
             elif resolve_fixed(root / "bin" / NAME).parent.parent != cur:
                 return []
@@ -689,7 +784,7 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     versions = root / "versions"
     versions.mkdir(parents=True, exist_ok=True)
     win = _is_win()
-    fixed = root / "bin" / (f"{NAME}.cmd" if win else NAME)
+    fixed = root / "bin" / (f"{NAME}.exe" if win else NAME)
     short_path = fixed if win else (home / ".local/bin" / NAME)
     fixed.parent.mkdir(parents=True, exist_ok=True)
     short_path.parent.mkdir(parents=True, exist_ok=True)
@@ -717,8 +812,10 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
                 raise
         prev = None
         if win:
-            prev = _version_dir(resolve_fixed(fixed), versions) if fixed.is_file() else None
-            write_atomic(fixed, f'@echo off\r\n"{cmd}" %*\r\n')
+            prev_entry = _win_fixed_entry(root / "bin")
+            prev = _version_dir(resolve_fixed(prev_entry), versions) if prev_entry else None
+            fixed = _install_win_entry(root / "bin", cmd)
+            short_path = fixed
             pkg = venv / "Lib/site-packages" / NAME
         else:
             prev = _version_dir(fixed, versions)
@@ -1010,7 +1107,7 @@ from pathlib import Path
 
 wheel = Path(sys.argv[1])
 sys.path.insert(0, str(wheel))
-from labmon.dist import Unavailable, install_wheel
+from labmon.dist import Unavailable, install_wheel, path_entry_points_to_fixed
 from labmon.state import write_atomic
 
 try:
@@ -1037,7 +1134,7 @@ try:
                 print(f"[labmon] 把对应入口的 ca 设置合并到 {{c / 'client.toml'}}，再运行 labmon login。")
 except (OSError, subprocess.SubprocessError, Unavailable) as exc:
     sys.exit(f"[labmon] 安装失败：{{exc}}")
-if not path_entry.is_symlink() or path_entry.readlink() != fixed:
+if not path_entry_points_to_fixed(path_entry, fixed):
     print(f"[labmon] {{path_entry}} 已有其他安装。请直接运行 {{fixed}}，或移开旧命令后重新安装。")
 else:
     print(f"[labmon] 已安装 {{path_entry}}。若找不到命令，把 {{path_entry.parent}} 加到 PATH 前面。")

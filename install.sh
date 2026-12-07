@@ -77,7 +77,7 @@ done
 
 find_python() {
   local cand
-  for cand in "${PYTHON:-}" python3.13 python3.12 python3.11 python3; do
+  for cand in "${PYTHON:-}" python3.14 python3.13 python3.12 python3.11 python3; do
     [ -n "$cand" ] || continue
     if command -v "$cand" >/dev/null 2>&1; then
       if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
@@ -97,6 +97,17 @@ fi
 
 if ! command -v git >/dev/null 2>&1; then
   echo "[labmon] 未检测到 git。请先安装 git，或在看板「我的 → 账号与安装 → 无 GitHub / 离线环境备用」下载离线安装脚本。" >&2
+  exit 1
+fi
+
+if ! "$PY" -Ic 'import venv, ensurepip' 2>/dev/null; then
+  PY_VER="$("$PY" -Ic 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "3")"
+  echo "[labmon] 当前 Python（${PY}，版本 ${PY_VER}）缺少 venv/ensurepip 组件，无法创建独立虚拟环境。" >&2
+  echo "[labmon] 请按系统安装后重试：" >&2
+  echo "  - Debian / Ubuntu：sudo apt update && sudo apt install -y python${PY_VER}-venv（或 python3-venv）" >&2
+  echo "  - Fedora / RHEL：  sudo dnf install -y python3-pip" >&2
+  echo "  - macOS：          brew install python@3.12" >&2
+  echo "[labmon] 或使用 PYTHON=/路径/python3 指定已带完整 venv 的 Python 重试。" >&2
   exit 1
 fi
 
@@ -135,11 +146,24 @@ LABMON_BIN="$(cat "$FIXED_OUT")"
 "$LABMON_BIN" --version
 
 BIN_DIR="$HOME/.local/bin"
+NEED_PATH_FIX=0
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
   *)
-    echo "[labmon] 提示：${BIN_DIR} 当前不在 PATH 中，请将其加入 shell 配置（如 export PATH=\"\$HOME/.local/bin:\$PATH\"）。"
+    NEED_PATH_FIX=1
+    RC_FILE="\$HOME/.profile"
+    case "${SHELL:-}" in
+      */zsh) RC_FILE="\$HOME/.zshrc" ;;
+      */bash) RC_FILE="\$HOME/.bashrc" ;;
+    esac
+    echo "[labmon] 提示：${BIN_DIR} 当前不在 PATH 中。可复制下面一行写入 shell 配置并立即生效："
+    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${RC_FILE} && source ${RC_FILE}"
     ;;
 esac
 
-echo "[labmon] 安装完成。下一步请在终端手动运行：labmon login"
+echo "[labmon] 如后续新装 AI 客户端（Claude Code / Codex / Gemini / Cursor），运行 labmon skill sync 即可同步 skill。"
+if [ "$NEED_PATH_FIX" -eq 1 ]; then
+  echo "[labmon] 安装完成。下一步可先用绝对路径直接登录：~/.local/bin/labmon login（配置 PATH 后即可直接运行 labmon login）"
+else
+  echo "[labmon] 安装完成。下一步请在终端手动运行：labmon login"
+fi

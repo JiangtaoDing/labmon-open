@@ -528,7 +528,7 @@ def update(*, force_skill: bool = False) -> int:
     mine = dist.skill_of(dist.HERE)
     if got.skill and mine.is_dir() and (changes := dist.skill_changes(mine, got.skill)):
         print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait')}")
-    if not got.path_entry.is_symlink() or got.path_entry.readlink() != got.fixed:
+    if not dist.path_entry_points_to_fixed(got.path_entry, got.fixed):
         print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")

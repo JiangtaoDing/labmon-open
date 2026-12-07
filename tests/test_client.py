@@ -817,6 +817,34 @@ class EphemeralUrlsTest(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
         self.assertIn("https://tx.example/pfx/p/p1/", out.getvalue())
 
+    def test_update_no_false_warning_when_path_entry_equals_fixed(self):
+        """#824：Windows 下 path_entry == fixed（非符号链接）时 labmon update 不应误报「仍指向原来的安装」。"""
+        from labmon import dist
+        fixed = self.d / "bin" / "labmon.exe"
+        fixed.parent.mkdir(parents=True, exist_ok=True)
+        fixed.write_text("exe", encoding="utf-8")
+        other = self.d / "local_bin" / "labmon"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("old", encoding="utf-8")
+        # Windows：path_entry == fixed，无误报
+        got_win = dist.Installed(fixed=fixed, path_entry=fixed, skill=None, notes=[])
+        out = io.StringIO()
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(client, "install_update", return_value=("a" * 40, got_win)),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(client.update(), 0)
+        self.assertNotIn("仍指向原来的安装", out.getvalue())
+        # POSIX：path_entry != fixed 且非指向 fixed 的软链，照常提醒
+        got_posix = dist.Installed(fixed=fixed, path_entry=other, skill=None, notes=[])
+        out2 = io.StringIO()
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(client, "install_update", return_value=("a" * 40, got_posix)),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              contextlib.redirect_stdout(out2)):
+            self.assertEqual(client.update(), 0)
+        self.assertIn("仍指向原来的安装", out2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
