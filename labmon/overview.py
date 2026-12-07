@@ -1756,7 +1756,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                     per_host.setdefault(e["id"], []).append(msg)
         else:
             if step == "up":
-                msg = f"{label} 恢复连接（离线 {round((t - hs['since']) / 60)} 分钟）"
+                msg = f"{label} 恢复连接：离线 {round((t - hs['since']) / 60)} 分钟"
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
                 if not in_fleet and not is_priv:
                     out.append(msg)
@@ -1774,8 +1774,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         if end:
             e["lease_end"] = end
             if not in_fleet and lease_due([(hs, end)], t):
-                hint = "请在外平台手动续租或提前迁移任务" if pk == "other" else "可在看板主机页点「预备续租」，等这格跑完再续"
-                msg = f"{label} 租期约剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
+                hint = "去外平台续租或迁移" if pk == "other" else "可在主机页点「预备续租」"
+                msg = f"{label} 租期将到：剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
                 evs.append({"host": e["id"], "kind": "lease", "msg": msg})
                 if not is_priv:
                     out.append(msg)
@@ -1784,7 +1784,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
         for n, (why, proj) in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
             if n not in hs.setdefault("miss", []):
-                msg = f"{label} 的 {n} {why}"
+                msg = f"{label} 缺本地文件：{n} {why}"
                 ev = {"host": e["id"], "kind": "missing", "msg": msg}
                 if proj:
                     ev["project"] = proj

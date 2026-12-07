@@ -678,33 +678,35 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             if back:                                 # 同一件事只提醒一次（下面的“用得比预留多”不再另说）
                 st["back"] = round(t)
                 st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
-            say(f"away:{aw['end']}", "borrow_back", f"{name} 上 {who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）："
-                "恢复按预留借卡，超出的部分不再放新任务" + ("，正在跑的照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
+            who_s = "" if who in name else f" {who}"
+            say(f"away:{aw['end']}", "borrow_back", f"{name}{who_s} 提前回来：{aw.get('why') or '在用'}（原定 {fmt_time(aw['until'])} 前不用），"
+                "恢复按预留借卡，超出部分停放新任务" + ("，在跑任务照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
         away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
         if ws and not st.get("returning"):
             _sync(hid, ovr, ws.get("overrides") or [], lease)
         if cut and cut - DUE_WARN_S <= t < cut:
-            say(f"soon:{round(cut)}", "borrow_due", f"{name} 约定 {fmt_time(cut)} 还给 {who}（{why}）：还有 {(cut - t) / 3600:.1f} 小时，"
-                + ("到时在组内页把它换回去" if swap else "之后不再放新任务" + (f"，正在跑的 {_jobs(run)}" if run else "")) + _late_text(late, why, user=True))
+            say(f"soon:{round(cut)}", "borrow_due", f"{name} 借用将到期：剩 {(cut - t) / 3600:.1f} 小时（{fmt_time(cut)} 还给 {who}，{why}），"
+                + ("到时在组内页换回" if swap else "到点停放新任务" + (f"，在跑 {_jobs(run)}" if run else "")) + _late_text(late, why, user=True))
         if cut and t >= cut:
             if not swap and not st.get("returning"):
                 st["returning"] = round(t)
                 ovr("add", "drain", hid)
-            say(f"due:{round(cut)}", "borrow_due", f"{name} 到了约定时间（{fmt_time(cut)}）：不再放新任务，" + (
-                (f"{_jobs(run)} 跑完后" if run else "现在就可以") + f"在组内页「换人」换回给 {who}" if swap else
+            say(f"due:{round(cut)}", "borrow_due", f"{name} 借用到期：{fmt_time(cut)} 到点，停放新任务，" + (
+                (f"{_jobs(run)} 跑完后" if run else "现在可") + f"在组内页「换人」换回给 {who}" if swap else
                 f"{_jobs(run)} 跑完就还给 {who}" if run else f"现在还给 {who}") + _late_text(late, why, user=True))
             if run and t >= cut + OVER_S:
-                say(f"over:{round(cut)}", "borrow_due", f"{name} 已超过约定时间 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
-                    + (f"跑完再换回给 {who}" if swap else "要马上还就在看板上点「现在停」"))
+                say(f"over:{round(cut)}", "borrow_due", f"{name} 借用超时：已超 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
+                    + (f"跑完换回给 {who}" if swap else "要马上还去看板点「现在停」"))
         if back and not away_on:
             if not st.get("back"):
                 st["back"] = round(t)
             has_gpu = _back_has_gpu(back_kinds, back, swap)
             cat = "gpu" if has_gpu else "cpu_ram"
-            _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name} 上" + (
-                f"有了别人的 GPU 进程（{'、'.join(back[:3])}）：不再放新任务" if swap else
-                f" {who} 用得比预留多（{'；'.join(back[:3])}）：这部分不再放新任务") + (
-                "，正在跑的照常跑完" if run else ""),
+            who_s = "" if who in name else f" {who}"
+            _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name}" + (
+                f" 出现他人 GPU 进程：{'、'.join(back[:3])}，停放新任务" if swap else
+                f"{who_s} 超出预留：{'；'.join(back[:3])}，这部分停放新任务") + (
+                "，在跑任务照常跑完" if run else ""),
                 evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
         elif ws and not back:
             st["back"] = None
@@ -712,8 +714,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             if not st.get("tight"):
                 st["tight"] = round(t)
             _say_cool(st, "tight", t, "borrow_back", hid, b.get("holder"),
-                      f"{name} 快撞上限（{tight}）：正在跑的{(' ' + _jobs(run)) if run else ''}照常跑完、不放新任务；"
-                      + f"要不要停由你和 {who} 商量，要停就在看板上点「现在停」",
+                      f"{name} 资源逼近上限：{tight}，在跑{(' ' + _jobs(run)) if run else ''}照常跑完、停放新任务；"
+                      + f"要停和 {who} 商量后去看板点「现在停」",
                       evs, msgs, push=True)
         elif ws and not tight:
             st["tight"] = None
@@ -723,7 +725,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         if hits and not swap:
             st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
             st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
-            say(f"hit:{st['seen']}", "borrow_hit", f"{name} 上挤到了 {who}（{'；'.join(hits[:3])}）：这次借用给 {who} 的预留调到 ×{st['bump']:g}")
+            say(f"hit:{st['seen']}", "borrow_hit", f"{name} 挤到了 {who}：{'；'.join(hits[:3])}，本次借用预留调到 ×{st['bump']:g}")
         if st.get("returning") and ws and not run and not swap:
             try:
                 done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),

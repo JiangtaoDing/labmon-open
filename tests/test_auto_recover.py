@@ -295,7 +295,7 @@ auto_recover_cool_min = 30
         def boom(*a, **kw):
             raise P.PlatformError("卡位已满")
         msgs = FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=boom)
-        self.assertTrue(any("已熔断" in m for m in msgs))
+        self.assertTrue(any("不再重试" in m for m in msgs))
         self.assertIs(FO.auto_recover_state()["tried"]["a"]["ok"], False)
 
         # 同一次掉线（since 不变）再次 tick：绝不再查平台、绝不重试
@@ -327,7 +327,7 @@ auto_recover_cool_min = 30
         msgs1 = FO.auto_recover_tick(cfg, hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
         self.assertEqual(len(msgs1), 1)
-        self.assertIn("立即登录", msgs1[0])
+        self.assertIn("补登", msgs1[0])
 
         # 同次掉线再次 tick：去重不再刷屏
         msgs2 = FO.auto_recover_tick(cfg, hosts=[], t=now + 120)
@@ -469,9 +469,48 @@ pool = "{PRIV}"
             msgs = FO.auto_recover_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
             self.assertEqual(len(msgs), 3)
             self.assertEqual([to for _, to in sent_to], [["bb_user"]])
-            self.assertIn("请联系管理员补登并处理", sent_to[0][0][0])
-            self.assertNotIn("立即登录", sent_to[0][0][0])
-            self.assertTrue(any("立即登录" in m for m in msgs))
+            self.assertIn("联系管理员处理", sent_to[0][0][0])
+            self.assertNotIn("去首页补登", sent_to[0][0][0])
+            self.assertTrue(any("去首页补登" in m for m in msgs))
+
+    def test_probe_suppress_up_keeps_other_host_lease_and_fleet_ops(self):
+        """#808：_probe(suppress_up=True) 仅抑制当前主机的恢复连接推送，仍记 fleet_up 并清 down，且不吞掉其他主机的租期提醒与保活异常。"""
+        from labmon import records as RC
+        from test_fleet import probe_out
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        # a 此前已掉线；b 正常在线但刚进入 6h 租期提醒窗
+        F._save_state({
+            "a": {"fails": 3, "since": now - 600, "down": "连不上", "started": now - 86400, "warned": []},
+            "b": {"fails": 0, "down": None, "started": now - 7 * 86400 + 3 * 3600, "warned": []},
+        })
+        save_json(F.state_file("people.json"), {"AA": {}, "BB": {}})
+        with mock.patch.object(F, "conf", return_value=cfg):
+            U.add("boss", "admin", "init", person="AA")
+            U.add("bb_user", "user", by="boss", person="BB")
+        raw_a = probe_out(clock=now, started=now - 60)
+        groups, per_user = {}, {}
+        ret = F.tick(now, fetch_fn=lambda s: (raw_a, None), cfg=cfg, force="a",
+                     groups=groups, per_user=per_user, suppress_up=True)
+        # a 的恢复连接被抑制，但 b 的租期提醒完整保留在管理员与持有人通道
+        self.assertFalse(any("恢复连接" in m for m in ret), ret)
+        self.assertTrue(any("BB" in m and "租期将到" in m for m in groups.get("host_lease") or []), groups)
+        self.assertIn("bb_user", per_user)
+        self.assertTrue(any("租期将到" in m for m in per_user["bb_user"]), per_user)
+        # a 的 down 状态已清除，且 fleet_up 事件仍落库
+        self.assertIsNone(F._load_state()["a"].get("down"))
+        evs = [e for e in RC.records(since=now - 60) if e.get("kind") == "fleet_up" and e.get("host") == "a"]
+        self.assertEqual(len(evs), 1)
+        # _probe(suppress_up=True) 会把 suppress_up 透传给 F.tick 并照常调 notify_tick
+        pushed = []
+        with mock.patch.object(FO.F, "tick", side_effect=lambda **kw: (
+            self.assertTrue(kw.get("suppress_up")),
+            kw["groups"].setdefault("host_lease", []).append("租期将到：BB 剩 3 小时"),
+            kw["per_user"].setdefault("bb_user", []).append("BB（b）租期将到：剩 3 小时"),
+            [],
+        )[-1]), mock.patch.object(FO.F, "notify_tick", side_effect=lambda g, u: pushed.append((g, u))):
+            FO._probe("a", suppress_up=True)
+        self.assertEqual(pushed, [({"host_lease": ["租期将到：BB 剩 3 小时"]}, {"bb_user": ["BB（b）租期将到：剩 3 小时"]})])
 
 
 if __name__ == "__main__":

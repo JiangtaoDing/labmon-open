@@ -216,7 +216,7 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         if (e["id"] not in st["res"] and at and at <= t < end and not off and not stale_lease
                 and not e.get("error") and e["id"] not in busy):    # 正在续租（或换人、关机）的不预备；刚续租完且快照仍持旧租期的不预备
             try:
-                out.append(f"{e['label']} " + reserve_fn(e["id"], end, auto=True) + (f"。注意：{lt}" if lt else ""))
+                out.append(f"{e['label']} " + reserve_fn(e["id"], end, auto=True) + (f"；{lt}" if lt else ""))
                 st["res"][e["id"]] = state()["res"].get(e["id"])      # reserve 自己写了文件：取它写的
             except P.PlatformError as x:
                 out.append(f"{e['label']} 自动预备续租失败：{x}")
@@ -257,7 +257,7 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             why, ready = "等正在跑的跑完", False
         if ready and r["state"] != "ready":
             msg = (f"{e['label']} 可以续租了：{why}" + (f"（{fmt_time(end)} 到期）" if end else "")
-                   + (f"。注意：{lt}" if lt else ""))
+                   + (f"；{lt}" if lt else ""))
             out.append(msg)
             _event(e["id"], msg)
             if r.get("mode") == "deadline":          # 冻结：等人来续租的这段时间不再放行新任务

@@ -3269,7 +3269,7 @@ class DiskTest(unittest.TestCase):
                 self.assertNotIn("adg", by)                                        # 整个删掉的目录不再单独列在按人表里（#179）
                 self.assertEqual(round(v["d24"] / G), 60)                          # 删掉释放的 -10 GiB 仍算进总近 24 小时增量
                 self.assertEqual(len(msgs), 1)
-                self.assertIn("BOB 近 24 小时共享盘 +70 GiB", msgs[0])
+                self.assertIn("BOB 共享盘暴涨：近 24 小时 +70 GiB", msgs[0])
                 self.assertEqual(DK.update(hosts(130, t1 + 60), t1 + 60, cfg)[1], [])   # 已报过，不重报
                 DK.set_limit("ALICE", 1)
                 DK.set_owner("alice", "公共")
@@ -3282,7 +3282,7 @@ class DiskTest(unittest.TestCase):
                 v, msgs = DK.update(hosts(20, t1 + 180), t1 + 180, cfg)
                 self.assertEqual(msgs, [])                                         # 超过提醒线只记事件，不弹通知
                 evs = [e["msg"] for e in records()]
-                self.assertTrue(any("超过提醒线 1 GiB" in m for m in evs), evs)
+                self.assertTrue(any("提醒线 1 GiB" in m for m in evs), evs)
                 hrs = load_rows(Path(td) / "overview" / "fleet" / "disk" / "hours.jsonl")
                 self.assertEqual(len(hrs), 2)                                      # 每小时一行
             finally:
@@ -3541,7 +3541,7 @@ class HealthTest(unittest.TestCase):
                 self.assertEqual(m, [])
                 e, m = self.run_health(td, "ssh 超时", t0 + 240)
                 self.assertEqual(e["health"]["state"], "down")
-                self.assertIn("作业可能被平台停掉", m[0])
+                self.assertIn("作业可能已停", m[0])
                 self.assertEqual(self.run_health(td, "ssh 超时", t0 + 300)[1], [])     # 掉线只报一次
                 e, m = self.run_health(td, None, t0 + 3600, started=t0 + 3000)
                 self.assertIn("恢复连接", m[0])
@@ -3576,7 +3576,7 @@ class HealthTest(unittest.TestCase):
                 self.assertEqual(self.run_health(td, None, end - 30 * 3600, started=s0)[1], [])
                 m = self.run_health(td, None, end - 20 * 3600, started=s0)[1]
                 self.assertEqual(len(m), 1)
-                self.assertIn("租期约剩 20 小时", m[0])
+                self.assertIn("租期将到：剩 20 小时", m[0])
                 self.assertEqual(self.run_health(td, None, end - 19 * 3600, started=s0)[1], [])   # 同一档不重复
                 self.assertEqual(len(self.run_health(td, None, end - 5 * 3600, started=s0)[1]), 1)
                 for k in range(3):                                          # 平台也打不开
@@ -3586,7 +3586,7 @@ class HealthTest(unittest.TestCase):
                 self.run_health(td, None, s0, started=s0)
                 for k in range(3):                                          # 到期后掉线：归为到期
                     _, m = self.run_health(td, "ssh 超时", end + k * 100)
-                self.assertIn("租期到了", m[0])
+                self.assertIn("租期已到", m[0])
         finally:
             os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
 

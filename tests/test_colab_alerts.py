@@ -199,7 +199,7 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertIn("11.8 CU/hr", a100_a["msg"])
         self.assertIn("5 分钟", a100_a["msg"])
         self.assertIn("labmon colab stop", a100_a["msg"])
-        self.assertIn("停止实例", a100_a["page"])
+        self.assertIn("停实例", a100_a["page"])
 
         # t + 10 分钟（600s）：T4 也应触发 gpu_idle
         t10 = t_start + 600
@@ -536,8 +536,8 @@ class ColabAlertsTest(unittest.TestCase):
         _build_with_ephemeral(cfg, out_dir, "colab-down-loc", t=T0)
         snap_down = _build_with_ephemeral(cfg, out_dir, "colab-down-loc", t=T0 + 400)
         down_a = next(a for a in snap_down["alerts"] if a["key"].startswith("host_down:colab-down-loc:"))
-        self.assertIn("核实旧实例及任务确已停止", down_a["msg"])
-        self.assertIn("确认旧实例已离线或无法恢复后再在新实例重跑", down_a["msg"])
+        self.assertIn("核实旧实例及任务已停", down_a["msg"])
+        self.assertIn("确认离线后再在新实例重跑", down_a["msg"])
 
     def test_p2_staging_gpu_job_with_cpu_job_keeps_staging_exemption(self):
         """复审 P2-1：运行 CPU 任务 + staging GPU 任务时，GPU 任务的准备期豁免不得被误取消。"""

@@ -923,8 +923,8 @@ def _brief_work(a: dict, but_ours: bool = False) -> str:
     return "、".join(f"{x['label']}" for x in w[:2]) + (f" 等 {len(w)} 组" if len(w) > 2 else "")
 
 
-def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float) -> list[str]:
-    """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复）。"""
+def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float, *, suppress_up: bool = False) -> list[str]:
+    """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复；suppress_up 时仅记 fleet_up 事件、不返恢复推送）。"""
     out, prev = [], st.get("last")
     st["last"] = t
     a = None
@@ -942,16 +942,17 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["idle_since"] = None
         if link_step(st, False, t) == "down":
             end = lease_end(st, cfg)
-            why = "租期到了，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
+            why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
             st["down"] = why
-            msg = f"组内服务器 {label} 掉线（{fmt_time(st['since'], date=False)} 起）：{why}"
+            msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
             _event("fleet_down", s["id"], msg, t, s["holder"])
             out.append(msg)
     else:
         if link_step(st, True, t) == "up":
-            msg = f"组内服务器 {label} 恢复连接（离线 {round((t - st['since']) / 60)} 分钟）"
+            msg = f"{label} 恢复连接：离线 {round((t - st['since']) / 60)} 分钟"
             _event("fleet_up", s["id"], msg, t, s["holder"])
-            out.append(msg)
+            if not suppress_up:
+                out.append(msg)
         if a["started"] and st.get("started") != a["started"]:
             st.pop("guard_repair_at", None)
         ev = container_step(st, a["started"], label)
@@ -1161,7 +1162,7 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
         zero = st["guard_zero"]
         if zero.get("warning"):
             return None, []
-        msg = f"{label} 自行开启的保活持续空转，{why}，请核对保活脚本"
+        msg = f"{label} 保活空转：自开保活持续空转（{why}），核对保活脚本"
         zero["warning"] = {"msg": msg}
         _event("guard_fail", s["id"], msg, t, s["holder"])
         return None, [msg]
@@ -1180,7 +1181,7 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
             return "adopt", []
         if res == "no":                              # 没有保活了、有几个、不是借用期间起来的：就是对方的，不动
             return None, []
-        msg = f"{label} 卡上的保活是借用期间起来的，{note}：没登记成看板的保活，{s['holder']} 的实验上来时没人替这人停它，请核对"
+        msg = f"{label} 保活未接管：借用期间起的保活未登记成看板保活（{note}），{s['holder']} 跑实验时不会自动停，需核对"
         _event("guard_fail", s["id"], msg, t, s["holder"])
         return None, [msg]
     if act in ("start", "repair"):
@@ -1229,12 +1230,12 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
             why = f"停掉了{'自行开启的' if manual else ''}空转保活，新的没开起来：{note}"
             st["guard_gap"] = {"t": round(t), "msg": why, "container": (st.get("sample") or {}).get("started")}
             st["guard_fail"] = {"t": round(t), "msg": why}
-            msg = f"保活守护在 {label} 上{why}"
+            msg = f"{label} 保活中断：{why}"
             _event("guard_fail", s["id"], msg + "（下次探测直接再开）", t, s["holder"])
             return "fail", [msg]
         first = "guard_fail" not in st
         st["guard_fail"] = {"t": round(t), "msg": note}
-        msg = f"保活守护没能给 {label} {'重开' if repair else '开'}保活：{note}"
+        msg = f"{label} {'重开' if repair else '开'}保活失败：{note}"
         _event("guard_fail", s["id"], msg + f"（{GUARD_RETRY_S // 60} 分钟后再试）", t, s["holder"])
         return "fail", [msg] if first else []
     if g.get("act") == "yield":
@@ -1419,13 +1420,13 @@ def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]]
     ends = [(sts.get(s["id"]) or {}, lease_end(sts.get(s["id"]) or {}, cfg)) for s in srv]
     out = []
     for grp in lease_due(ends, t, MERGE_S):
-        msg = "组内服务器租期将到：" + "、".join(f"{srv[i]['holder']} 约剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])}）" for i in grp)
+        msg = "租期将到：" + "、".join(f"{srv[i]['holder']} 剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])}）" for i in grp)
         for i in grp:
             _event("lease", srv[i]["id"], msg, t, srv[i]["holder"])
             if per_user is not None:
                 accts = holder_notify_accounts(srv[i])
                 if accts:
-                    hmsg = f"{srv[i]['holder']}（{srv[i]['id']}）租期约剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])} 到期），请及时联系管理员续租"
+                    hmsg = f"{srv[i]['holder']}（{srv[i]['id']}）租期将到：剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])} 到期），联系管理员续租"
                     for acct in accts:
                         per_user.setdefault(acct, []).append(hmsg)
         out.append(msg)
@@ -1442,11 +1443,13 @@ def _save_state(sts: dict) -> None:
 
 
 def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: str | None = None, ssh_fn=None, busy=(),
-         *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
+         *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
+         suppress_up: bool = False) -> list[str]:
     """看板每分钟调一次：最多探一台（到期最久的；刚连不上的隔一分钟再试，确认掉线后回到正常间隔），探完按保活守护开保活或让出，
     再看租期提醒。返回要弹的通知（保持 list[str] 兼容）；groups / per_user 给了时同步按类别（host_lease / fleet_ops）与持有人定向拆分（#489）。
     force：立即探这一台（页面上点的）。busy：正在做平台操作的服务器（fleetops.busy()，调用方给）：不探（停机那几分钟不算掉线），
     守护也不动它。fetch_fn、ssh_fn：测试替换用（只换了 fetch_fn 时不动手）。
+    suppress_up：仅抑制当前被探主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），绝不影响其他主机的租期提醒或保活守护异常推送（#808）。
     这台看板服务是备用（服务租约，#163）时什么都不做：看板线程、命令行 labmon fleet probe、平台操作后的探测都经这里。"""
     if not LS.primary():
         return []
@@ -1458,11 +1461,13 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
     with open(state_dir() / "lock", "w") as lk:      # 看板线程与命令行 labmon fleet probe 不同时改状态
         fcntl.flock(lk, fcntl.LOCK_EX)
         return _tick(time.time() if t is None else t, fetch_fn or fetch, cfg, force, probe, fetch_fn is None,
-                     ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user)
+                     ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user,
+                     suppress_up=suppress_up)
 
 
 def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
-          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
+          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
+          suppress_up: bool = False) -> list[str]:
     sts = _load_state()
     for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
         acc = sts.pop(k).get("acc")                  # 清单里删掉的服务器（关机删登记、换了 id）：探测状态丢掉，
@@ -1493,7 +1498,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
         raw, err = fetch_fn(pick, scan) if scan else fetch_fn(pick)
         if raw is not None or not lan or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
             st = sts.setdefault(pick["id"], {})
-            _emit_link(pick, record(pick, raw, err, cfg, st, t))
+            _emit_link(pick, record(pick, raw, err, cfg, st, t, suppress_up=suppress_up))
             if ssh_fn and raw is not None:
                 act, more = guard_act(pick, st, cfg, t, pick["id"] in busy, ssh_fn)
                 if more:
@@ -1502,7 +1507,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
                         groups.setdefault("fleet_ops", []).extend(more)
                 if act in ("start", "already", "adopt"):   # 已确认保活占 GPU、登记了：再探一次，页面马上看到
                     raw, err = fetch_fn(pick)
-                    _emit_link(pick, record(pick, raw, err, cfg, st, t + 1))
+                    _emit_link(pick, record(pick, raw, err, cfg, st, t + 1, suppress_up=suppress_up))
     lmsgs = lease_notices(cfg, sts, t, per_user=per_user)
     if lmsgs:
         out.extend(lmsgs)

@@ -127,13 +127,13 @@ class AlertKeysUnificationTest(unittest.TestCase):
         self.assertEqual(len(notices), 2)
         ag_msg = next(m for m in notices if "Mac 本机" in m)
         ssh_msg = next(m for m in notices if "外接 SSH 机" in m)
-        self.assertIn("未收到 Agent 心跳", ag_msg)
+        self.assertIn("Agent 心跳超时", ag_msg)
         self.assertIn("labmon-agent", ag_msg)
         self.assertNotIn("裸 ssh", ag_msg)
-        self.assertIn("SSH 连接失败", ssh_msg)
+        self.assertIn("SSH 连不上", ssh_msg)
         self.assertEqual(entries[0]["health"]["state"], "down")
-        self.assertIn("出站 Agent 心跳超时", entries[0]["health"]["why"])
-        self.assertIn("SSH 连接失败", entries[1]["health"]["why"])
+        self.assertIn("Agent 心跳超时", entries[0]["health"]["why"])
+        self.assertIn("SSH 连不上", entries[1]["health"]["why"])
 
     def test_host_down_distinguishes_permanent_vs_ephemeral_in_push_no_work_and_lan_off(self):
         """常驻 host_down(to='user') 与推模式 host_down(to='both') 在 push_owner / alert_msgs / _no_work / lan_off 中严格区分。"""

@@ -29,7 +29,8 @@ BODY_MAX = 2400
 MORE = "…（详见看板）"
 # 加密推送的外层正文（#702）：只有手机上 Bark 的通知扩展没解开（被系统杀掉、崩溃、超时）时才显示，不含内容；
 # 不带它时 bark-server 填的是 Empty Message，看着像空推送
-SEALED = "有新通知，手机没解开加密内容，详见看板"
+SEALED = "有新通知（手机未解开加密内容），打开看板查看"
+TITLE_MAX = 36
 # 推送事件类别唯一实现（#352、#370）：按真实存在的 service.notify / 主动推送调用点归类，(id, 名称, 说明, 仅管理员可见)
 EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
     ("project_alert", "项目异常与告警", "项目任务、磁盘、等待会话等给用户的告警", False),
@@ -530,6 +531,21 @@ def body(msg) -> str:
         if n > room:
             break
     return s[:cut].rstrip() + MORE
+
+
+def split_notice(msg: str, default_title: str = "labmon") -> tuple[str, str]:
+    """把一条通知拆成 (锁屏标题, 正文)（#808，唯一实现）：
+    仅按首个中文全角冒号「：」拆分（不拆 ASCII 冒号，避免误切时刻与 URL）；
+    前半段单行且长度在 1..TITLE_MAX、后半段非空时作为标题与正文，否则回退 (default_title, 正文)。"""
+    s = body(msg)
+    if not s:
+        return default_title, ""
+    if "：" in s:
+        head, _, tail = s.partition("：")
+        head, tail = head.strip(), tail.strip()
+        if 1 <= len(head) <= TITLE_MAX and "\n" not in head and tail:
+            return head, tail
+    return default_title, s
 
 
 def one(conf: dict, msg: str, title: str = "labmon") -> None:

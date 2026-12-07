@@ -567,14 +567,14 @@ def _alerts(v: dict, t: float, per_user: dict[str, list[str]] | None = None) -> 
     df, free = v["df"], v["df"]["free"]
     cur = {}
     if free < v["warn_gb"] * GIB:
-        cur["low"] = (f"共享盘只剩 {free / GIB:.0f} GiB（低于 {v['warn_gb']} GiB）", True)
+        cur["low"] = (f"共享盘告急：只剩 {free / GIB:.0f} GiB（低于 {v['warn_gb']} GiB）", True)
     if v["eta"] is not None and v["eta"] < v["soon_days"] and free < SOON_FREE * df["total"]:
-        cur["soon"] = (f"共享盘按近 24 小时的速度约 {v['eta']} 天后满（剩 {free / GIB:.0f} GiB）", True)
+        cur["soon"] = (f"共享盘将满：按近 24 小时速度约 {v['eta']} 天占满（剩 {free / GIB:.0f} GiB）", True)
     for o in v["owners"]:
         if _burst(o["d24"], v):
-            cur["burst:" + o["name"]] = (f"{o['name']} 近 24 小时共享盘 +{o['d24'] / GIB:.0f} GiB，按这个速度约 {free / o['d24']:.1f} 天占满剩余的 {free / GIB:.0f} GiB", True)
+            cur["burst:" + o["name"]] = (f"{o['name']} 共享盘暴涨：近 24 小时 +{o['d24'] / GIB:.0f} GiB，约 {free / o['d24']:.1f} 天占满剩余 {free / GIB:.0f} GiB", True)
         if o["over"]:
-            cur["over:" + o["name"]] = (f"{o['name']} 在共享盘上占 {o['b'] / GIB:.0f} GiB，超过提醒线 {o['limit']:g} GiB", False)
+            cur["over:" + o["name"]] = (f"{o['name']} 共享盘超线：已占 {o['b'] / GIB:.0f} GiB（提醒线 {o['limit']:g} GiB）", False)
     st = load_json(_f("state.json"), {})
     was = set(st.get("alerts") or [])
     evs = [{"kind": "disk", "who": k.split(":", 1)[1] if ":" in k else None, "msg": m} for k, (m, _) in cur.items() if k not in was]

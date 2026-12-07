@@ -1096,7 +1096,7 @@ class GuardTest(unittest.TestCase):
         self.reply = "fail 保活没起来"
         for k in range(7):
             msgs = self.tick(T0 + k * 600)
-        self.assertEqual(msgs, ["保活守护没能给 BB（b） 开保活：保活没起来"])
+        self.assertEqual(msgs, ["BB（b） 开保活失败：保活没起来"])
         g = self.guard(T0 + 4200)
         self.assertEqual((g["status"], g["at"]), ("fail", T0 + 3600 + F.GUARD_RETRY_S))
         self.assertEqual(self.tick(T0 + 4200), [])                                            # 隔 30 分钟才再试
@@ -1170,7 +1170,7 @@ class GuardTest(unittest.TestCase):
         self.raw, self.reply = self.manual(), "unmanaged 配置的保活脚本无法确认归属"
         self.tick(T0)
         msg, = self.tick(T0 + 600)
-        self.assertIn("自行开启的保活持续空转", msg)
+        self.assertIn("自开保活持续空转", msg)
         self.assertEqual(self.guard(T0 + 600)["fail"]["msg"], msg)
         for k in range(2, 5):
             self.assertEqual(self.tick(T0 + k * 600), [])
@@ -1415,7 +1415,7 @@ class GuardTest(unittest.TestCase):
         self.reply = "unsure ka.sh 的事件日志里没有 labmon-worker:b 拉起它的记录"
         out = self.tick(T0 + 600)
         self.assertEqual(len(self.remote), 2)
-        self.assertTrue(any("没登记成看板的保活" in m and "BB 的实验上来时没人替这人停它" in m for m in out), out)
+        self.assertTrue(any("未登记成看板保活" in m and "BB 跑实验时不会自动停" in m for m in out), out)
         self.assertEqual([e["kind"] for e in records(cat="keepalive")], ["guard_fail"])
         self.assertEqual(self.tick(T0 + 1200), [])
         self.assertEqual(len(self.remote), 2)

@@ -249,7 +249,7 @@ class DomainIsolationTest(unittest.TestCase):
         msgs = O.health([e], other_cfg, t0)
         self.assertEqual(e["lease_end"], end_abs)
         self.assertEqual(len(msgs), 1)
-        self.assertIn("外平台手动续租", msgs[0])
+        self.assertIn("去外平台续租", msgs[0])
         self.assertNotIn("预备续租", msgs[0])
         # 同一期进入 6 小时档再提醒一次，之后不重复提醒
         msgs_6h = O.health([e], other_cfg, end_abs - 3 * 3600)
@@ -309,7 +309,7 @@ class DomainIsolationTest(unittest.TestCase):
         # 管理员全局通知只有纯外租机 1 条（不含 s_pool / s_bor），且文案正确含「外平台」
         self.assertEqual(len(msgs), 1, msgs)
         self.assertIn("纯外租机", msgs[0])
-        self.assertIn("外平台手动续租", msgs[0])
+        self.assertIn("去外平台续租", msgs[0])
         # s_pool 与 s_bor 的 lease_end 照常填入快照，但 per_host 不带租期提醒
         self.assertIsNotNone(e_pool.get("lease_end"))
         self.assertIsNotNone(e_bor.get("lease_end"))

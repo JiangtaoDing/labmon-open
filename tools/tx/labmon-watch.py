@@ -75,7 +75,7 @@ def step(st: dict, h: dict | None, now: float) -> tuple[dict, str | None]:
     if kind is None:
         if st.get("alerted"):
             took = now - (st.get("since") or now)
-            return {**st, "pending": "ok"}, f"已恢复：前后约 {_dur(took)}（{WHAT.get(st.get('bad'), st.get('bad'))}）"
+            return {**st, "pending": "ok"}, f"已恢复：历时约 {_dur(took)}（{WHAT.get(st.get('bad'), st.get('bad'))}）"
         return {**st, "bad": None, "since": None, "alerted": False, "pending": None}, None
     if not st.get("bad"):
         st["bad"], st["since"] = kind, since
@@ -88,7 +88,7 @@ def step(st: dict, h: dict | None, now: float) -> tuple[dict, str | None]:
     if now - start < AFTER_S:
         return st, None
     st["pending"] = "bad"
-    return st, f"{WHAT[st['bad']]}：从 {time.strftime('%m-%d %H:%M', time.localtime(st['since']))} 起，已 {_dur(now - st['since'])}"
+    return st, f"{WHAT[st['bad']]}：{time.strftime('%m-%d %H:%M', time.localtime(st['since']))} 起，已 {_dur(now - st['since'])}"
 
 
 def commit(st: dict) -> dict:

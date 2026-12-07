@@ -83,11 +83,12 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
         return None
     if os.environ.get("LABMON_NO_NOTIFY"):
         return None
-    kept = [b for b in map(P.body, msgs) if b]
-    if len(kept) < len(msgs):
+    cleaned = [P.body(m) for m in msgs]
+    blank = sum(1 for b in cleaned if not b)
+    if blank:
         f = sys._getframe(1)
-        log(f"空推送没发（{cat or '未分类'}，{len(msgs) - len(kept)} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
-    msgs = kept
+        log(f"空推送没发（{cat or '未分类'}，{blank} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
+    msgs = list(dict.fromkeys(b for b in cleaned if b))
     if not msgs:
         return None
     confs = []
@@ -122,7 +123,9 @@ def _popup(msgs: list[str]) -> None:
     if os.uname().sysname != "Darwin":
         return
     for m in msgs:
-        script = f'display notification {json.dumps(m, ensure_ascii=False)} with title "labmon" sound name "Glass"'
+        title, content = P.split_notice(m)
+        script = (f"display notification {json.dumps(content, ensure_ascii=False)} "
+                  f"with title {json.dumps(title, ensure_ascii=False)} sound name \"Glass\"")
         subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
 
 
@@ -148,9 +151,10 @@ def _push_all(targets: list[tuple[str, dict]], msgs: list[str], cat: str | None 
     """推送线程：逐个目标（账号, 配置）逐条推，不重试；成功、失败各记一行服务日志（类别、账号、正文开头，不带密钥，#702）。"""
     for name, conf in targets:
         for m in msgs:
+            title, content = P.split_notice(m)
             what = f"{P.KINDS[conf['push']]}，{cat or '未分类'}，{name}"
             try:
-                P.one(conf, m)
+                P.one(conf, content, title=title)
             except P.ERRORS as e:
                 error = P.personal_error(e) if conf.get("personal") else P.err(e)
                 log(f"推送失败（{what}）：{error}；消息：{m[:80]}")
@@ -330,7 +334,7 @@ def user_push_test(name: str) -> str:
     if not c:
         raise ConfigError("还没填推送：先在上面填好、保存")
     try:
-        P.one(c, f"labmon 试推：收到这条说明推送配好了（{fmt_time(time.time(), sec=True)}）")
+        P.one(c, f"手机推送已连通（{fmt_time(time.time(), sec=True)}）", title="labmon 试推")
     except P.ERRORS as e:
         raise ConfigError(f"没发出去：{P.personal_error(e)}") from None
     return f"已推到 {P.target(c)}，看手机有没有收到"
@@ -368,11 +372,12 @@ def notify_test(text: str | None = None, user: str | None = None) -> int:
         return 1
     if path.stat().st_mode & 0o077:
         print(f"[labmon] {path} 别人也能读，里面有推送密钥：chmod 600 {path}")
-    msg = text or f"labmon 试推：收到这条说明手机推送配好了（{fmt_time(time.time(), sec=True)}）"
+    msg = text or f"labmon 试推：手机推送已连通（{fmt_time(time.time(), sec=True)}）"
+    title, content = P.split_notice(msg)
     _popup([msg])
     print(f"[labmon] 推给 {target_user}（{P.target(conf)}）")
     try:
-        P.one(conf, msg)
+        P.one(conf, content, title=title)
     except P.ERRORS as e:
         print(f"[labmon] 没发出去：{P.err(e)}", file=sys.stderr)
         return 1

@@ -246,16 +246,16 @@ class BorrowTest(Base):
         e["status"]["guest"]["away"] = {"until": round(away), "end": round(t), "why": "卡 0 上有了对方的 GPU 进程"}
         self.keeps.clear()
         msgs, wake = B.check([e], t, ovr=self.ovr)
-        self.assertTrue(any("说好" in m and "前不用，现在回来了（卡 0 上有了对方的 GPU 进程）" in m and "恢复按预留借卡" in m for m in msgs))
+        self.assertTrue(any("提前回来：卡 0 上有了对方的 GPU 进程" in m and "恢复按预留借卡" in m for m in msgs))
         self.assertFalse(any("要不要现在还" in m for m in msgs))              # #646：不提示提前归还
-        self.assertEqual(len(msgs), 1, msgs)                                  # 同一件事一条：不再另说“用得比预留多”
+        self.assertEqual(len(msgs), 1, msgs)                                  # 同一件事一条：不再另说“超出预留”
         self.assertNotIn("borrow_away", self.server())
         self.assertNotIn("away", self.keeps[-1])
         self.assertIn(f"borrow_back:{SID}:{self.ep()}:away:{round(t)}", [w["key"] for w in wake])   # 带这一次借用与作废的时刻（#129）
         self.assertFalse(e["borrow"].get("away"))
         e["status"]["guest"].update(back=[], away=None)                       # 看板重下了不带 away 的指令；对方在预留以内（back 为空）
         msgs, wake = B.check([e], t + 60, ovr=self.ovr)
-        self.assertFalse(any("现在回来了" in m for m in msgs))               # 清掉以后不再说
+        self.assertFalse(any("提前回来" in m for m in msgs))                  # 清掉以后不再说
         self.assertIn(f"borrow_back:{SID}:{self.ep()}:away:{round(t)}", [w["key"] for w in wake])  # wait 一小时内照样报（back 为空也报）
         _, wake = B.check([e], t + 3700, ovr=self.ovr)
         self.assertFalse(any(":away:" in w["key"] for w in wake))
@@ -367,9 +367,9 @@ class BorrowTest(Base):
         say = lambda t: B.check([self.host_entry()], t, finish_fn=lambda *a, **k: "已还", ovr=self.ovr)[0]   # 到点没任务在跑就归还：换成假的（#60：以前真连 ssh）
         self.assertEqual(say(until - B.DUE_WARN_S - 60), [])
         soon = say(until - B.DUE_WARN_S)
-        self.assertTrue(any(f"约定 {K.fmt_time(until)} 还给 BOB" in m and "还有 2.0 小时" in m for m in soon), soon)
-        self.assertFalse(any("到了约定时间" in m for m in say(until - 60)))
-        self.assertTrue(any(f"到了约定时间（{K.fmt_time(until)}）" in m for m in say(until)))
+        self.assertTrue(any(f"{K.fmt_time(until)} 还给 BOB" in m and "剩 2.0 小时" in m for m in soon), soon)
+        self.assertFalse(any("借用到期：" in m for m in say(until - 60)))
+        self.assertTrue(any(f"借用到期：{K.fmt_time(until)}" in m for m in say(until)))
 
     def test_past_until_refused(self):
         """已经过去的约定时间：借来用、改约定、换给自己的约定都拒绝，主机清单不动（Issue #9）。"""
@@ -434,13 +434,13 @@ class BorrowTest(Base):
         self.calls.clear()
         msgs, wake = B.check([e], t, finish_fn=fin, ovr=self.ovr)
         self.assertEqual(self.calls, [])                                      # 指令齐了：不再下
-        self.assertTrue(any("约定" in m and "还有" in m for m in msgs))      # 提前 2 小时内提醒
+        self.assertTrue(any("借用将到期" in m and "剩 " in m for m in msgs))  # 提前 2 小时内提醒
         self.assertEqual([w["key"] for w in wake], [f"borrow:{SID}:{self.ep()}"])
         self.assertEqual(wake[0]["projects"], ["a1"])
         self.assertIn("4 张 A6000", wake[0]["msg"])
         msgs, wake = B.check([self.host_entry(running=[("x1", 5)], overrides=ov)], cut + 1, finish_fn=fin, ovr=self.ovr)
         self.assertIn(("add", "drain", SID, None, None), self.calls)        # 到点：不再放新任务，不停正在跑的
-        self.assertTrue(any("到了约定时间" in m and "x1 跑完就还" in m for m in msgs))
+        self.assertTrue(any("借用到期" in m and "x1 跑完就还" in m for m in msgs))
         self.assertEqual(done, [])
         self.assertTrue(any(w["key"].startswith(f"host_expiring:{SID}:{self.ep()}:") for w in wake))
         msgs, _ = B.check([self.host_entry(running=[("hold_x", 9)], overrides=ov)], cut + 60, finish_fn=fin, ovr=self.ovr)
@@ -476,14 +476,14 @@ class BorrowTest(Base):
         self.assertEqual(B.late_jobs(entry([ov[0]])["status"]), [])                                                       # 没有约定归还
         e = entry(ov)
         msgs, _ = B.check([e], t, finish_fn=lambda *a, **k: "已还", ovr=self.ovr)
-        self.assertTrue(any("还有" in m and "排着的 4 个任务在约定前跑不完" in m and "a1 的 jobs/p1f.txt 4 个" in m for m in msgs), msgs)
+        self.assertTrue(any("剩 " in m and "排着的 4 个任务在约定前跑不完" in m and "a1 的 jobs/p1f.txt 4 个" in m for m in msgs), msgs)
         self.assertEqual(e["borrow"]["late"], late)
         self.assertEqual((e["borrow"]["late_do"], e["borrow"]["late_say"]), (B.late_do("约定"), B.late_do("约定", user=True)))
         msgs, wake = B.check([entry(ov)], cut + 1, finish_fn=lambda *a, **k: "已还", ovr=self.ovr)
-        self.assertTrue(any("到了约定时间" in m and "排着的 4 个任务" in m for m in msgs), msgs)
+        self.assertTrue(any("借用到期" in m and "排着的 4 个任务" in m for m in msgs), msgs)
         # 弹给用户的提醒写人话（late_say），给会话的 wake 写操作（late_do），#142
         self.assertFalse([m for m in msgs if "labmon worker add" in m], msgs)
-        self.assertTrue(any(m.endswith(B.late_do("约定", user=True)) for m in msgs if "到了约定时间" in m), msgs)
+        self.assertTrue(any(m.endswith(B.late_do("约定", user=True)) for m in msgs if "借用到期" in m), msgs)
         due = next(w["msg"] for w in wake if w["key"].startswith(f"host_expiring:{SID}:{self.ep()}:"))
         self.assertIn("给已有清单追加行也不要", due)
         self.assertIn("排着的 4 个任务在约定前跑不完", due)
@@ -605,14 +605,14 @@ class BorrowTest(Base):
         back = ["卡 0：对方用 5.0 GiB 显存，预留 2"]
         self.calls.clear()
         msgs, wake = B.check([self.host_entry(running=[("x1", 5)], back=back, overrides=ov)], t, ovr=self.ovr)
-        self.assertTrue(any("用得比预留多（卡 0" in m and "这部分不再放新任务" in m and "正在跑的照常跑完" in m for m in msgs))
+        self.assertTrue(any("超出预留：卡 0" in m and "这部分停放新任务" in m and "在跑任务照常跑完" in m for m in msgs))
         self.assertIn(f"borrow_back:{SID}:{self.ep()}", [w["key"] for w in wake])
         msgs, _ = B.check([self.host_entry(running=[("x1", 5)], back=back, overrides=ov)], t + 60, ovr=self.ovr)
-        self.assertFalse(any("用得比预留多" in m for m in msgs))             # 同一段只提醒一次
+        self.assertFalse(any("超出预留" in m for m in msgs))                  # 同一段只提醒一次
         self.assertEqual(self.calls, [])                                      # 预留没变：不重下指令
 
     def test_check_back_no_early_return(self):
-        """#646：对方回来用时不再提示提前归还（“可以还了”“商量要不要现在还”），只说这部分不再放新任务；
+        """#646：对方回来用时不再提示提前归还（“可以还了”“商量要不要现在还”），只说这部分停放新任务；
         我们在这台既没有任务在跑也没有排队时只进记录、不推给用户，wait 照报。"""
         t = time.time()
         self.begin(until=t + 86400)
@@ -622,14 +622,14 @@ class BorrowTest(Base):
         self.assertEqual(msgs, [])                                            # 闲着：不推
         evs = [r for r in records() if r["kind"] == "borrow_back"]
         self.assertEqual(len(evs), 1)
-        self.assertIn("这部分不再放新任务", evs[0]["msg"])
+        self.assertIn("这部分停放新任务", evs[0]["msg"])
         self.assertIn(f"borrow_back:{SID}:{self.ep()}", [w["key"] for w in wake])
         for m in [r["msg"] for r in records()] + [w["msg"] for w in wake]:
             self.assertNotIn("可以还了", m)
             self.assertNotIn("要不要现在还", m)
 
     def test_check_tight_once(self):
-        """快撞上限：提醒一次，说正在跑的照常跑完、要停和对方商量。"""
+        """资源逼近上限：提醒一次，说在跑照常跑完、要停和对方商量。"""
         t = time.time()
         self.begin(until=t + 86400)
         ov = [{"kind": "guest", "target": None, "keep": self.KEEP}, {"kind": "deadline", "target": "borrow", "at": K.parse_time(self.server()["borrow_until"])}]
@@ -637,9 +637,9 @@ class BorrowTest(Base):
                          status=fake_status(running=[running_job("x1", "a1", pid=5)], guest={"back": ["卡 0"], "tight": "卡 0：对方用 30 GiB，这张卡只剩 500 MB"},
                                             overrides=ov))
         msgs, _ = B.check([e()], t, ovr=self.ovr)
-        self.assertTrue(any("快撞上限" in m and "x1" in m and "照常跑完" in m and "现在停" in m for m in msgs))
+        self.assertTrue(any("资源逼近上限" in m and "x1" in m and "照常跑完" in m and "现在停" in m for m in msgs))
         msgs, _ = B.check([e()], t + 60, ovr=self.ovr)
-        self.assertFalse(any("快撞上限" in m for m in msgs))
+        self.assertFalse(any("资源逼近上限" in m for m in msgs))
 
     def test_back_notify_throttle_and_tiering(self):
         """#331：对方来用分级推送与按类别冷却节流——
@@ -673,7 +673,7 @@ class BorrowTest(Base):
 
         # 2. 对方新启 GPU 进程（升级为 gpu 类别）：即使在 cpu_ram 冷却窗内，仍立即高优推送用户
         msgs, _ = B.check([make_e(back=["卡 0：对方用 5.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 180, ovr=self.ovr)
-        self.assertTrue(any("用得比预留多（卡 0" in m for m in msgs), msgs)
+        self.assertTrue(any("超出预留：卡 0" in m for m in msgs), msgs)
         # GPU 短暂消失再出现：在 BACK_NOTIFY_COOL_S 内不再重复推送（消除秒级时间戳绕过去重）
         B.check([make_e(back=(), back_kinds=[])], t + 240, ovr=self.ovr)
         msgs, _ = B.check([make_e(back=["卡 0：对方用 5.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 300, ovr=self.ovr)
@@ -681,11 +681,11 @@ class BorrowTest(Base):
         # 超过 BACK_NOTIFY_COOL_S 后再次触发：允许再次高优推送
         B.check([make_e(back=(), back_kinds=[])], t + 180 + B.BACK_NOTIFY_COOL_S - 10, ovr=self.ovr)
         msgs, _ = B.check([make_e(back=["卡 0：对方用 6.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 180 + B.BACK_NOTIFY_COOL_S + 10, ovr=self.ovr)
-        self.assertTrue(any("用得比预留多（卡 0" in m for m in msgs), msgs)
+        self.assertTrue(any("超出预留：卡 0" in m for m in msgs), msgs)
 
         # 3. tight 同样按类别冷却去重：短暂恢复再触发不轰炸
         msgs, _ = B.check([make_e(tight="卡 0：只剩 500 MB")], t + 400, ovr=self.ovr)
-        self.assertTrue(any("快撞上限" in m for m in msgs), msgs)
+        self.assertTrue(any("资源逼近上限" in m for m in msgs), msgs)
         B.check([make_e(tight=None)], t + 460, ovr=self.ovr)
         msgs, _ = B.check([make_e(tight="卡 0：只剩 400 MB")], t + 520, ovr=self.ovr)
         self.assertEqual(msgs, [])

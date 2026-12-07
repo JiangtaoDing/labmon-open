@@ -346,7 +346,7 @@ class AutoRenewTest(unittest.TestCase):
         def boom(*a, **kw):
             raise P.PlatformError("模拟平台拒绝")
         msgs = FO.auto_renew_tick(cfg, hosts=[], t=now + 240, start_fn=boom)
-        self.assertTrue(any("熔断" in m for m in msgs))
+        self.assertTrue(any("不再重试" in m for m in msgs))
         called.clear()
         FO.auto_renew_tick(cfg, hosts=[], t=now + 360, start_fn=lambda *a, **kw: called.append((a, kw)))
         self.assertEqual(called, [])
@@ -365,7 +365,7 @@ class AutoRenewTest(unittest.TestCase):
         sent_to = []
         msgs = FO.auto_renew_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
         self.assertEqual(len(msgs), 1)
-        self.assertIn("高优预警", msgs[0])
+        self.assertIn("即将强续", msgs[0])
         self.assertTrue(any(to == ["aa_user"] for _, to in sent_to))
         # 同一期号不重复发 60 分钟预警
         self.assertEqual(FO.auto_renew_tick(cfg, hosts=[], t=now + 60), [])
@@ -383,7 +383,7 @@ class AutoRenewTest(unittest.TestCase):
         msgs = FO.auto_renew_tick(cfg, hosts=[], t=end1 - 20 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
         self.assertEqual(called, [])
         self.assertEqual(len(msgs), 1)
-        self.assertIn("紧急", msgs[0])
+        self.assertIn("强续受阻", msgs[0])
         self.assertIn("登录已失效", msgs[0])
 
         # 恢复登录态 → 触发临期强续保卡（ack=["a"] + auto_force_renew 审计）
@@ -489,15 +489,15 @@ class AutoRenewTest(unittest.TestCase):
         def fail_gentle(*a, **kw):
             raise P.PlatformError("现场复核发现新任务，安全中止")
         msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=fail_gentle)
-        self.assertTrue(any("熔断" in m for m in msgs1))
+        self.assertTrue(any("不再重试" in m for m in msgs1))
         called = []
         FO.auto_renew_tick(cfg, hosts=[], t=now + 600, start_fn=lambda *a, **kw: called.append((a, kw)))
         self.assertEqual(called, [])
 
-        # 2. 进入到期前 45 分钟 → 60 分钟高优预警仍正常发出（不被 gentle 失败吞掉）
+        # 2. 进入到期前 45 分钟 → 60 分钟前哨预警仍正常发出（不被 gentle 失败吞掉）
         msgs2 = FO.auto_renew_tick(cfg, hosts=[], t=end - 45 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
         self.assertEqual(len(msgs2), 1)
-        self.assertIn("高优预警", msgs2[0])
+        self.assertIn("即将强续", msgs2[0])
         self.assertEqual(called, [])
 
         # 3. 进入到期前 20 分钟 → 30 分钟临期强续保卡仍正常触发，且若失败则 force 段熔断不再重试
@@ -510,7 +510,7 @@ class AutoRenewTest(unittest.TestCase):
         self.assertEqual(len(force_calls), 1)
         self.assertEqual(force_calls[0]["auto_mode"], "force")
         self.assertEqual(force_calls[0]["ack"], ["a"])
-        self.assertTrue(any("熔断" in m for m in msgs3))
+        self.assertTrue(any("不再重试" in m for m in msgs3))
         # 再次 tick：force 段已熔断，绝不重试
         force_calls.clear()
         FO.auto_renew_tick(cfg, hosts=[], t=end - 15 * 60, start_fn=fail_force)
@@ -691,7 +691,7 @@ class AutoRenewTest(unittest.TestCase):
         called = []
         msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append(kw))
         self.assertEqual(len(msgs1), 1)
-        self.assertIn("高优预警", msgs1[0])
+        self.assertIn("即将强续", msgs1[0])
         self.assertEqual(called, [])
 
         # 2. 5 分钟后（剩 40 分钟，仍在预警窗内）任务结束变空闲 → 立刻触发温和自动续租
@@ -708,7 +708,7 @@ class AutoRenewTest(unittest.TestCase):
         called.clear()
         msgs3 = FO.auto_renew_tick(cfg, hosts=[], t=now + 6 * 60, start_fn=lambda *a, **kw: called.append(kw))
         self.assertEqual(len(msgs3), 1)
-        self.assertIn("高优预警", msgs3[0])
+        self.assertIn("即将强续", msgs3[0])
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0]["ids"], ["b"])
         self.assertEqual(called[0]["auto_mode"], "gentle")
@@ -746,7 +746,7 @@ class AutoRenewTest(unittest.TestCase):
             # 只有未入池普通持有人 cc_user 收到定向推送；已入池 aa_user 不打扰，管理员持有人 boss 不重推
             self.assertEqual([to for _, to in sent_to], [["cc_user"]])
             # 普通成员文案不含管理员专有操作提示（「请在看板标为「本期不续」」），改为联系管理员
-            self.assertIn("请联系管理员处理", sent_to[0][0][0])
+            self.assertIn("联系管理员", sent_to[0][0][0])
             self.assertNotIn("本期不续", sent_to[0][0][0])
             self.assertTrue(any("本期不续" in m for m in msgs))
 

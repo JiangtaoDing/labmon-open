@@ -262,27 +262,27 @@ def judge(st: dict, t: float) -> dict[str, str]:
         out["updates"] = (f"{who} 有 {len(u['list'])} 个 Windows 更新没装" + (f"（安全更新 {ns} 个）" if ns else "")
                           + f"，最久的已挂 {fmt_dur(max(a for _, a in hot))}：找个空档手动装，装完按提示重启")
     if "reboot" in s and t - s["reboot"] > LIM["reboot_s"]:
-        out["reboot"] = f"{who} 装完更新等重启已 {fmt_dur(t - s['reboot'])}：找个空档重启（重启后看板服务自己起来）"
+        out["reboot"] = f"{who} 等待重启：装完更新已等 {fmt_dur(t - s['reboot'])}，找空档重启（服务会自启）"
     if w.get("boot") and t - w["boot"] > LIM["uptime_d"] * 86400:
-        out["uptime"] = f"{who} 已连续开机 {fmt_dur(t - w['boot'])}：找个空档装更新、重启一次"
+        out["uptime"] = f"{who} 连续开机过久：已开机 {fmt_dur(t - w['boot'])}，找空档装更新并重启"
     p = w.get("pause_until")
     if p and t < p <= t + LIM["pause_s"]:
-        out["pause"] = (f"{who} 的“暂停更新” {fmt_time(p)} 到期（还剩 {fmt_dur(p - t)}）：到期后 Windows 会自动装更新并在夜里重启，"
-                        "先把更新改成通知后手动装，或再延长暂停")
+        out["pause"] = (f"{who} 暂停更新将到期：{fmt_time(p)} 到期（剩 {fmt_dur(p - t)}），"
+                        "到期后夜里会自动重启，改手动或延长暂停")
     if "win_mem" in s and t - s["win_mem"] >= LIM["low_s"]:
-        out["win_mem"] = f"{who} 的 Windows 可用内存只剩 {_gib(w['free_mb'])}（已持续 {fmt_dur(t - s['win_mem'])}）：看看谁占的"
+        out["win_mem"] = f"{who} Windows 内存不足：仅剩 {_gib(w['free_mb'])}（持续 {fmt_dur(t - s['win_mem'])}）"
     if "wsl_mem" in s and t - s["wsl_mem"] >= LIM["low_s"]:
-        out["wsl_mem"] = f"{who} 的 WSL 可用内存只剩 {_gib(wl['avail_mb'])} / {_gib(wl['total_mb'])}（已持续 {fmt_dur(t - s['wsl_mem'])}）：看看 WSL 里谁占的"
+        out["wsl_mem"] = f"{who} WSL 内存不足：仅剩 {_gib(wl['avail_mb'])} / {_gib(wl['total_mb'])}（持续 {fmt_dur(t - s['wsl_mem'])}）"
     hits = (st.get("oom") or {}).get("hits") or []
     if hits:
-        out["oom"] = f"{who} 的 WSL 里近 24 小时有 {sum(h[1] for h in hits)} 次 OOM kill（最近一次 {fmt_time(hits[-1][0])}）：内存上限可能给小了"
+        out["oom"] = f"{who} WSL 发生 OOM：近 24 小时 {sum(h[1] for h in hits)} 次（最近 {fmt_time(hits[-1][0])}），内存上限可能偏小"
     if (wl.get("rss_mb") or 0) > LIM["rss_mb"]:
-        out["rss"] = f"看板服务进程占内存 {_gib(wl['rss_mb'])}，像在泄漏：重启服务（systemctl --user restart labmon）"
+        out["rss"] = f"看板进程内存偏高：已占 {_gib(wl['rss_mb'])}，重启服务（systemctl --user restart labmon）"
     if "tunnel" in s and t - s["tunnel"] > LIM["tunnel_s"]:
-        out["tunnel"] = f"到公网入口的隧道（{TUNNEL_UNIT}）已断 {fmt_dur(t - s['tunnel'])}：手机与校外打不开看板"
+        out["tunnel"] = f"公网隧道中断：{TUNNEL_UNIT} 已断 {fmt_dur(t - s['tunnel'])}，校外打不开看板"
     if "win_err" in s and t - s["win_err"] > LIM["err_s"]:
         e = (st.get("err") or {}).get("win") or u.get("err") or "原因不明"
-        out["win_err"] = f"{who} 读不了 Windows 状态已 {fmt_dur(t - s['win_err'])}：{e}"
+        out["win_err"] = f"{who} 状态读取失败：已持续 {fmt_dur(t - s['win_err'])}，{e}"
     return out
 
 

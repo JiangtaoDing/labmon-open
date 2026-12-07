@@ -1425,7 +1425,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             # key 带主机与归还时刻（#129）：搬到别的主机、那台又还掉是新的一件；归还期间不变
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",
                                 f"{left}：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
-                                f"{left}：可在项目的「管理」里换到别的主机，或由实验会话登记到别的主机"))
+                                f"{left}，在项目「管理」换到别的主机"))
     elif lane.get("held") == "deadline" and unfinished and (cut_a := host_cut_alert(q, where, unfinished, lane["waiting"], next(x for x in snap["hosts"] if x["id"] == q["host"]), hcfg[q["host"]])):
         alerts.append(cut_a)
     elif host_ok and unfinished and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused"):
@@ -1874,8 +1874,10 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
                         f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
                         + (f"（{'；'.join(why)}）" if why else ""))
-                page_msg = f"{head}。若任务已卡住或无需继续，请及时停止实例避免空烧 CU"
-                agent_msg = f"{head}。请先检查任务是否卡住或未用到 GPU；若无需继续，请及时执行 labmon colab stop 释放实例（或经看板「停止实例」）止损，避免空烧 CU"
+                page_why = f"，{'；'.join(why)}" if why else ""
+                page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                            f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
+                agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
                 alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
             else:
                 alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
@@ -2033,15 +2035,15 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
             all_local = bool(art_vols) and all(v and not v["persistent"] for _, v in art_vols)
             why = hd.get("error") or "心跳超时"
-            page_msg = f"临时主机 {hd['label']} 失联离线（{why}），中断任务：{names}{art_s}"
+            page_msg = f"{hd['label']} 失联（{why}），中断：{names}{art_s}"
             if all_local:
                 agent_msg = (
-                    f"{page_msg}。产物位于容器本地盘，实例销毁后本地文件将丢失；请先核实旧实例及任务确已停止"
-                    "（必要时执行 labmon colab stop 止损），若实例仍可连上请先拷回本地产物，"
-                    "确认旧实例已离线或无法恢复后再在新实例重跑并将重要产物写入 Google Drive"
+                    f"{page_msg}。产物在容器本地盘，实例销毁会丢失；先核实旧实例及任务已停"
+                    "（必要时 labmon colab stop 止损），还能连就先拷回本地产物，"
+                    "确认离线后再在新实例重跑并将重要产物写入 Google Drive"
                 )
             else:
-                agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
+                agent_msg = f"{page_msg}。确认旧实例离线后，在新 Colab 实例挂载云盘从 ckpt/latest.pt 续跑"
             iid = p.get("instance_id") or "none"
             alerts.append(alert(f"host_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
             continue
@@ -2081,13 +2083,13 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
         art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
         has_local = any(v and not v["persistent"] for _, v in art_vols)
-        head = f"临时主机 {hd['label']} 临近 {max_h_s} 参考释放上限：{'；'.join(reasons)}"
+        head = f"{hd['label']} 临近 {max_h_s} 释放：{'；'.join(reasons)}"
         if has_local:
-            page_msg = f"{head}{art_s}。产物位于容器本地盘，实例销毁即丢失，请尽快同步至 Google Drive 或拷回本机，勿再开新任务"
-            agent_msg = f"{head}{art_s}。产物位于容器本地盘，实例销毁即丢失，请尽快同步至 Google Drive 或拷回本机，勿在该实例再开新任务"
+            page_msg = f"{head}{art_s}。本地盘产物会随销毁丢失，同步到 Drive 或拷回，勿开新任务"
+            agent_msg = f"{head}{art_s}。产物位于容器本地盘，实例销毁即丢失，尽快同步至 Google Drive 或拷回本机，勿在该实例再开新任务"
         else:
-            page_msg = f"{head}。请确认 checkpoint 已同步 Google Drive，勿在该实例继续新开任务并准备新开实例续跑"
-            agent_msg = f"{head}{art_s}。请确认 checkpoint 已原子同步至 Google Drive，勿在该实例再开新任务；如当前任务无法在释放前跑完，请准备新开 Colab 实例挂载云盘续跑"
+            page_msg = f"{head}。确认 checkpoint 已存 Drive，勿开新任务"
+            agent_msg = f"{head}{art_s}。确认 checkpoint 已同步至 Google Drive，勿在该实例再开新任务；跑不完就准备新开 Colab 实例挂载云盘续跑"
         iid = hd.get("instance_id") or p.get("instance_id") or "none"
         alerts.append(alert(f"host_expiring:{hd['id']}:{iid}", "both", agent_msg, page_msg))
     for jid, xs in sorted(EP.duplicate_jobs(cfg["id"], t).items()):
@@ -2102,7 +2104,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         extra = um["active"] - um["online"]
         head = (f"Colab 上有 {um['active']} 台实例在计费，看板只在线 {um['online']} 台：{extra} 台没接上看板"
                 f"（{fmt_time(um['since'])} 起连续同步都多，最近一次 {fmt_time(um['updated'])}），可能卡在接入监控之前空烧额度")
-        page_msg = f"{head}。请让实验会话补挂监控，或用 labmon colab stop 停掉多出的实例止损"
+        page_msg = (f"Colab 多出 {extra} 台未纳管（计费 {um['active']} 台，在线 {um['online']} 台，"
+                    f"{fmt_time(um['since'])} 起），让会话补挂监控或 labmon colab stop 停掉")
         agent_msg = (f"{head}。在本机按各会话（-s）核对是哪台没上报：本会话开的、训练还在跑就用 "
                      f"labmon colab launch -s <会话> attach --pid <PID> [--log <PATH>] 补挂（见 colab.md 步骤 5）；"
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
@@ -2115,7 +2118,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         why = ([f"按当前速率撑不到本项目在跑 Colab 任务的预计结束 {fmt_time(cb['run_end'])}"] if cb["short"] else []) \
             + ([f"余额低于 {EP.COLAB_LOW_CU:g} CU"] if cb["low"] else [])
         head = f"Colab 额度告急：{'；'.join(why)}"
-        page_msg = f"{head}。请充值或停掉不急的实例"
+        page_msg = f"{head}，去充值或停掉不急的实例"
         agent_msg = (f"{head}。数字看 labmon status 的「Colab 额度」段；先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；"
                      f"告诉用户充值，或停掉不急的实例（labmon colab stop -s <会话>）。用户充值后 labmon colab sync 一次，数字够了告警即消失")
         alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, page_msg))
@@ -2223,14 +2226,13 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float) -> None:
     r = WT.dup_refused(out_dir, t)
     if r:                                         # 一个项目只让一个会话等（#142）：别的会话想挂 wait 被拦下了，告诉用户
         snap["alerts"].append(alert(f"wait_dup:{cfg['id']}", "user",
-                                    f"另有一个会话（{'账号 ' + r['a'] + '，' if r.get('a') else ''}{fmt_time(r['t'])}）想挂 labmon wait，被拦下了："
-                                    "一个项目只让一个会话等，告警才不会分走。要改由那个会话负责实验，就在那边用 labmon wait --take；不负责实验的会话不用等"))
+                                    f"另一会话（{'账号 ' + r['a'] + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
+                                    "要切过去就在那边跑 labmon wait --take"))
     last = WT.gone_since(out_dir, t)
     if last is None or snap.get("no_work_since"):
         return
     snap["alerts"].append(alert(f"wait_gone:{round(last)}", "user",
-                                f"实验会话 {fmt_time(last)} 起没在挂 labmon wait：本项目还有任务没跑完，给会话的告警（失败、依赖卡住、借到卡等）送不到它。"
-                                "回到负责这个项目的会话，让它重挂 labmon wait"))
+                                f"实验会话 {fmt_time(last)} 起断了 labmon wait，还有任务未跑完，告警送不到会话，回去重挂"))
 
 
 def is_host_link_down(a: dict) -> bool:

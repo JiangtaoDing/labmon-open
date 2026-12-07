@@ -224,7 +224,7 @@ def _tell_deployed(origs: dict[str, dict], latest: dict[str, dict]) -> None:
     for pid, lines in by_proj.items():
         tell(pid, "report", f"问题报告的修复已部署上线：{'；'.join(lines)}。照常使用，仍有问题再用 labmon report 报", src="部署")
     for name, lines in by_user.items():
-        notify([f"你提交的问题报告已修复并部署上线：{'；'.join(lines)}"], to=[name], cat="project_alert")
+        notify([f"问题报告已部署：{'；'.join(lines)}"], to=[name], cat="project_alert")
 
 
 def _collect_triage(events) -> dict[str, dict]:

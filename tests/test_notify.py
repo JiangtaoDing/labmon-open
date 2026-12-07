@@ -405,7 +405,28 @@ class PersonalNotifyTest(NotifyBase):
         out = S.user_push_test("amy")
         self.assertIn("已推到", out)
         self.assertEqual(len(self.reqs), 1)
-        self.assertIn("试推", json.loads(self.reqs[0][0].data)["message"])
+        payload = json.loads(self.reqs[0][0].data)
+        self.assertEqual(payload["title"], "labmon 试推")
+        self.assertIn("已连通", payload["message"])
+
+    def test_split_notice_and_batch_dedup(self):
+        """#808：split_notice 按首个中文冒号拆锁屏标题与正文，不拆 ASCII 冒号；单批重复消息只推 1 次。"""
+        self.assertEqual(P.split_notice("h1 掉线：10:12 起连不上，租期已到"), ("h1 掉线", "10:12 起连不上，租期已到"))
+        self.assertEqual(P.split_notice("10:30 访问 https://example.com 失败"), ("labmon", "10:30 访问 https://example.com 失败"))
+        self.assertEqual(P.split_notice("超" * 40 + "：正文"), ("labmon", "超" * 40 + "：正文"))
+        self.assertEqual(P.split_notice("第一行\n第二行：正文"), ("labmon", "第一行\n第二行：正文"))
+        self.assertEqual(P.split_notice("h1 掉线："), ("labmon", "h1 掉线："))
+        self.assertEqual(P.split_notice("   "), ("labmon", ""))
+        # 端到端验证 Bark 与 ntfy 均拆出短标题，且同批重复消息去重只发 1 次
+        S.set_user_push("amy", {"push": "bark", "bark": {"key": "K1", "encrypt_key": ENC_KEY}})
+        S.notify(["h1 掉线：10:12 起连不上", "h1 掉线：10:12 起连不上", ""], to=["amy"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        form = urllib.parse.parse_qs(self.reqs[0][0].data.decode())
+        self.assertEqual((form["title"], form["body"]), (["labmon"], [P.SEALED]))  # 加密外层不泄露标题与正文
+        plain = subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", ENC_KEY.encode().hex(),
+                                "-iv", form["iv"][0].encode().hex()],
+                               input=base64.b64decode(form["ciphertext"][0]), capture_output=True, check=True).stdout
+        self.assertEqual(json.loads(plain), {"title": "h1 掉线", "body": "10:12 起连不上", "group": "labmon"})
 
 
 class AudienceTest(NotifyBase):
@@ -991,10 +1012,10 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         ret = F.tick(t0 + 5000, lambda s: (idle_raw, None), cfg, force="s_off_mgr",
                      ssh_fn=lambda s, cmd, input=None, timeout=60: (0, "fail ka.sh 启动失败", ""),
                      groups=g_guard, per_user=u_guard)
-        self.assertTrue(any("保活守护" in m for m in ret))
+        self.assertTrue(any("开保活失败" in m for m in ret))
         self.assertEqual(g_guard.get("host_lease", []), [])
         self.assertEqual(len(g_guard.get("fleet_ops") or []), 1)
-        self.assertIn("保活守护", g_guard["fleet_ops"][0])
+        self.assertIn("开保活失败", g_guard["fleet_ops"][0])
         self.assertEqual(u_guard, {})
         # 通过真实 notify_tick 验证：boss1 静音 fleet_ops 后收不到保活守护告警，boss2 正常收到
         S.set_user_push("boss1", {"mute": ["fleet_ops"]})
@@ -1054,7 +1075,7 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         _, m1 = DK.update(hosts(200, t1), t1, cfg, per_user=pu1)
         self.assertEqual(m1, [])
         self.assertEqual(list(pu1), ["amy"])
-        self.assertIn("超过提醒线 20 GiB", pu1["amy"][0])
+        self.assertIn("提醒线 20 GiB", pu1["amy"][0])
 
         # 2. 持续超线下一轮（15 秒后）不重复推送
         pu2: dict[str, list[str]] = {}
@@ -1086,10 +1107,10 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         DK.absorb("106\n" + json.dumps({**ix0, "t": t6, "listed": t6, "units": {"/r/amy/d1": u(85, t6), "/r/boss1/d1": u(85, t6)}}), t6)
         groups, user_groups = {}, {}
         O._notices(hosts(100, t6), {"h1": {"id": "h1", "label": "共享机"}}, t6, groups=groups, user_groups=user_groups)
-        self.assertTrue(any("AMY 近 24 小时共享盘" in m for m in groups.get("fleet_ops") or []))
-        self.assertTrue(any("BOSS1 近 24 小时共享盘" in m for m in groups.get("fleet_ops") or []))
+        self.assertTrue(any("AMY 共享盘暴涨：近 24 小时" in m for m in groups.get("fleet_ops") or []))
+        self.assertTrue(any("BOSS1 共享盘暴涨：近 24 小时" in m for m in groups.get("fleet_ops") or []))
         self.assertEqual(list((user_groups.get("project_alert") or {}).keys()), ["amy"])
-        self.assertIn("AMY 近 24 小时共享盘", user_groups["project_alert"]["amy"][0])
+        self.assertIn("AMY 共享盘暴涨：近 24 小时", user_groups["project_alert"]["amy"][0])
         # 端到端推送校验：amy 收到 project_alert（静音后不收）
         threads = []
         orig_notify = S.notify
@@ -1236,11 +1257,12 @@ class NotifyMatrixIntegrationTest(NotifyBase):
             threads.clear()
             return res
 
-        # 1. 管理员本人项目：开启 project_alert 时收到推送，不群发 boss2
+        # 1. 管理员本人项目：开启 project_alert 时收到推送，不群发 boss2；标题拆出项目名，正文不复读项目名
         p1 = SV.Project("p-boss1")
         p1.push_owner([], t=1000)                                            # 首轮基线
         self.assertEqual(run_push(p1, [{"key": "disk_low:h1", "msg": "磁盘不足"}], 1060), ["磁盘不足"])
-        self.assertEqual(self._sent_topics_msgs(), [("boss1-topic", "管理员项目：磁盘不足")])
+        self.assertEqual(self._sent_topics_msgs(), [("boss1-topic", "磁盘不足")])
+        self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "管理员项目")
 
         # 2. 管理员静音 project_alert 后静默不发
         self.reqs.clear()
@@ -1252,12 +1274,14 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         p_u = SV.Project("p-unowned")
         p_u.push_owner([], t=1000)
         self.assertEqual(run_push(p_u, [{"key": "host_down:e1:i1", "to": "both", "msg": "临时机掉线"}], 1060), ["临时机掉线"])
-        self.assertEqual(self._sent_topics_msgs(), [("boss2-topic", "无主项目：临时机掉线")])
+        self.assertEqual(self._sent_topics_msgs(), [("boss2-topic", "临时机掉线")])
+        self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "无主项目")
         self.reqs.clear()
         S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "shared-adm-topic"}, "mute": []})
         S.set_user_push("boss2", {"push": "ntfy", "ntfy": {"topic": "shared-adm-topic"}, "mute": []})
         self.assertEqual(run_push(p_u, [{"key": "disk_low:h2", "msg": "空间告急"}], 1120), ["空间告急"])
-        self.assertEqual(self._sent_topics_msgs(), [("shared-adm-topic", "无主项目：空间告急")])
+        self.assertEqual(self._sent_topics_msgs(), [("shared-adm-topic", "空间告急")])
+        self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "无主项目")
 
         # 4. 校验前端 account.js 的 PUSH_CATS_DEF 与后端 push.EVENT_CATS 严格一致
         js_src = (ROOT / "labmon" / "overview_js" / "account.js").read_text(encoding="utf-8")

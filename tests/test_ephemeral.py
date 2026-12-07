@@ -3458,7 +3458,7 @@ class TestEphemeralTtl561(unittest.TestCase):
         self.assertIsNotNone(a_near)
         self.assertEqual(a_near["to"], "both")
         self.assertIn("Google Drive", a_near["msg"])
-        self.assertIn("Google Drive", a_near["page"])
+        self.assertIn("Drive", a_near["page"])
         self.assertIn("仅剩", a_near["page"])
 
         a_over = alerts.get("host_expiring:colab-over:inst-over")
@@ -3963,8 +3963,8 @@ class TestEphemeralUnmonitored676(unittest.TestCase):
         al = self._alerts("proj-a", t0 + 720)
         self.assertEqual(list(al), [key])
         self.assertEqual(al[key]["to"], "both")
-        self.assertIn("2 台实例在计费", al[key]["page"])
-        self.assertIn("看板只在线 1 台", al[key]["page"])
+        self.assertIn("计费 2 台", al[key]["page"])
+        self.assertIn("在线 1 台", al[key]["page"])
         self.assertIn("labmon colab launch -s <会话> attach", al[key]["msg"])
         self.assertIn("labmon colab stop -s <会话>", al[key]["msg"])
         self.assertEqual(self._alerts("proj-b", t0 + 720), {})
@@ -3991,7 +3991,7 @@ class TestEphemeralUnmonitored676(unittest.TestCase):
         EP.save_colab("alice", {"active": 1}, t=t0 + 900)
         al = self._alerts("proj-a", t0 + 905)
         self.assertEqual(list(al), [key])
-        self.assertIn("看板只在线 0 台", al[key]["page"])
+        self.assertIn("在线 0 台", al[key]["page"])
         self.assertEqual(self._alerts("proj-b", t0 + 905), {})
 
     def test_partial_sync_is_not_a_second_observation(self):
