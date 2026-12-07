@@ -47,6 +47,9 @@ ALL_CATS: tuple[tuple[str, str, str, bool], ...] = EVENT_CATS + EXTRA_CATS
 EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)
 ALL_CAT_IDS: frozenset[str] = frozenset(c[0] for c in ALL_CATS)
 CAT_LABELS: dict[str, str] = {c[0]: c[1] for c in ALL_CATS}
+# 未配置个人推送通道的唯一错误码与原因文案（#370、#847）：供 allow_session 与 service.notify 共用
+NO_PUSH_CODE = "no_push"
+NO_PUSH_REASON = "接收账号未配置个人推送通道"
 
 SESSION_DEFAULT_TZ = "Asia/Shanghai"
 SESSION_MAX_WINDOWS = 8
@@ -375,7 +378,7 @@ def allow_session(conf: dict | None, project: str | None = None, now: float | No
         }
 
     if not conf:
-        return _res(False, "no_push", "接收账号未配置个人推送通道")
+        return _res(False, NO_PUSH_CODE, NO_PUSH_REASON)
     if not enabled(conf, "session_action"):
         return _res(False, "muted", "已关闭「实验会话请求操作」推送类别")
     projs = sess.get("projects") or []

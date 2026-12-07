@@ -73,7 +73,8 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
     cat 为必填推送事件类别（push.EVENT_CATS，#352/#812）：入口最前强制校验，禁止漏传或野字符串逃逸类别开关；
-    按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；测试推送另经独立入口（category=test）不受静音影响。
+    按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
+    同样写入 suppressed/no_push 审计（to 为空广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
     推送另起一个线程逐条推，不等它：失败只记服务日志与推送审计、不重试，不挡采集。返回推送线程（没推就是 None）。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做（仅保留入口 cat 校验），配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
@@ -121,6 +122,11 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     by_key: dict[tuple, tuple[list[str], dict]] = {}
     for n, c in confs:
         if not c:
+            if to is not None:
+                for m in msgs:
+                    title, content = P.split_notice(m)
+                    _audit_notify(n, cat, result="suppressed", code=P.NO_PUSH_CODE, reason=P.NO_PUSH_REASON,
+                                  title=title, text=content)
             continue
         if not P.enabled(c, cat):
             why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"

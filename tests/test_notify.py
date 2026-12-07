@@ -1684,6 +1684,71 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         self.assertEqual(len(self.RC.records(cat="notify", to="amy", nres="suppressed")), 1)
         self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="sent")), 3)
 
+    def test_explicit_to_no_push_writes_suppressed_audit_and_broadcast_skips(self):
+        # 1. 显式指定收件人 amy（完全未配置推送通道）与 bob（配置文件存在但未选 push）-> 每条消息写入 suppressed/no_push
+        self.write('[bark]\nkey = "UNUSED-KEY"\n', user="bob")
+        self.assertIsNone(S.notify(["主机掉线：g1 连不上", "租期提醒：明天到期"], to=["amy", "bob"], cat="host_lease"))
+        self.assertEqual(self.reqs, [])
+        for who in ("amy", "bob"):
+            rows = self.RC.records(cat="notify", to=who, nres="suppressed")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({r["code"] for r in rows}, {P.NO_PUSH_CODE})
+            self.assertEqual({r["reason"] for r in rows}, {P.NO_PUSH_REASON})
+            self.assertTrue(all(r["kind"] == "notify" and r.get("channel") is None and r["suppressed"] and not r["sent"] for r in rows))
+            self.assertTrue(all("已拦截" in r["msg"] for r in rows))
+            self.assertEqual({r["title"] for r in rows}, {"主机掉线", "租期提醒"})
+            self.assertEqual({r["detail"] for r in rows}, {"g1 连不上", "明天到期"})
+        # 关键字搜索与按权限隔离均能命中 no_push 审计，且不泄漏未选中的密钥
+        amy_see = self.U.visible(self._ident("amy"))
+        hit_q = self.RC.records(cat="notify", nres="suppressed", q="未配置", see=amy_see)
+        self.assertEqual(len(hit_q), 2)
+        self.assertTrue(all(r["to"] == "amy" for r in hit_q))
+        self.assertNotIn("UNUSED-KEY", json.dumps(self.RC.records(cat="notify"), ensure_ascii=False))
+
+        # 2. 混合场景：amy 已配通道、bob 未配通道 -> amy 正常发送并记 sent，bob 记 suppressed/no_push
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-ok-topic"}})
+        S.notify(["主机恢复：g1 已上线"], to=["amy", "bob"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="amy", nres="sent")), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="suppressed")), 3)
+
+        # 3. 管理员广播（to=None）：boss 未配置推送通道时不写入 no_push 审计（避免刷屏）
+        import fixtures
+        from labmon import fleetboot as FB
+        FB.set_person("BOSS2", create=True, roster_only=True)
+        fixtures.add_account("boss2", "admin", "test", person="BOSS2")
+        self.assertIsNone(S.notify(["服务提醒：全员管理员均未配通道"], cat="service"))
+        self.assertEqual(self.RC.records(cat="notify", to="boss"), [])
+        self.assertEqual(self.RC.records(cat="notify", to="boss2"), [])
+        # 仅部分管理员配了通道时：已配的 boss2 正常发出并记 sent，未配的 boss 跳过不写 no_push
+        S.set_user_push("boss2", {"push": "ntfy", "ntfy": {"topic": "boss2-topic"}})
+        S.notify(["运维提醒：仅已配管理员收到"], cat="fleet_ops").join(5)
+        self.assertEqual(len(self.RC.records(cat="notify", to="boss2", nres="sent")), 1)
+        self.assertEqual(self.RC.records(cat="notify", to="boss"), [])
+
+    def test_tell_deployed_no_push_writes_audit_and_query_hits(self):
+        # 真实上游流程：amy 提报问题报告 -> 标为 fixed -> advance_reports("deployed") 触发 _tell_deployed
+        rid = self.RC.report("amy", "推送审计漏记复现", "现象与证据", "proj-amy", "g1", None)
+        self.RC.triage_report(rid, "fixed", by="boss", issue=847)
+        res = self.RC.advance_reports("deployed", by="deploy", before=time.time() + 10)
+        self.assertIn(rid, res["advanced"])
+        rows = self.RC.records(cat="notify", to="amy", nres="suppressed")
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["kind"], "notify")
+        self.assertEqual(r["category"], "project_alert")
+        self.assertEqual(r["result"], "suppressed")
+        self.assertEqual(r["code"], P.NO_PUSH_CODE)
+        self.assertEqual(r["reason"], P.NO_PUSH_REASON)
+        self.assertIsNone(r.get("channel"))
+        self.assertEqual(r["title"], "问题报告已部署")
+        self.assertIn(rid, r["detail"])
+        self.assertIn("#847", r["detail"])
+        # 按 cat=notify + ncat=project_alert + nres=suppressed 组合筛选正常命中
+        filtered = self.RC.records(cat="notify", to="amy", ncat="project_alert", nres="suppressed")
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["nid"], r["nid"])
+
 
 if __name__ == "__main__":
     unittest.main()
