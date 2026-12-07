@@ -56,7 +56,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_of
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -1185,6 +1185,15 @@ def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, 
         if j.get("project"):                  # worker 写的项目 id（就是看板的）：看板上有这个项目就链到项目页
             j["link"] = j["project"] if j["project"] in ids else None
             pick_color(colors, j["project"])
+    # 等待/排队条目的状态短码与所需卡数统一由唯一实现 worker.pure.wait_state / waiting_gpu_n 在服务端补齐（#859），前端不做平行推断
+    for w in st["waiting"]:
+        if isinstance(w, dict):
+            if w.get("state") not in WAIT_STATE_MAP:
+                w["state"] = wait_state(w)
+            if w.get("gpu_n") is None:
+                gn = waiting_gpu_n(w)
+                if gn is not None:
+                    w["gpu_n"] = gn
     for j in st["running"] + st["external"]:
         pj = prog.get((j.get("project"), j.get("name")))
         if pj:

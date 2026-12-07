@@ -2158,6 +2158,349 @@ borrow_for = ["pc"]
             self.assertNotIn("claim", sh_fb3)
             self.assertNotIn("person_weight", sh_fb3)
 
+    def test_pool_queue_items_dedup_backlog_and_perf(self):
+        """#859：4 台池成员机共享清单队头去重只留 1 行、融合积压推演机 fc、排除 running/frozen/verify、混排直投单机及最坏规模性能截断。"""
+        import time
+        from labmon import config as CF
+        from labmon import overview as OV
+        from labmon import pool as P
+        from labmon import users as U
+
+        now = 1_760_000_000.0
+        hosts_toml = """
+[pools.a100]
+label = "A100 开放池"
+hosts = ["h1", "h2", "h3", "h4"]
+members = ["alice", "bob"]
+exclusive = false
+""" + "\n".join(
+            f'[[hosts]]\nid = "{hid}"\nlabel = "节点 {hid}"\nssh = "root@10.0.0.{i}"\nworker_home = "/data/lab/labmon"\n'
+            for i, hid in enumerate(("h1", "h2", "h3", "h4", "b_aid"), 1)
+        )
+        (self.d / "hosts.toml").write_text(hosts_toml)
+        pm = CF.pools()
+        h_map = {h["id"]: h for h in CF.active_hosts()}
+        sd = self.d / "state" / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+
+        # 构造真实 _host_entry：4 台池成员机同报共享清单队头 s_head（h2 是 fc 积压推演机，h1 预约排空，h3/h4 报 pool_hold_other）
+        # 外加 b_aid 同盘借用机在跑 s_running、todo 中含 frozen/verify 与未进 waiting 的 s_b1/s_b2，以及 h4 直投任务 direct_1 与阻塞项 blocked_1
+        sh_list = {"root": "/data/alice/pa", "jobs": "jobs/s.txt", "project": "pa", "pool": "a100", "par": 2, "empty": False, "take": True}
+        todo_entry = {
+            "project": "pa", "root": "/data/alice/pa", "queue": "jobs/s.txt", "shared": "a100",
+            "jobs": ["s_running", "s_frozen", "s_verify", "s_head", "s_b1", "s_b2"],
+            "frozen": ["s_frozen"], "verify": ["s_verify"],
+        }
+        plan_fc = {"t": now, "lanes": [{
+            "project": "pa", "root": "/data/alice/pa", "queue": "jobs/s.txt", "shared": "a100", "kind": "queue",
+            "jobs": [
+                {"name": "s_head", "t0": now + 600, "t1": now + 3600, "gpus": [], "host": "h1", "gpu_n": 2, "excl": "gpu"},
+                {"name": "s_b1", "t0": now + 1800, "t1": now + 5400, "gpus": [], "host": "h3", "gpu_n": 1},
+            ],
+        }]}
+
+        def mk_st(hid, *, fc=False, waiting=(), running=(), plan=None):
+            return {
+                "t": now, "info": {"gpus": [{"i": 0, "uuid": f"G-{hid}-0"}, {"i": 1, "uuid": f"G-{hid}-1"}]},
+                "shared_pools": ["a100"], "shared_scope": {"a100": None},
+                "shared_lists": [{**sh_list, "fc": fc}],
+                "todo": [todo_entry], "running": list(running), "external": [], "gpu_procs": [],
+                "waiting": list(waiting), "overrides": [], "plan": plan or {"t": now, "lanes": []},
+            }
+
+        w_h1 = {"kind": "queue", "project": "pa", "name": "s_head", "root": "/data/alice/pa", "queue": "jobs/s.txt",
+                "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "独占：等卡 0 腾空", "since": now - 2400,
+                "start": now + 900, "pos": {"n": 1, "barrier": True}}
+        w_h2 = {"kind": "queue", "project": "pa", "name": "s_head", "root": "/data/alice/pa", "queue": "jobs/s.txt",
+                "gpu_n": 2, "excl": "gpu", "code": "vram", "why": "显存不够", "since": now - 1800,
+                "start": now + 600, "pos": {"n": 1, "barrier": False}}
+        w_other = {"kind": "queue", "project": "pa", "name": "s_head", "root": "/data/alice/pa", "queue": "jobs/s.txt",
+                   "gpu_n": 2, "excl": "gpu", "code": "pool_hold_other", "why": "由主机 h1 预约排空", "since": now - 1200,
+                   "pos": {"n": 1, "barrier": False}}
+        w_direct = {"kind": "queue", "project": "pb", "name": "direct_1", "root": "/data/bob/pb", "queue": "jobs/d.txt",
+                    "gpu_n": 1, "code": "vram", "why": "显存不够 24 GiB", "since": now - 600,
+                    "start": now + 1200, "pos": {"n": 2, "barrier": False}}
+        w_blocked = {"kind": "queue", "project": "pb", "name": "blocked_1", "root": "/data/bob/pb", "queue": "jobs/d.txt",
+                     "gpu_n": 1, "dep": "failed", "why": "等 pb/prep 跑成功，但它失败了", "since": now - 300}
+        r_aid = {"project": "pa", "name": "s_running", "root": "/data/alice/pa", "queue": "jobs/s.txt", "gpus": ["G-b_aid-0"], "t0": now - 100}
+
+        def mk_entry(hid, st):
+            e = OV._host_entry(h_map[hid], {"status": st, "clock": int(now)}, None, False, None, sd, now, pool_map=pm)
+            OV._annotate(e, h_map[hid], [], {}, {}, now)
+            return e
+
+        entries = [
+            mk_entry("h1", mk_st("h1", waiting=[w_h1])),
+            mk_entry("h2", mk_st("h2", fc=True, waiting=[w_h2], plan=plan_fc)),
+            mk_entry("h3", mk_st("h3", waiting=[w_other])),
+            mk_entry("h4", mk_st("h4", waiting=[w_other, w_direct, w_blocked])),
+            mk_entry("b_aid", mk_st("b_aid", running=[r_aid])),
+        ]
+        regs = [{"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}):
+            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+
+        q = res["pools"][0]["queue"]
+        # 原有字段向后兼容
+        self.assertEqual(q["lists"], 1)
+        self.assertEqual(q["aid"], {"n": 1, "rows": 1})
+        self.assertEqual(q["backlog"], 3)
+        items = q["items"]
+        names = [x["name"] for x in items]
+        # 4 台共享队头 s_head 严格去重只保留 1 行；running/frozen/verify 均被排除；s_b1/s_b2、direct_1、blocked_1 全部合入
+        self.assertEqual(names.count("s_head"), 1)
+        for excluded in ("s_running", "s_frozen", "s_verify"):
+            self.assertNotIn(excluded, names)
+        self.assertEqual(names, ["s_head", "direct_1", "s_b1", "s_b2", "blocked_1"])
+        # s_head 取屏障代表行 + 最小 since + fc 推演的 start/est_host
+        head = items[0]
+        self.assertEqual((head["shared"], head["host"], head["est_host"]), ("a100", None, "h1"))
+        self.assertEqual((head["since"], head["start"], head["gpu_n"], head["excl"], head["state"]), (now - 2400, now + 600, 2, "gpu", "excl"))
+        self.assertTrue(head["pos"]["barrier"])
+        self.assertEqual(head["pool_rank"], 1)
+        # direct_1 标明绑定主机 h4
+        self.assertEqual((items[1]["host"], items[1]["shared"], items[1]["pool_rank"]), ("h4", None, 2))
+        # s_b1 取 fc 预计落机 h3 与推演 start；s_b2 无推演时刻走 todo 积压兜底
+        self.assertEqual((items[2]["backlog"], items[2]["est_host"], items[2]["start"], items[2]["state"], items[2]["pool_rank"]), (True, "h3", now + 1800, "backlog", 3))
+        self.assertEqual((items[3]["backlog"], items[3]["est_host"], items[3]["start"], items[3]["state"], items[3]["pool_rank"]), (True, None, None, "backlog", 4))
+        # blocked_1 排在末尾、无 pool_rank、状态为 dep_fail
+        self.assertEqual((items[4]["state"], items[4]["pool_rank"]), ("dep_fail", None))
+
+        # 性能与截断回归：超 POOL_QUEUE_ITEMS_MAX（3000 积压行 × 4 机）正常截断且耗时远低于 1 秒
+        big_todo = {**todo_entry, "jobs": [f"bulk_{i}" for i in range(3000)], "frozen": [], "verify": []}
+        big_entries = [mk_entry(hid, {**mk_st(hid), "todo": [big_todo]}) for hid in ("h1", "h2", "h3", "h4")]
+        t0 = time.monotonic()
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_big = P.tick(big_entries, regs, now, lan_ok=True, pool_map=pm)
+        dt = time.monotonic() - t0
+        qb = res_big["pools"][0]["queue"]
+        self.assertEqual(len(qb["items"]), P.POOL_QUEUE_ITEMS_MAX)
+        self.assertEqual(qb["items_total"], 3000)
+        self.assertTrue(qb["items_truncated"])
+        self.assertLess(dt, 1.0, f"3000 行池去重耗时过长：{dt:.3f}s")
+
+    def test_pool_queue_items_paused_todo_and_aid_host(self):
+        """#859 复审回归：todo 中 held='paused' 清单保留暂停状态且不占正常顺位；单机 drain 不误判全池暂停；池外代领机共享 waiting 合并去重且不吞其直投任务。"""
+        from labmon import config as CF
+        from labmon import overview as OV
+        from labmon import pool as P
+        from labmon import users as U
+
+        now = 1_760_000_000.0
+        hosts_toml = """
+[pools.a100]
+label = "A100 开放池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+exclusive = false
+
+[[hosts]]
+id = "h1"
+label = "节点 1"
+ssh = "root@10.0.0.1"
+worker_home = "/data/lab/labmon"
+
+[[hosts]]
+id = "h2"
+label = "节点 2"
+ssh = "root@10.0.0.2"
+worker_home = "/data/lab/labmon"
+
+[[hosts]]
+id = "b_aid"
+label = "借来代领机"
+ssh = "root@10.0.0.9"
+worker_home = "/data/lab/labmon"
+"""
+        (self.d / "hosts.toml").write_text(hosts_toml)
+        pm = CF.pools()
+        h_map = {h["id"]: h for h in CF.active_hosts()}
+        sd = self.d / "state" / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+
+        sh_active = {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+        sh_paused = {"root": "/data/alice/pa", "jobs": "jobs/paused.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+
+        def mk_entry(hid, st):
+            e = OV._host_entry(h_map[hid], {"status": st, "clock": int(now)}, None, False, None, sd, now, pool_map=pm)
+            OV._annotate(e, h_map[hid], [], {}, {}, now)
+            return e
+
+        # h1 处于单机 drain（held='drain'），h2 正常（held=None）→ active.txt 仍可由 h2 认领，不算全池暂停；
+        # paused.txt 状态目录有 paused 文件（held='paused'）→ 必须标 state='paused'、backlog=False、pool_rank=None 且排在末尾；
+        # 池外借来代领机 b_aid 同时报告共享等待 aid_shared_head 与自己的非共享任务 aid_local_only
+        st_h1 = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G1"}]}, "shared_pools": ["a100"], "shared_scope": {"a100": None},
+            "shared_lists": [sh_active, sh_paused],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["act_1", "aid_shared_head"], "held": "drain"},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/paused.txt", "shared": "a100", "jobs": ["paused_1"], "held": "paused"},
+            ],
+            "running": [], "external": [], "gpu_procs": [], "waiting": [], "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        st_h2 = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G2"}]}, "shared_pools": ["a100"], "shared_scope": {"a100": None},
+            "shared_lists": [sh_active, sh_paused],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["act_1", "aid_shared_head"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/paused.txt", "shared": "a100", "jobs": ["paused_1"], "held": "paused"},
+            ],
+            "running": [], "external": [], "gpu_procs": [], "waiting": [], "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        st_aid = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "GA"}]}, "shared_pools": ["a100"], "shared_scope": {"a100": None},
+            "shared_lists": [sh_active],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["act_1", "aid_shared_head"], "held": None},
+            ],
+            "running": [], "external": [], "gpu_procs": [],
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "aid_shared_head", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "pool_hold_other", "why": "由主机 h1 预约排空", "since": now - 500, "pos": {"n": 1, "barrier": False}},
+                {"kind": "queue", "project": "pb", "name": "aid_local_only", "root": "/data/bob/pb", "queue": "jobs/local.txt",
+                 "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 200, "pos": {"n": 2, "barrier": False}},
+            ],
+            "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        regs = [{"host": "pool:a100", "queues": [
+            {"root": "/data/alice/pa", "jobs": "jobs/active.txt", "project": "pa", "shared": "a100"},
+            {"root": "/data/alice/pa", "jobs": "jobs/paused.txt", "project": "pa", "shared": "a100"},
+        ]}]
+        entries = [mk_entry("h1", st_h1), mk_entry("h2", st_h2), mk_entry("b_aid", st_aid)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+
+        items = res["pools"][0]["queue"]["items"]
+        by_name = {x["name"]: x for x in items}
+        # 池外代领机的共享等待项进入池列表并排在首位，但它的非共享本地任务绝不混入池列表
+        self.assertIn("aid_shared_head", by_name)
+        self.assertNotIn("aid_local_only", by_name)
+        # 顺序：已排位 aid_shared_head (#1) -> 正常积压 act_1 (#2，单机 drain 不误判暂停) -> 暂停清单 paused_1 (无顺位)
+        self.assertEqual([x["name"] for x in items], ["aid_shared_head", "act_1", "paused_1"])
+        self.assertEqual((by_name["aid_shared_head"]["pool_rank"], by_name["aid_shared_head"]["shared"]), (1, "a100"))
+        self.assertEqual((by_name["act_1"]["state"], by_name["act_1"]["backlog"], by_name["act_1"]["pool_rank"]), ("backlog", True, 2))
+        self.assertEqual((by_name["paused_1"]["state"], by_name["paused_1"]["held"], by_name["paused_1"]["backlog"], by_name["paused_1"]["pool_rank"]),
+                         ("paused", "paused", False, None))
+
+        # 回归：正式成员机 h1 处于单机 drain（held='drain', pos=None），池外代领机 b_aid 正常参与认领（pos={n:1}, start=now+300）
+        # 必须选中可认领的 b_aid 记录，绝不因成员机优先把单机 drain 误升为全池 paused；
+        # 且若只有 drain 成员机上报了 waiting（另一个活跃成员机 h2 在 todo 里 held=None），也不误判为全池 paused。
+        st_h1_drain = {
+            **st_h1,
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "aid_shared_head", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "drain", "why": "已暂停：本机正在排空（drain）", "since": now - 10, "pos": None},
+                {"kind": "queue", "project": "pa", "name": "act_1", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "drain", "why": "已暂停：本机正在排空（drain）", "since": now - 10, "pos": None},
+            ],
+        }
+        st_aid_live = {
+            **st_aid,
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "aid_shared_head", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 500, "start": now + 300,
+                 "pos": {"n": 1, "barrier": False}},
+            ],
+        }
+        entries_drain = [mk_entry("h1", st_h1_drain), mk_entry("h2", st_h2), mk_entry("b_aid", st_aid_live)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_drain = P.tick(entries_drain, regs, now, lan_ok=True, pool_map=pm)
+        by_d = {x["name"]: x for x in res_drain["pools"][0]["queue"]["items"]}
+        self.assertEqual((by_d["aid_shared_head"]["state"], by_d["aid_shared_head"]["held"], by_d["aid_shared_head"]["pool_rank"],
+                          by_d["aid_shared_head"]["since"], by_d["aid_shared_head"]["start"]),
+                         ("vram", None, 1, now - 500, now + 300))
+        self.assertEqual((by_d["act_1"]["state"], by_d["act_1"]["held"], by_d["act_1"]["backlog"], by_d["act_1"]["pool_rank"]),
+                         ("backlog", None, True, 2))
+        self.assertEqual((by_d["paused_1"]["state"], by_d["paused_1"]["held"], by_d["paused_1"]["pool_rank"]),
+                         ("paused", "paused", None))
+
+        # 预审回归 1（P2）：开放池成员机同时认领同盘域共享清单（shared='domain'），绝不误归为本池 direct_items 重复计入；
+        # 预审回归 2（P2）：单机 pause 覆盖（仅 h1 held='pause'，h2 活跃 held=None）不得将同清单队头/队身误升为全池暂停；
+        # 预审回归 3（P3）：同项目多清单含同名任务时，仅按 pk 隔离跳过 running，不误杀另一清单同名任务。
+        sh_dom = {"root": "/data/alice/pa", "jobs": "jobs/dom.txt", "project": "pa", "pool": "domain", "par": 1, "empty": False, "take": True}
+        sh_b = {"root": "/data/alice/pa", "jobs": "jobs/other_pool.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+        w_dom_explicit = {"kind": "queue", "project": "pa", "name": "dom_job", "root": "/data/alice/pa", "queue": "jobs/dom.txt",
+                          "shared": "domain", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 90, "pos": {"n": 1, "barrier": False}}
+        w_dom_legacy = {"kind": "queue", "project": "pa", "name": "dom_job_old", "root": "/data/alice/pa", "queue": "jobs/dom.txt",
+                        "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 80, "pos": {"n": 2, "barrier": False}}
+        st_h1_pause = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G1"}]}, "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_b, sh_dom],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["same_name", "tail_1"], "held": "pause"},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/other_pool.txt", "shared": "a100", "jobs": ["same_name"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job", "dom_job_old"], "held": None},
+            ],
+            "running": [
+                {"project": "pa", "name": "same_name", "root": "/data/alice/pa", "queue": "jobs/active.txt", "gpus": ["G1"], "t0": now - 60},
+            ],
+            "external": [], "gpu_procs": [],
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "tail_1", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "pause", "why": "已暂停：项目在本机暂停", "since": now - 20, "pos": None},
+                w_dom_explicit, w_dom_legacy,
+            ],
+            "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        st_h2_live = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G2"}]}, "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_b, sh_dom],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["same_name", "tail_1", "tail_2"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/other_pool.txt", "shared": "a100", "jobs": ["same_name"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job", "dom_job_old"], "held": None},
+            ],
+            "running": [], "external": [], "gpu_procs": [],
+            "waiting": [w_dom_explicit, w_dom_legacy],
+            "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        regs_dom = regs + [
+            {"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/other_pool.txt", "project": "pa", "shared": "a100"}]},
+            {"host": "domain", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/dom.txt", "project": "pa", "shared": "domain"}]},
+        ]
+        entries_dom = [mk_entry("h1", st_h1_pause), mk_entry("h2", st_h2_live)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_dom = P.tick(entries_dom, regs_dom, now, lan_ok=True, pool_map=pm)
+        by_dom = {x["name"]: x for x in res_dom["pools"][0]["queue"]["items"]}
+        self.assertNotIn("dom_job", by_dom)
+        self.assertNotIn("dom_job_old", by_dom)
+        # 单机 pause 下，同清单队头 tail_1 与队身 tail_2 均保持正常待认领且获正常顺位
+        self.assertEqual((by_dom["tail_1"]["state"], by_dom["tail_1"]["held"], by_dom["tail_1"]["backlog"]), ("backlog", None, True))
+        self.assertIsNotNone(by_dom["tail_1"]["pool_rank"])
+        self.assertEqual((by_dom["tail_2"]["state"], by_dom["tail_2"]["held"], by_dom["tail_2"]["backlog"]), ("backlog", None, True))
+        self.assertIsNotNone(by_dom["tail_2"]["pool_rank"])
+        # 同项目另一条清单 other_pool.txt 的同名任务 same_name 不因 active.txt 的 running 被误跳过
+        self.assertIn("same_name", by_dom)
+        self.assertEqual(by_dom["same_name"]["queue"], "jobs/other_pool.txt")
+
+        # 终审回归（P2）：状态过期的开放池成员机（worker_up=False）仍保留其最后已知非共享直投等待任务并标 stale=True，
+        # 不将其过时共享等待掺入活跃共享队列，且同机曾领过的 domain 共享等待也不误归直投。
+        st_h1_stale = {
+            "t": now - 3600, "info": {"gpus": [{"i": 0, "uuid": "G1"}]},
+            "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_dom],
+            "todo": [{"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job"], "held": None}],
+            "running": [], "external": [], "gpu_procs": [],
+            "waiting": [
+                {"kind": "queue", "project": "pb", "name": "stale_direct_job", "root": "/data/bob/pb", "queue": "jobs/direct.txt",
+                 "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 4000, "pos": {"n": 1, "barrier": False}},
+                {"kind": "queue", "project": "pa", "name": "stale_pool_shared", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 4000, "pos": {"n": 2, "barrier": False}},
+                w_dom_explicit,
+            ],
+            "overrides": [], "plan": {"t": now - 3600, "lanes": []},
+        }
+        e_h1_stale = mk_entry("h1", st_h1_stale)
+        self.assertFalse(e_h1_stale["worker_up"])
+        e_h2_empty = mk_entry("h2", {**st_h2_live, "shared_lists": [], "todo": [], "waiting": []})
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_stale = P.tick([e_h1_stale, e_h2_empty], regs_dom, now, lan_ok=True, pool_map=pm)
+        q_stale = res_stale["pools"][0]["queue"]
+        by_st = {x["name"]: x for x in q_stale["items"]}
+        self.assertEqual(list(by_st), ["stale_direct_job"])
+        self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
+                         ("h1", True, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

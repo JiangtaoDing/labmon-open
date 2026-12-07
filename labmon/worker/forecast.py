@@ -741,7 +741,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 continue
             got = V.place(x, t, end)
             if got is not None:
-                return (V,) + got
+                return (h, V) + got
             if V.firm:
                 V.memo[mk] = (V.ver, V.until(t))
             s["why"] = V.why
@@ -857,13 +857,14 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if got is None:
                 tried.add((best["lkey"], i))
                 continue
-            V, S, cs, t1 = got
+            h_id, V, S, cs, t1 = got
             cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S))
             V.jobs.append(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
             V.ver += 1
             push(t1)
             gone = [[p, n] for p, n, e in s["run"] if e == t] if t > L["since"] else []
-            out.append({"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1, "gpus": [], "after": gone[:3]})
+            out.append({"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1,
+                        "gpus": [], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]})
             ends[(L["project"], r["name"])] = t1
             if t1 is None and s["never"] is None:
                 s["never"] = r
@@ -1411,6 +1412,9 @@ class ForecastMixin:
             ln = lanes.setdefault(e.get("lane") or e["key"], dict(info[e.get("lane") or e["key"]], jobs=[], stuck=None, stuck_dep=None))
             x = {"name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]), "gpus": [idx.get(u) for u in e["gpus"]],
                  **({"run": True} if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
+                 **({"host": e["host"]} if e.get("host") else {}),
+                 **({"gpu_n": e["gpu_n"]} if not e.get("run") and e.get("gpu_n") is not None else {}),
+                 **({"excl": e["excl"]} if not e.get("run") and e.get("excl") else {}),
                  **({"gang": e["gang"]} if e.get("gang") else {})}     # 成组的组名：同组的在各台的推演里一起开跑
             wf = waits.get((e["key"], e["name"]))
             if wf:

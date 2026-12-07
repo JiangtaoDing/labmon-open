@@ -493,6 +493,53 @@ class SingleSourceIdentityTest(unittest.TestCase):
             self.assertEqual(ph_l2, "staging")
             self.assertEqual(ent_l2["offset"], lf3.stat().st_size)
 
+    def test_wait_state_and_waiting_gpu_n(self):
+        """#859：唯一等待状态短码分类（wait_state）与所需卡数提取（waiting_gpu_n）全分支回归。"""
+        from labmon.worker import pure as P
+        cases = [
+            ({"dep": "failed", "why": "等 secret/a 跑成功，但它失败了"}, "dep_fail"),
+            ({"dep": "missing", "why": "找不到 secret/a"}, "dep_fail"),
+            ({"dep": "cycle", "why": "依赖成环"}, "dep_fail"),
+            ({"miss": True, "why": "缺本地文件 /data/secret"}, "miss"),
+            ({"held": "deadline", "why": "到期前跑不完"}, "lease"),
+            ({"code": "cut", "why": "截止前跑不完"}, "lease"),
+            ({"held": "pause", "why": "项目暂停"}, "paused"),
+            ({"held": "drain", "why": "drain 中"}, "paused"),
+            ({"dep": "wait", "why": "等 p/a 跑完"}, "dep"),
+            ({"code": "nofit_vram", "why": "放不下：要每张卡显存 80 GiB"}, "nofit"),
+            ({"code": "xgpu_wait", "why": "独占：等卡 0 腾空"}, "excl"),
+            ({"code": "pool_hold_other", "why": "由主机 h1 预约排空"}, "excl"),
+            ({"code": "gang_hold", "why": "成组 g1：资源已留好"}, "gang"),
+            ({"code": "tag", "why": "tag train 已有 2 个在跑"}, "tag"),
+            ({"code": "vram", "why": "没有可用显存够 24 GiB 的卡"}, "vram"),
+            ({"code": "cpu", "cpu_wait": 600, "why": "CPU 不够"}, "cpu"),
+            ({"code": "ram", "why": "内存不够"}, "ram"),
+            ({"pos": {"n": 2}, "why": "排位靠后"}, "fair"),
+            ({"backlog": True, "why": "共享队列待认领"}, "backlog"),
+            ({"why": "其他未归类"}, "other"),
+            # 已脱敏匿名项保留既有 state 不漂移
+            ({"other": True, "state": "excl", "why": "等待独占资源排空"}, "excl"),
+            # 兼容旧版 worker 仅带 why 文字
+            ({"why": "没有可用显存够 30 GiB 的卡"}, "vram"),
+            ({"why": "独占整机：等主机腾空"}, "excl"),
+            ({"why": "等 secret-proj/prev_job 跑完"}, "dep"),
+        ]
+        for row, want in cases:
+            self.assertEqual(P.wait_state(row), want, row)
+            meta = P.wait_state_info(want)
+            self.assertEqual(meta["code"], want)
+            self.assertTrue(meta["label"] and meta["why"])
+        # 所需 GPU 卡数提取
+        self.assertEqual(P.waiting_gpu_n({"gpu_n": 4}), 4)
+        self.assertEqual(P.waiting_gpu_n({"ngpu": 2}), 2)
+        self.assertEqual(P.waiting_gpu_n({"gpu_n": 0}), 0)
+        self.assertEqual(P.waiting_gpu_n({"name": "hold_wait"}), 0)
+        self.assertEqual(P.waiting_gpu_n({"why": "放不下：要 4 张 GPU"}), 4)
+        self.assertEqual(P.waiting_gpu_n({"est": {"vram": 24}}), 1)
+        self.assertEqual(P.waiting_gpu_n({"est": {"vram": 0}}), 0)
+        self.assertEqual(P.waiting_gpu_n({"excl": "gpu"}), 1)
+        self.assertIsNone(P.waiting_gpu_n({"why": "无信息"}))
+
 
 if __name__ == "__main__":
     unittest.main()

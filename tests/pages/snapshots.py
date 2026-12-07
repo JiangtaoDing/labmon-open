@@ -454,7 +454,8 @@ def overview() -> dict:
                                 "hosts": [{"id": "srv-a", "label": a["label"], "online": True, "returned": False,
                                            "drain": False, "deadline": False, "gpus": 2, "free_gpus": 1,
                                            "running": 3, "queued": 5, "lease_end": a["lease_end"]}]}]}}
-    return d
+    from labmon.collect import _normalize_overview_waiting
+    return _normalize_overview_waiting(d)
 
 
 def hostcheck() -> dict:
@@ -835,11 +836,22 @@ def project_longq() -> dict:
 
 
 def overview_shared() -> dict:
-    """#581、#671：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行（pool.queue_text 同一说法）。
+    """#581、#671、#859：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行（pool.queue_text 同一说法），
+    并附池级去重排队明细 pool.queue.items（供算力池页与总览页统一 6 列排队表渲染）。
     同盘域 domain（#671 B4、#699）：两个项目各在一块盘上有域登记，登记视图里有两项 host 都是 domain（config.reg_key 按盘分开），proj-a 那项排在前面。"""
     d = copy.deepcopy(overview())
     for p in d["pool"]["pools"]:
         p["queue"]["aid"] = {"n": 1, "rows": 1}
+        p["queue"]["items"] = [
+            {"kind": "queue", "project": "proj-a", "name": "pool_shared_s1", "root": "/data/me/proj-a/ps", "queue": "jobs/s.txt", "link": "proj-a",
+             "host": None, "est_host": "srv-a", "shared": p["id"], "backlog": False, "gpu_n": 2, "excl": "gpu",
+             "state": "excl", "why": "独占：等卡 0 腾空", "since": NOW - 45 * 60, "start": NOW + 30 * 60,
+             "pos": {"n": 1, "ratio": 0.4, "barrier": True}, "pool_rank": 1},
+            {"kind": "queue", "project": "proj-b", "name": "pool_shared_s2", "root": "/data/other/proj-b/ps", "queue": "jobs/s.txt", "link": "proj-b",
+             "host": None, "est_host": None, "shared": p["id"], "backlog": True, "gpu_n": 1, "excl": None,
+             "state": "backlog", "why": "共享队列待认领，按公平份额与空卡顺序自动认领", "since": None, "start": NOW + 2 * H,
+             "pos": None, "pool_rank": 2},
+        ]
     dom = lambda home, pid, root, jobs: {"host": "domain", "label": "同盘共享清单", "state": "pool", "pool_id": "domain", "returned": None, "home": home,  # noqa: E731
                                          "standalone": False, "stale": False, "t": NOW, "queues": [{"root": root, "jobs": jobs, "project": pid, "stop": None, "gpus": None,
                                                                                                     "added": "2026-12-01 10:00", "added_t": NOW - H, "shared": "domain"}]}

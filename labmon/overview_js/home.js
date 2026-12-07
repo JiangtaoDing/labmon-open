@@ -823,8 +823,10 @@ function home(opts = {}) {
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
   const poolErr = D.pool?.error || "";
   const jobs = D.hosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
-  const allw = D.hosts.flatMap(h => (h.status?.waiting || []).map(w => ({...w, h})));
-  const waits = allw.filter(w => w.name), blocked = allw.filter(w => !w.name);
+  const waitMeta = homeWaitingData(D.hosts);
+  const allw = waitMeta.items;
+  const waits = allw.filter(isWaitTask), blocked = allw.filter(isBlockedQueue);
+  const waitTotal = waitMeta.waitTotal;
   const gu = hs.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h}))), gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
   const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util))), now = D.generated;
   const lease = D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
@@ -845,7 +847,7 @@ function home(opts = {}) {
   const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
   const tasksOff = hidden.has("tasks") || (!effTlOpen && !effTaskListOpen);
   const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waitTotal} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waitMeta.omitted ? `明细仅显示前 ${waits.length} 条` : "", waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
     ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
     <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip(hidden.has("projects") ? "点击显示并定位到项目与调度" : "点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
@@ -884,7 +886,7 @@ function home(opts = {}) {
   const renderMod = {
     kpi: () => kpiHtml,
     projects: () => projectsSchedCard(),
-    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen}),
+    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
     hosts: () => homeHostsCard({hostMode: effHostMode}),
     colab: () => homeColabCard(),
     svc: () => svcCard(),
@@ -1102,13 +1104,13 @@ function svcCard() {
 // worker 推演（status.plan）：各车道的任务何时开始结束。planEnd 是这台最晚的结束；stuckWhy 是等待中的任务排不上的原因（它那条车道的 stuck：队列按目录与清单认，单元按项目）
 // 共享清单（l.shared，#581）的积压只记在池里那台推演机的推演里、由哪台认领还不定：全局与项目的“全部跑完”照算一次，按主机算（租期）时只算本机在跑的
 // laneEnd 是一条车道最晚的结束（own：共享清单只算在跑的）：/overview.json 的车道带汇总 end、jobs 只留在跑的行（users._lite_plan_todo，#603）；离线导出是全量、按行算
-const planLanes = h => h.status?.plan?.lanes || [], jobsEnd = js => Math.max(0, ...js.map(j => j.t1 || 0));
+const planLanes = h => h?.status?.plan?.lanes || [], jobsEnd = js => Math.max(0, ...js.map(j => j.t1 || 0));
 const laneEnd = (l, own) => own && l.shared ? jobsEnd(l.jobs.filter(j => j.run)) : l.end ?? jobsEnd(l.jobs);
 const planEnd = (h, own) => Math.max(0, ...planLanes(h).map(l => laneEnd(l, own)));
 // 临时主机还在准备（车道 prep，#576）：它的 t1 只给占用条画，各处“全部跑完”按未知算；pid 给了只看这个项目的车道
 const planPrep = (h, pid) => planLanes(h).some(l => l.prep && (!pid || l.project === pid));
 const PREP_END = "临时主机准备中，暂不推演";
-const stuckWhy = x => planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "slot" && l.project === x.project : l.root === x.root && l.queue === x.queue)?.stuck;
+const stuckWhy = x => x?.h ? planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "slot" && l.project === x.project : l.root === x.root && l.queue === x.queue)?.stuck : null;
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
@@ -1122,11 +1124,14 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   }
   // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
-  const waits = allw.filter(w => w.name);
+  const waits = allw.filter(isWaitTask);
+  const waitMeta = opts.waitMeta || null;
+  const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
+  const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const stuck = hs.flatMap(h => planLanes(h).filter(l => l.stuck).map(l => `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}：${l.stuck}`));
-  const head = [`运行 ${jobs.length}`, `等待 ${waits.length}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
+  const head = [`运行 ${jobs.length}`, `等待 ${waitTotal}${waitOmitted ? `（仅显示前 ${waits.length}）` : ""}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
@@ -1138,7 +1143,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tasklist-toggle" aria-expanded="${listOpen}">${listOpen ? "收起列表 ▴" : "展开列表 ▾"}</button>` : "";
   const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
-    ? `${jobsTable(jobs, showHost, hs.length > 1)}${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}`
+    ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">等待</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">当前没有可展示的占用时间线。</div>` : "");
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
@@ -1456,27 +1461,213 @@ function jobDetail(j) {
     + (visibleProject(j.link) ? `<div class="sm" style="margin-top:6px"><a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a></div>` : "");
 }
 
-function waitingTable(w, showHost, fold = false) {
-  // 两种：任务在等资源（有任务名），整条队列受阻（被旧 gpu_queue 占着、暂停、目录不在）
-  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面；fold（总览）时每台只列前 TK_WAIT 条，其余折起（#605）
-  const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
-  const qs = w.filter(x => !x.name);
-  if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
+// 总览页排队汇总与池级去重（唯一实现，#859）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items，
+// 其余非池主机保留单机 waiting；旧快照无 pool.queue.items 时按 (project, root, queue, name) 对池共享项兜底去重。
+function homeWaitingData(hs) {
+  const hostMap = new Map((hs || []).map(h => [h.id, h]));
+  const pools = D.pool?.pools || [];
+  const poolHostIds = new Set();
+  const managedHostIds = new Set();
+  const poolHasItems = new Set();
+  const managedSharedLists = new Set();
+  const truncatedPools = [];
+  let omitted = 0;
+  const normListKey = (root, q) => {
+    if (!root || !q) return "";
+    const r = String(root).replace(/\/+$/, "");
+    const f = String(q).replace(/^\/+/, "");
+    return f.startsWith(r + "/") ? f : `${r}/${f}`;
+  };
+  const out = [];
+  for (const p of pools) {
+    const pHids = (p.hosts || []).map(x => x.id).filter(Boolean);
+    for (const hid of pHids) poolHostIds.add(hid);
+    if (Array.isArray(p.queue?.items)) {
+      poolHasItems.add(p.id);
+      for (const hid of pHids) managedHostIds.add(hid);
+      for (const rg of D.regs || []) {
+        if (rg.host !== p.host_id) continue;
+        for (const q of rg.queues || []) {
+          const lk = normListKey(q.root, q.jobs || q.queue);
+          if (lk) managedSharedLists.add(lk);
+        }
+      }
+      let shownTasks = 0;
+      for (const item of p.queue.items) {
+        if (isWaitTask(item)) shownTasks++;
+        if (item.shared) {
+          const lk = normListKey(item.root, item.queue);
+          if (lk) managedSharedLists.add(lk);
+        }
+        const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
+        out.push({...item, h, pool_id: p.id, pool_label: p.label});
+      }
+      const rawTotal = Number(p.queue.items_total);
+      const total = Number.isFinite(rawTotal) && rawTotal > shownTasks ? rawTotal : shownTasks;
+      if (total > shownTasks || p.queue.items_truncated) {
+        omitted += Math.max(0, total - shownTasks);
+        truncatedPools.push({id: p.id, label: p.label || p.id, shown: shownTasks, total});
+      }
+    }
+  }
+  const seenBlocked = new Set();
+  const seenFallback = new Set();
+  for (const h of hs || []) {
+    const ws = h.status?.waiting || [];
+    const inPool = poolHostIds.has(h.id);
+    const managedByPool = managedHostIds.has(h.id);
+    for (const w of ws) {
+      const shPid = typeof w.shared === "string" ? w.shared : "";
+      const lk = (!isOtherJob(w) && w.root && w.queue) ? normListKey(w.root, w.queue) : "";
+      const managedShared = (shPid && poolHasItems.has(shPid)) || (lk && managedSharedLists.has(lk));
+      if (isBlockedQueue(w)) {
+        const bk = (inPool || shPid || managedShared)
+          ? [shPid || h.pool_id || "", w.project || "", lk || `${w.root || ""}|${w.queue || ""}`, w.why || ""].join("|")
+          : null;
+        if (bk && seenBlocked.has(bk)) continue;
+        if (bk) seenBlocked.add(bk);
+        out.push({...w, h});
+      } else if (isWaitTask(w)) {
+        const foreignShared = !!(shPid && !poolHasItems.has(shPid));
+        if (managedShared || (managedByPool && !foreignShared)) continue;
+        if ((inPool || shPid) && !isOtherJob(w) && w.root && w.queue && w.name) {
+          const fk = [shPid || h.pool_id || "", w.project || "", lk, w.name].join("|");
+          if (seenFallback.has(fk)) continue;
+          seenFallback.add(fk);
+        }
+        out.push({...w, h});
+      }
+    }
+  }
+  const shownWait = out.filter(isWaitTask).length;
+  return {items: out, waitTotal: shownWait + omitted, omitted, truncatedPools};
+}
+const homeWaitingList = hs => homeWaitingData(hs).items;
+
+function waitHostById(hid) {
+  if (!hid) return null;
+  const h = (D.hosts || []).find(x => x.id === hid);
+  if (h) return h;
+  for (const p of D.pool?.pools || []) {
+    const ph = (p.hosts || []).find(x => x.id === hid);
+    if (ph) return ph;
+  }
+  return {id: hid, label: hid};
+}
+
+function waitWhereCell(x) {
+  if (x.shared) {
+    if (x.est_host) return `<td class="nw sm"><span class="mut">预计</span> ${esc(hostShort(waitHostById(x.est_host)))}</td>`;
+    return `<td class="nw sm mut">池内自动</td>`;
+  }
+  const h = x.h || waitHostById(x.host);
+  return `<td class="nw">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
+}
+
+function waitTaskCell(x) {
+  const anon = isOtherJob(x);
+  const caps = waitCapsules(x, {anon});
+  if (anon) {
+    return `<td><div class="w-task"><span class="dot" style="background:var(--faint)"></span><span class="mut">他人排队</span>${caps}</div></td>`;
+  }
+  const tp = x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : "";
+  const pLbl = x.project ? pname(x.project) : "";
+  const pLink = x.project && visibleProject(x.link || x.project) ? (x.link || x.project) : null;
+  const pHtml = pLbl
+    ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
+    : "";
+  return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}</div></td>`;
+}
+
+function waitingTable(w, showHost, foldOrOpts = false) {
+  // 新版统一简洁 6 列排队表（总览页与算力池页共用，主机页 showHost=false 为 5 列，#859）：
+  // 排位 | 任务（含卡数/独占胶囊，他人为匿名「他人排队」）| 落机（showHost）| 状态（分级短标签，tooltip 放原始 why）| 已等 | 预计开跑
+  // 同时兼容队列级受阻行（!name && !other），单独列在「队列受阻」。
+  const opts = typeof foldOrOpts === "object" && foldOrOpts !== null ? foldOrOpts : {fold: !!foldOrOpts};
+  const fold = !!opts.fold, flat = !!opts.flat, usePoolRank = !!opts.poolRank;
+  const limit = opts.limit ?? TK_WAIT, keyPrefix = opts.keyPrefix || "w";
+  const hi = x => {
+    if (x.shared) return -1;
+    const id = x.h?.id || x.host;
+    const i = D.hosts.findIndex(h => h.id === id);
+    return i < 0 ? 1e6 : i;
+  };
+  const rawJobs = (w || []).filter(isWaitTask);
+  const jobs = flat ? rawJobs : [...rawJobs].sort((a, b) => {
+    const ga = a.pool_id ? `p:${a.pool_id}` : `h:${hi(a)}`;
+    const gb = b.pool_id ? `p:${b.pool_id}` : `h:${hi(b)}`;
+    if (ga !== gb) {
+      if (a.pool_id && !b.pool_id) return -1;
+      if (!a.pool_id && b.pool_id) return 1;
+      if (a.pool_id && b.pool_id) return a.pool_id < b.pool_id ? -1 : 1;
+      return hi(a) - hi(b);
+    }
+    if (usePoolRank || a.pool_id != null || b.pool_id != null) {
+      if (a.pool_rank == null && b.pool_rank == null) return 0;
+      const ra = a.pool_rank ?? 1e9, rb = b.pool_rank ?? 1e9;
+      return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
+    }
+    const ra = a.pos?.n ?? 1e9, rb = b.pos?.n ?? 1e9;
+    return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
+  });
+  const qs = (w || []).filter(isBlockedQueue);
+  if (!(w || []).length) return `<div class="empty">没有在等的任务。</div>`;
   const groups = [];
-  for (const x of jobs) { const g = groups.at(-1); if (g && g.h === x.h) g.rows.push(x); else groups.push({h: x.h, rows: [x]}); }
-  const cols = showHost ? 7 : 6;
-  const row = x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
-    <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
-    <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
-    <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
-    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`;
-  const grp = g => { const k = "w:" + (g.h?.id ?? ""), f = fold ? tkFold(g.rows, TK_WAIT, tkPinW, k) : {rows: g.rows, hid: 0};
-    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : ""); };
-  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>`
+  const truncList = opts.waitMeta?.truncatedPools || [];
+  const truncByPool = new Map(truncList.map(tr => [tr.id, tr]));
+  if (flat) {
+    if (jobs.length) groups.push({key: keyPrefix, label: "", h: null, poolId: jobs[0]?.pool_id || null, rows: jobs});
+  } else {
+    for (const x of jobs) {
+      const gk = x.pool_id ? `p:${x.pool_id}` : (x.h?.id || x.host || "");
+      const g = groups.at(-1);
+      if (g && g.gk === gk) g.rows.push(x);
+      else groups.push({gk, key: `${keyPrefix}:${gk}`, label: x.pool_id ? (x.pool_label || x.pool_id) : (x.h ? hostShort(x.h) : ""), h: x.pool_id ? null : x.h, poolId: x.pool_id || null, rows: [x]});
+    }
+  }
+  const cols = showHost ? 6 : 5;
+  const row = (x, idx) => {
+    const anon = isOtherJob(x);
+    const sm = waitStateMeta(x);
+    const isPoolRow = usePoolRank || x.pool_id != null;
+    const rankNum = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
+    const rankHtml = rankNum != null
+      ? `#${rankNum}${x.pos?.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}`
+      : `<span class="mut">—</span>`;
+    const rTip = rankTip(x, jobs);
+    const stuck = !anon && !x.start ? (x.stuck || stuckWhy(x)) : null;
+    const staleNote = x.stale ? "主机 worker 状态已过期（显示最后已知等待状态）" : "";
+    const stWhy = anon
+      ? [sm.why, staleNote].filter(Boolean).join("\n")
+      : [x.why || sm.why, stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
+    const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">状态过期</span>` : ""}</td>`;
+    const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${stuck ? "：" + stuck : ""}` : "被临时指令挡住的不推演");
+    const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
+    return `<tr data-mk="${esc(mk)}">`
+      + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
+      + waitTaskCell(x)
+      + (showHost ? waitWhereCell(x) : "")
+      + stCell
+      + `<td class="r sm nw num">${x.since ? dur(D.generated - x.since) : `<span class="mut">—</span>`}</td>`
+      + `<td class="sm nw num" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td>`
+      + `</tr>`;
+  };
+  const grp = g => {
+    const f = fold ? tkFold(g.rows, limit, tkPinW, g.key) : {rows: g.rows, hid: 0, open: false};
+    const what = g.label ? `${esc(g.label)} ` : "";
+    const lnk = g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : "";
+    const tr = g.poolId ? truncByPool.get(g.poolId) : null;
+    const moreN = tr ? Math.max(0, tr.total - tr.shown) : 0;
+    const truncRow = tr && moreN > 0
+      ? `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，快照仅保留前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`
+      : "";
+    return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk) + truncRow;
+  };
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("排位顺序（悬停查看公平份额排位解释）")}>排位</th><th>任务</th>${showHost ? "<th>落机</th>" : ""}<th>状态</th><th class="r">已等</th><th ${tip("worker 推演（按同一套放行规则）预计开跑时刻")}>预计开跑</th></tr>`
     + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
   if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
-    <td class="sm">${esc(x.queue.replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
+    <td class="sm">${esc((x.queue || "").replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${x.h ? esc(hostShort(x.h)) : `<span class="mut">—</span>`}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
   return s;
 }
 

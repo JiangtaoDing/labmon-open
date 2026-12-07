@@ -42,7 +42,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -2694,14 +2694,16 @@ _PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/null")
 
 
 def _py_consts() -> dict[str, str]:
-    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4、#812）。"""
+    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4、#812、#859）。"""
     from .caps import feature_meta
     from .push import all_cats_meta
     from .records import REPORT_PENDING_LABEL, REPORT_TRIAGE
+    from .worker.pure import wait_states_meta
     return {
         "report_triage": json.dumps({"statuses": [list(x) for x in REPORT_TRIAGE], "pending": REPORT_PENDING_LABEL}, ensure_ascii=False),
         "feature_meta": json.dumps(feature_meta(), ensure_ascii=False),
         "push_cats": json.dumps(all_cats_meta(), ensure_ascii=False),
+        "wait_states": json.dumps(wait_states_meta(), ensure_ascii=False),
     }
 
 
@@ -2871,10 +2873,70 @@ def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_pre
     return html
 
 
+def _normalize_waiting_rows(rows: list) -> list:
+    """离线导出/渲染 overview.html 时对未规范化的旧快照等待行按唯一实现补齐 state 与 gpu_n（不原地修改入参，#859）。"""
+    if not any(isinstance(w, dict) and (w.get("state") not in WAIT_STATE_MAP or w.get("gpu_n") is None) for w in rows):
+        return rows
+    out = []
+    for w in rows:
+        if not isinstance(w, dict):
+            out.append(w)
+            continue
+        nw = dict(w)
+        if nw.get("state") not in WAIT_STATE_MAP:
+            nw["state"] = wait_state(nw)
+        if nw.get("gpu_n") is None:
+            gn = waiting_gpu_n(nw)
+            if gn is not None:
+                nw["gpu_n"] = gn
+        out.append(nw)
+    return out
+
+
+def _normalize_overview_waiting(data: dict) -> dict:
+    """确保渲染给 overview.html 的数据（含离线旧快照导出）里所有 waiting / pool.queue.items 均已经唯一实现规范化。"""
+    if not isinstance(data, dict):
+        return data
+    changed = False
+    out = data
+    hosts = data.get("hosts")
+    if isinstance(hosts, list):
+        nhosts = None
+        for i, h in enumerate(hosts):
+            st = h.get("status") if isinstance(h, dict) else None
+            ws = st.get("waiting") if isinstance(st, dict) else None
+            if isinstance(ws, list):
+                nws = _normalize_waiting_rows(ws)
+                if nws is not ws:
+                    if nhosts is None:
+                        nhosts = list(hosts)
+                    nhosts[i] = {**h, "status": {**st, "waiting": nws}}
+        if nhosts is not None:
+            out = {**out, "hosts": nhosts}
+            changed = True
+    pool_d = data.get("pool")
+    if isinstance(pool_d, dict) and isinstance(pool_d.get("pools"), list):
+        npools = None
+        for i, p in enumerate(pool_d["pools"]):
+            q = p.get("queue") if isinstance(p, dict) else None
+            items = q.get("items") if isinstance(q, dict) else None
+            if isinstance(items, list):
+                nitems = _normalize_waiting_rows(items)
+                if nitems is not items:
+                    if npools is None:
+                        npools = list(pool_d["pools"])
+                    npools[i] = {**p, "queue": {**q, "items": nitems}}
+        if npools is not None:
+            out = {**(out if changed else data), "pool": {**pool_d, "pools": npools}}
+    return out
+
+
 def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None) -> str:
     """把模板（page.html / overview.html / login.html）渲染成静态页：
     - asset_prefix 为 None（默认，file:// 离线导出与预览）：单文件内联所有脚本与样式；
     - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460、#519）：拆出带内容哈希的静态 JS/CSS，仅内联紧凑 JSON DATA 与 ME。"""
+    if tpl == "overview.html" and isinstance(data, dict):
+        data = _normalize_overview_waiting(data)
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
     return render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix)
 

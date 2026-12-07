@@ -205,8 +205,8 @@ function alertsOf(h) {
   for (const w of missW(h)) {
     if (!w.project || !LIVE || !ME?.admin || D.projects.some(p => p.id === w.project)) add("user", `${h.label}：${w.name} ${w.why}`);
   }
-  for (const w of (h.status?.waiting || []).filter(w => w.dep && w.dep !== "wait")) add("agent", `${h.label}：${pname(w.project)} 的 ${w.name} ${w.why}`);
-  for (const w of (h.status?.waiting || []).filter(w => w.cpu_wait)) add("agent", `${h.label}：${pname(w.project)} 的 ${w.name} 因 CPU 被挡 ${dur(w.cpu_wait)}：${w.why}`);
+  for (const w of (h.status?.waiting || []).filter(w => !w.other && w.dep && w.dep !== "wait")) add("agent", `${h.label}：${pname(w.project)} 的 ${w.name} ${w.why}`);
+  for (const w of (h.status?.waiting || []).filter(w => !w.other && w.cpu_wait)) add("agent", `${h.label}：${pname(w.project)} 的 ${w.name} 因 CPU 被挡 ${dur(w.cpu_wait)}：${w.why}`);
   for (const w of h.borrow?.late || []) add("both", `${h.label}：${pname(w.project)} 的 ${laneName(laneOf(h, w), [h])} 还有 ${w.n} 个任务不会在这台放行：${w.why}；${h.borrow.late_say}`);   // borrow.late_jobs、late_say
   const th = h.status?.throttle;
   if (th?.alert && (th.over?.length || th.other >= 1)) add("both", thrText(h));   // CPU 持续被配额限流且有超核任务或外部抢核（worker 判的，#39、#221）

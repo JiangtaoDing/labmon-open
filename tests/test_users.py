@@ -1247,9 +1247,18 @@ class ViewTest(UsersBase):
         self.assertTrue(st["external"][0]["other"])
         self.assertIsNone(st["external"][0]["project"])
 
-        # waiting / queues / todo / plan / voided / throttle / overrides / local；前端零消费的后端内部字段彻底剔除（#518）
-        self.assertEqual([w["name"] for w in st["waiting"]], ["my_wait"])
+        # waiting（#859：非本人等待项改为严格白名单匿名占位）/ queues / todo / plan / voided / throttle / overrides / local；前端零消费的后端内部字段彻底剔除（#518）
+        self.assertEqual([w["name"] for w in st["waiting"]], ["my_wait", None])
         self.assertEqual(st["waiting"][0]["pos"]["behind"], [None, "他人任务"])
+        aw = st["waiting"][1]
+        self.assertTrue(aw["other"])
+        self.assertIsNone(aw["project"])
+        self.assertIsNone(aw["name"])
+        self.assertEqual(aw["pos"], {"n": 1, "barrier": True})
+        self.assertEqual(aw["state"], "dep")
+        self.assertEqual(aw["why"], "等待前置依赖完成")
+        for forbidden in ("root", "queue", "est", "cmd", "link", "miss", "dep", "held", "cpu_wait"):
+            self.assertNotIn(forbidden, aw)
         self.assertEqual([q["project"] for q in st["queues"]], ["my-proj"])
         self.assertEqual([t["project"] for t in st["todo"]], ["my-proj"])
         self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj"])
@@ -2162,6 +2171,196 @@ worker_home = "/data/w"
         # 共享 snap 原对象未被原地修改
         self.assertEqual((snap["hosts"][0]["op_kind"], snap["hosts"][0]["op_label"]), ("swap", "换人中"))
         self.assertEqual(snap["hosts"][0]["health"]["why"], "正在换人")
+
+    def test_pool_queue_privacy_zero_leak_dual_order_and_cli_compat(self):
+        """#859：普通用户看他人等待/池排队严格走 _anon_waiting 零泄露白名单（含不可见 est_host 裁剪）、双序防串缓存防原地修改，且不误伤 other_load 与 format_status。"""
+        import copy
+        from labmon import config as CF
+        from labmon import overview as O
+        from labmon.worker import cli as WC
+        from labmon.worker import pure as WP
+
+        T0 = 1_760_000_000.0
+        hosts_toml = """
+[pools.a100]
+label = "A100 共有池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+exclusive = true
+
+[[hosts]]
+id = "h1"
+label = "节点 1"
+ssh = "root@10.0.0.1"
+worker_home = "/data/lab/labmon"
+
+[[hosts]]
+id = "h2"
+label = "节点 2"
+ssh = "root@10.0.0.2"
+worker_home = "/data/lab/labmon"
+
+[[hosts]]
+id = "secret-borrow"
+label = "隐藏借用机"
+ssh = "root@10.0.0.9"
+worker_home = "/data/lab/labmon"
+"""
+        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+
+        secret_tokens = [
+            "bob-secret-proj", "bob_secret_job", "/data/bob/ultra-secret",
+            "jobs/bob_hidden.txt", "bob_upstream_model_v9", "secret-borrow",
+            "bob_blocked_queue",
+        ]
+        raw_waiting = [
+            {"kind": "queue", "project": "bob-secret-proj", "name": "bob_secret_job",
+             "root": "/data/bob/ultra-secret", "queue": "jobs/bob_hidden.txt", "link": "bob-secret-proj",
+             "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "est": {"vram": 40, "ram": 32, "src": "bob_hist"},
+             "why": "独占：等 bob-secret-proj/bob_upstream_model_v9 腾空", "since": T0 - 2400, "start": T0 + 600,
+             "pos": {"n": 1, "ratio": 0.1, "puse": 0.5, "barrier": True, "behind": ["bob-secret-proj", "bob_upstream_model_v9"]}},
+            {"kind": "queue", "project": "bob-secret-proj", "name": None,
+             "root": "/data/bob/ultra-secret", "queue": "jobs/bob_blocked_queue.txt",
+             "why": "目录不存在：/data/bob/ultra-secret"},
+            {"kind": "queue", "project": "alice-proj", "name": "alice_job_1",
+             "root": "/data/alice/p1", "queue": "jobs/a.txt", "link": "alice-proj",
+             "gpu_n": 1, "code": "vram", "why": "显存不够", "since": T0 - 300, "start": T0 + 1800,
+             "pos": {"n": 2, "ratio": 1.2, "barrier": False, "behind": ["bob-secret-proj", "bob_secret_job"]}},
+        ]
+        pool_items = [
+            {**raw_waiting[0], "shared": "a100", "host": None, "est_host": "secret-borrow", "state": "excl", "pool_rank": 1},
+            {**raw_waiting[2], "shared": "a100", "host": None, "est_host": "secret-borrow", "state": "vram", "pool_rank": 2},
+            {"kind": "queue", "project": "bob-secret-proj", "name": "bob_backlog_secret",
+             "root": "/data/bob/ultra-secret", "queue": "jobs/bob_hidden.txt",
+             "shared": "a100", "backlog": True, "host": None, "est_host": "h2",
+             "gpu_n": 4, "excl": None, "state": "backlog", "why": "等 /data/bob/ultra-secret 待认领",
+             "since": None, "start": T0 + 3600, "pos": None, "pool_rank": 3},
+        ]
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        pm = CF.pools()
+        sd = Path(self.tmp.name) / "state" / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+        st1 = {"t": T0, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "external": [], "gpu_procs": [],
+               "waiting": copy.deepcopy(raw_waiting), "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []}}
+        h1_e = O._host_entry(hcfg["h1"], {"status": st1}, None, False, None, sd, T0, pool_map=pm)
+        h2_e = O._host_entry(hcfg["h2"], {"status": {**st1, "waiting": []}}, None, False, None, sd, T0, pool_map=pm)
+        snap = {
+            "generated": T0, "hosts": [h1_e, h2_e],
+            "projects": [{"id": "alice-proj", "title": "Alice 项目", "owner": "alice"}],
+            "archived": [], "colors": {"alice-proj": "#111111", "bob-secret-proj": "#222222"},
+            "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None,
+            "pool": {"pools": [{
+                "id": "a100", "host_id": "pool:a100", "label": "A100 共有池", "exclusive": True,
+                "members": ["alice", "bob"], "member_weights": {}, "shares": [],
+                "hosts": [{"id": "h1", "label": "节点 1", "online": True, "gpus": 1, "free_gpus": 0, "running": 0, "queued": 2},
+                          {"id": "h2", "label": "节点 2", "online": True, "gpus": 1, "free_gpus": 0, "running": 0, "queued": 0}],
+                "online": 2, "total": 2, "gpus": 2, "free_gpus": 0, "running": 0, "queued": 2,
+                "queue": {"lists": 2, "claims": {}, "backlog": 1, "items": copy.deepcopy(pool_items)},
+            }]},
+            "notices": [], "wake": [], "lan": {"ok": True}, "server": {"role": "primary"},
+        }
+        snap_before = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+
+        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else ("bob" if p == "bob-secret-proj" else None)), \
+             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
+            # 同进程双序调用：先管理员后普通用户，再先普通用户后管理员
+            va1 = U.view(boss, snap)
+            vu1 = U.view(alice, snap)
+            vu2 = U.view(alice, snap)
+            va2 = U.view(boss, snap)
+
+        # 1. 原始共享 snap 零原地修改
+        self.assertEqual(json.dumps(snap, ensure_ascii=False, sort_keys=True), snap_before)
+
+        # 2. 管理员全量明细（且 colors/proj_meta 自动覆盖仅排队项目 bob-secret-proj）
+        for va in (va1, va2):
+            pitems = va["pool"]["pools"][0]["queue"]["items"]
+            self.assertEqual([x["name"] for x in pitems], ["bob_secret_job", "alice_job_1", "bob_backlog_secret"])
+            self.assertEqual(pitems[0]["est_host"], "secret-borrow")
+            self.assertIn("bob-secret-proj", va["colors"])
+            self.assertIn("bob-secret-proj", va["proj_meta"])
+
+        # 3. 普通用户严苛零泄露断言（整个 JSON 序列化后不含任何他人敏感词与不可见主机名）
+        for vu in (vu1, vu2):
+            blob = json.dumps(vu, ensure_ascii=False)
+            for tok in secret_tokens:
+                self.assertNotIn(tok, blob, f"普通用户视图泄露了敏感串：{tok}")
+            self.assertNotIn("bob_backlog_secret", blob)
+            # status.waiting：他人任务匿名占位 + 本人任务保留完整明细 + 他人队列级受阻（name=None）被丢弃
+            ws = vu["hosts"][0]["status"]["waiting"]
+            self.assertEqual(len(ws), 2)
+            self.assertEqual((ws[0]["other"], ws[0]["name"], ws[0]["project"], ws[0]["gpu_n"], ws[0]["excl"], ws[0]["state"], ws[0]["pos"]),
+                             (True, None, None, 2, "gpu", "excl", {"n": 1, "barrier": True}))
+            self.assertEqual((ws[1]["name"], ws[1]["pos"]["behind"]), ("alice_job_1", [None, "他人任务"]))
+            # pool.queue.items：3 条都在，本人 1 条 + 他人匿名 2 条，不可见 est_host secret-borrow 均被裁为 None，可见 h2 保留
+            pitems = vu["pool"]["pools"][0]["queue"]["items"]
+            self.assertEqual(len(pitems), 3)
+            self.assertTrue(pitems[0]["other"] and "est_host" not in pitems[0])
+            self.assertEqual((pitems[1]["name"], pitems[1].get("est_host")), ("alice_job_1", None))
+            self.assertEqual((pitems[2]["other"], pitems[2]["gpu_n"], pitems[2]["est_host"], pitems[2]["state"]),
+                             (True, 4, "h2", "backlog"))
+
+            # 4. other_load 与 format_status 不被 other=True 匿名等待行误伤或重复计数
+            st_u = vu["hosts"][0]["status"]
+            ol_orig = WP.other_load(st1, {"alice-proj"})
+            ol_view = WP.other_load(st_u, {"alice-proj"})
+            self.assertEqual(ol_view["queued"], ol_orig["queued"])
+            txt = WC.format_status(st_u, up=True, pid=100, projects={"alice-proj"}, now=T0)
+            self.assertIn("alice_job_1", txt)
+            self.assertNotIn("None", txt)
+            self.assertNotIn("bob_secret_job", txt)
+
+        # 5. 旧版 worker（waiting 未写 shared）自动按 shared_lists 推断 shared；不可见池 id 在匿名行中收紧为 True 不泄露
+        st_infer = {
+            "t": T0, "info": {"gpus": []}, "running": [], "external": [], "gpu_procs": [],
+            "shared_lists": [
+                {"root": "/data/bob/ultra-secret", "jobs": "jobs/vis.txt", "project": "bob-secret-proj", "pool": "a100"},
+                {"root": "/data/bob/ultra-secret", "jobs": "jobs/hid.txt", "project": "bob-secret-proj", "pool": "secret-pool-id"},
+            ],
+            "waiting": [
+                {"kind": "queue", "project": "bob-secret-proj", "name": "j_vis", "root": "/data/bob/ultra-secret", "queue": "jobs/vis.txt",
+                 "gpu_n": 1, "why": "显存不够", "since": T0 - 60, "pos": {"n": 1, "barrier": False}},
+                {"kind": "queue", "project": "bob-secret-proj", "name": "j_hid", "root": "/data/bob/ultra-secret", "queue": "jobs/hid.txt",
+                 "gpu_n": 1, "why": "显存不够", "since": T0 - 30, "pos": {"n": 2, "barrier": False}},
+            ],
+            "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+        }
+        cleaned_u = U._clean_host({"id": "b_aid", "status": st_infer}, {"alice-proj"}, admin=False, vis_hosts={"h1", "b_aid"}, vis_pools={"a100"})
+        w_u = cleaned_u["status"]["waiting"]
+        self.assertEqual(w_u[0]["shared"], "a100")
+        self.assertIs(w_u[1]["shared"], True)
+        self.assertNotIn("secret-pool-id", json.dumps(cleaned_u, ensure_ascii=False))
+
+        # 6. 池排队截断（items_total=3000, items_truncated=True）对普通池成员原样透传纯数字总数，同时继续保持零泄露与不可见池裁剪
+        from labmon import pool as PO
+        snap_trunc_pool = copy.deepcopy(snap["pool"])
+        snap_trunc_pool["pools"][0]["queue"]["items_total"] = 3000
+        snap_trunc_pool["pools"][0]["queue"]["items_truncated"] = True
+        with mock.patch("labmon.users._read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else "bob"), \
+             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
+            ps_u = PO.summary(snap_trunc_pool, alice)
+        pq_u = ps_u["pools"][0]["queue"]
+        self.assertEqual((pq_u["items_total"], pq_u["items_truncated"], len(pq_u["items"])), (3000, True, 3))
+        blob_p = json.dumps(ps_u, ensure_ascii=False)
+        for tok in secret_tokens:
+            self.assertNotIn(tok, blob_p)
+
+        # 7. _anon_waiting 保留 stale=True 标记且零泄露；collect._normalize_overview_waiting 对旧快照非原地补齐 state/gpu_n
+        from labmon import collect as C
+        anon_stale = U._anon_waiting({**raw_waiting[0], "stale": True}, vis_hosts={"h1"}, vis_pools={"a100"})
+        self.assertIs(anon_stale.get("stale"), True)
+        self.assertNotIn("bob_secret_job", json.dumps(anon_stale, ensure_ascii=False))
+        legacy_snap = {"hosts": [{"id": "h1", "status": {"waiting": [
+            {"kind": "queue", "project": "alice-proj", "name": "old_w", "why": "要 2 张 GPU，显存不够", "pos": {"n": 1}},
+        ]}}]}
+        norm_snap = C._normalize_overview_waiting(legacy_snap)
+        self.assertNotIn("state", legacy_snap["hosts"][0]["status"]["waiting"][0])
+        nw0 = norm_snap["hosts"][0]["status"]["waiting"][0]
+        self.assertEqual((nw0["state"], nw0["gpu_n"]), ("vram", 2))
 
 
 if __name__ == "__main__":

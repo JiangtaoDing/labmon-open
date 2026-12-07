@@ -1761,6 +1761,34 @@ const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span cl
 // 设置页开关、记录页「推送」分类与 #/me/push 最近 5 条推送共用同一份中文映射与色标口径
 const PUSH_CATS_DEF = /*__PY:push_cats__*/null;
 const PUSH_CAT_MAP = Object.fromEntries((PUSH_CATS_DEF || []).map(c => [c.id, c]));
+// 等待状态唯一规范表（#859）：只在 worker.pure.WAIT_STATES 定义，出页面时由 collect._py_consts 注入；
+// 总览页、算力池页与主机页排队表共用同一短标签、色调与安全短文案口径
+const WAIT_STATES_DEF = /*__PY:wait_states__*/null;
+const WAIT_STATE_MAP = Object.fromEntries((WAIT_STATES_DEF || []).map(([code, label, tone, why]) => [code, {code, label, tone, why}]));
+const isWaitTask = w => !!(w && (w.name || w.other));
+const isBlockedQueue = w => !!(w && !w.name && !w.other);
+// 等待/排队状态短码与所需卡数统一由后端唯一实现 worker.pure.wait_state / waiting_gpu_n 写入快照（#859），
+// 前端仅读取已规范化字段并查表渲染短标签/色调/安全短文案，绝不保留第二套平行分类或正则推断。
+const waitStateCode = w => (w && typeof w === "object" && w.state && WAIT_STATE_MAP[w.state]) ? w.state : "other";
+function waitStateMeta(w) {
+  const code = waitStateCode(w);
+  const base = WAIT_STATE_MAP[code] || WAIT_STATE_MAP.other || {code: "other", label: "资源等待", tone: "info", why: "等待可用资源"};
+  if (code === "cpu" && w && w.cpu_wait) return {...base, tone: "warn"};
+  return base;
+}
+const waitGpuN = w => (w && typeof w === "object" && typeof w.gpu_n === "number" && Number.isInteger(w.gpu_n) && w.gpu_n >= 0) ? w.gpu_n : null;
+function waitCapsules(w, {anon = false} = {}) {
+  const out = [];
+  if (!anon && w.kind === "slot") out.push(`<span class="badge b-mute w-cap">单元</span>`);
+  const gn = waitGpuN(w);
+  if (w.excl === "host") out.push(`<span class="badge b-warn w-cap">独占整机</span>`);
+  else {
+    if (gn != null && gn > 0) out.push(`<span class="badge b-mute w-cap num">${gn}卡</span>`);
+    else if (gn === 0) out.push(`<span class="badge b-mute w-cap">纯CPU</span>`);
+    if (w.excl) out.push(`<span class="badge b-warn w-cap">独占</span>`);
+  }
+  return out.join("");
+}
 const pushCatLabel = id => PUSH_CAT_MAP[id]?.label || id || "未分类";
 const pushCatsFor = (isAdmin, {includeExtra = false} = {}) =>
   (PUSH_CATS_DEF || []).filter(c => (isAdmin || !c.admin) && (includeExtra || c.configurable));

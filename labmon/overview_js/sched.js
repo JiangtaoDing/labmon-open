@@ -1097,9 +1097,24 @@ function poolPage() {
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), showFull, now)).join("")}</div>`
       : `<div class="empty">这个池里还没有配置主机。</div>`;
     const q = p.queue || {};
-    const queueHtml = (q.lists || q.backlog)
-      ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">共享队列</span></div><div class="pq-empty sm mut">${esc(poolQueueText({queue: q}))}</div></div>`
-      : `<div class="pq-empty sm mut">当前没有共享清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，池内各台按公平份额逐行认领</div>`;
+    const qItems = Array.isArray(q.items) ? q.items : [];
+    const qTotal = q.items_total ?? qItems.length;
+    const qOther = qItems.filter(isOtherJob).length, qOwn = qItems.length - qOther;
+    const qTrunc = !!(q.items_truncated || qTotal > qItems.length);
+    const qCntText = qOther > 0
+      ? (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}：本人 ${qOwn} / 他人 ${qOther}）` : `共 ${qTotal} · 本人 ${qOwn} / 他人 ${qOther}`)
+      : (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}）` : `共 ${qTotal}`);
+    let queueHtml = "";
+    if (qItems.length) {
+      const qRows = qItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
+      const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal}]} : null;
+      queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">排队中</span><span class="badge b-mute pq-cnt num">${esc(qCntText)}</span><span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`
+        + waitingTable(qRows, true, {fold: true, limit: 8, keyPrefix: "pq:" + p.id, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
+    } else if (q.lists || q.backlog) {
+      queueHtml = `<div class="pq-empty sm mut">当前无排队任务 · ${esc(poolQueueText({queue: q}))}</div>`;
+    } else {
+      queueHtml = `<div class="pq-empty sm mut">当前没有共享清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，池内各台按公平份额逐行认领</div>`;
+    }
     const metaParts = [memTag, `<span class="sm mut">${esc(poolQueueText(p))}</span>`].filter(Boolean);
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
@@ -1847,28 +1862,60 @@ async function schedAct(act, pid) {
 // 等待表的排位解释：worker 的 admit 逐条比的（fair_key：这人的用量、同一人里的优先、用量 ÷ 权重、先来先跑；屏障），同一台主机上排在它前面的是谁
 // 普通用户视角下 D.sched.projects 不含他人项目（#441）：元数据不可见时省略权重与归属，不误写默认「权重 1」或「看板上没有的项目」
 function rankTip(x, ws) {
-  if (!x.pos) return x.held ? "被临时指令挡住，不参与排队" : x.dep ? "依赖还没满足，不参与排队（满足后从那时起排）" : "";
-  const P = x.pos, cap = D.sched?.cap_min ?? 30, same = ws.filter(y => y.h === x.h && y.pos), prev = same.find(y => y.pos.n === P.n - 1);
-  const sp = y => D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
-  const mate = !!prev && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
+  const cap = D.sched?.cap_min ?? 30;
+  const isPoolRow = x.pool_id != null;
+  if (isOtherJob(x)) {
+    const sm = waitStateMeta(x);
+    const rN = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
+    const lines = [rN != null ? `他人排队 · 排第 ${rN}` : "他人排队"];
+    if (x.pos?.barrier) lines.push(`等满 ${cap} 分钟已成屏障：后面的仅放其放行前跑得完的任务`);
+    if (x.since) lines.push(`已等 ${dur(D.generated - x.since)}`);
+    lines.push(`状态：${sm.why}`);
+    return lines.join("\n");
+  }
+  if (!x.pos) {
+    if (x.held) return x.held === "paused" ? "清单已暂停，不参与排队" : "被临时指令挡住，不参与排队";
+    if (x.dep) return "依赖还没满足，不参与排队（满足后从那时起排）";
+    if (x.backlog) return x.pool_rank != null ? `池内待认领积压 · 顺位 #${x.pool_rank}，按公平份额与空卡顺序自动认领` : "池内待认领积压，按公平份额与空卡顺序自动认领";
+    return "";
+  }
+  const P = x.pos;
+  const rankN = isPoolRow ? (x.pool_rank ?? P.n) : P.n;
+  const same = isPoolRow
+    ? ws.filter(y => y.pool_id === x.pool_id && (y.pool_rank != null || y.pos))
+    : ws.filter(y => !y.pool_id && y.h && y.h === x.h && y.pos);
+  const prev = isPoolRow && x.pool_rank != null
+    ? same.find(y => y.pool_rank === x.pool_rank - 1)
+    : same.find(y => y.pos?.n === P.n - 1);
+  const sp = y => !isOtherJob(y) && D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
+  const mate = !!prev && !isOtherJob(prev) && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
+  const prevName = !prev ? "" : isOtherJob(prev) ? "他人排队" : (prev.project === x.project ? prev.name : pname(prev.project));
+  const pp = prev?.pos;
   const ahead = !prev ? "没有排在它前面的"
-    : prev.pos.starve && !P.starve ? `前面的 ${prev.project === x.project ? prev.name : pname(prev.project)} 已等满 ${dur(prev.pos.starve * 60)}，排到最前（防饿死）`
-    : prev.pos.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
-    : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
-      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${prev.pos.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
-               : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
-    : prev.pos.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
-    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : prev.pos.ratio < P.ratio ? `前面的 ${pname(prev.project)} 是 ${prev.pos.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${prev.pos.ratio}，它先来`;
-  return [`${hostShort(x.h)} 上在等的 ${same.length} 个里排第 ${P.n}`,
+    : isOtherJob(prev) ? `前面是他人排队${pp?.barrier ? "（已成屏障）" : ""}`
+    : !pp ? `前面是 ${prevName}`
+    : pp.starve && !P.starve ? `前面的 ${prevName} 已等满 ${dur(pp.starve * 60)}，排到最前（防饿死）`
+    : pp.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
+    : !mate && (pp.puse ?? 0) < (P.puse ?? 0) - 1e-9
+      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${pp.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`
+               : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`)
+    : pp.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
+    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : (pp.ratio != null && P.ratio != null && pp.ratio < P.ratio) ? `前面的 ${pname(prev.project)} 是 ${pp.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${pp.ratio ?? P.ratio}，它先来`;
+  const hostObj = x.h || waitHostById(x.host);
+  const where = isPoolRow ? (x.pool_label || "算力池") : (hostObj ? hostShort(hostObj) : "主机");
+  const headLine = isPoolRow
+    ? `${where} 池内排队第 ${rankN} 位（共 ${same.length} 个${x.pool_rank != null && P.n != null && x.pool_rank !== P.n ? `；单机排位 #${P.n}` : ""}）`
+    : `${where} 上在等的 ${same.length} 个里排第 ${P.n}`;
+  return [headLine,
     ...(P.owner_prio ? ["机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行"] : []),
     ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
       ? `先比人：${sx ? who(sx) : "所属人员"}名下竞争期用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
       : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的竞争期用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
-    `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`,
+    ...(P.ratio != null ? [`轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`] : [ahead]),
     `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.starve ? `，等满 ${dur(P.starve * 60)}，排到所有没等这么久的前面（防饿死）` : "")
       + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：${P.starve ? "前后的" : "后面的"}都只放它放行前跑得完的`
-      : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先` : D.generated - x.since < cap * 60 ? `，还没等满 ${cap} 分钟` : ""),
+      : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先` : (x.since && D.generated - x.since < cap * 60) ? `，还没等满 ${cap} 分钟` : ""),
     `在等：${x.why}`].join("\n");
 }
 
@@ -2085,7 +2132,7 @@ const CAP_OLD = 180;               // 验证码取来超过这么多秒就提示
 const capAge = () => { const s = (Date.now() - FCAP.t) / 1000; return s < 60 ? "刚取的" : `${Math.floor(s / 60)} 分钟前取的` + (s > CAP_OLD ? "，可能已过期：点验证码换一张" : ""); };
 setInterval(() => { const el = document.getElementById("capage"); if (el && FCAP) { el.textContent = capAge(); el.classList.toggle("rn-err", (Date.now() - FCAP.t) / 1000 > CAP_OLD); } }, 10000);
 // 缺本地文件又补不了的等待项（worker 等待项的 miss）：提醒、概况条与本地依赖表都按它认
-const missW = h => (h.status?.waiting || []).filter(w => w.miss);
+const missW = h => (h.status?.waiting || []).filter(w => !w.other && w.miss);
 // 本地依赖续租、换容器后怎么补（worker 的 local.jobs 的 how：copy 从共享盘主副本拷 / redo 命令自己重算 / mixed 两种都有 / null 补不了）
 // 拷贝按共享盘约 100 MB/s 估时
 const healText = rs => { const how = new Set(rs.map(r => r.heal ? r.how || "redo" : "fail")), b = rs.reduce((s, r) => s + (r.how === "copy" ? r.bytes : 0), 0);

@@ -844,8 +844,16 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .prc-ptag .dot { width: 6px; height: 6px; flex: none; }
 .prc-pcnt { color: var(--muted); font-weight: 500; }
 .pq-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
-.pq-hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.pq-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 6px; }
+.pq-cnt { font-weight: 500; }
 .pq-empty { margin-top: 10px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
+.w-task { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.w-task .dot { flex: none; }
+.w-proj { color: var(--muted); white-space: nowrap; }
+a.w-proj { color: var(--muted); text-decoration: none; }
+a.w-proj:hover { color: var(--accent); text-decoration: underline; }
+.w-nm { font-weight: 550; overflow-wrap: anywhere; }
+.w-cap { font-size: 10.5px; padding: 0 5px; line-height: 16px; }
 .pool-cand { padding: 8px 12px; }
 .pcand-sum { display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; font-size: 12.5px; -webkit-tap-highlight-color: transparent; }
 .pcand-sum::-webkit-details-marker { display: none; }
@@ -1467,19 +1475,19 @@ html.drw-on { overflow: hidden; }
 #drw .waittbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: baseline; }
 #drw .waittbl tr:last-child { border-bottom: 0; }
 #drw .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
-#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 2; order: 2; justify-self: end; }
+#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
 #drw .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; }
-#drw .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; font-weight: 600; }
+#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
+#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1 / -1; order: 5; }
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 5; }
+#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before,
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "已等"; display: inline; margin-right: 4px; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6),
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 1; order: 6; }
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 2; order: 6; justify-self: end; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before,
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "已等"; display: inline; margin-right: 4px; }
-#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7),
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { grid-column: 2; order: 7; justify-self: end; }
-#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before,
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "预计开始"; display: inline; margin-right: 4px; }
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "预计开跑"; display: inline; margin-right: 4px; }
 #drw .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
 #drw .waittbl.wqtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
 #drw .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; font-weight: 600; }
@@ -1958,23 +1966,23 @@ body.more-open { overflow: hidden; }
   .jobtbl tr.detail { display: block; }
   .jobtbl tr.detail > td { display: block; width: 100%; padding: 8px 10px; border-radius: 6px; }
 
-  /* 等待任务表、队列受阻表、项目表、算力池表、最近跑完、临时指令 */
+  /* 等待任务表（新版 6 列：排位 | 任务 | 落机 | 状态 | 已等 | 预计开跑；no-host 5 列）、队列受阻表、项目表、算力池表、最近跑完、临时指令 */
   .waittbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: baseline; }
   .waittbl tr:last-child { border-bottom: 0; }
   .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
-  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 2; order: 2; justify-self: end; }
+  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
   .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; }
-  .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; font-weight: 600; }
+  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
+  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1 / -1; order: 5; }
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 5; }
+  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before,
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "已等"; display: inline; margin-right: 4px; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6),
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 1; order: 6; }
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 2; order: 6; justify-self: end; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before,
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "已等"; display: inline; margin-right: 4px; }
-  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7),
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { grid-column: 2; order: 7; justify-self: end; }
-  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before,
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "预计开始"; display: inline; margin-right: 4px; }
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "预计开跑"; display: inline; margin-right: 4px; }
   .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
   .waittbl.wqtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
   .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; font-weight: 600; }

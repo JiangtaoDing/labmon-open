@@ -1833,3 +1833,118 @@ def parse_iso_time(s, tz_offset=None):
         return None
 
 
+# ---------- 等待状态唯一短码/短标签与所需卡数提取（#859，看板/脱敏/前端共用，Python 3.8 纯标准库） ----------
+# 每项：(状态短码, 短标签, 色调 bad|warn|info|mute, 普通用户匿名占位安全短文案——绝不含项目名/任务名/路径/主机名)
+WAIT_STATES = (
+    ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
+    ("miss", "缺文件", "bad", "缺少本地文件"),
+    ("lease", "超租期", "bad", "截止前跑不完"),
+    ("nofit", "规格不符", "bad", "当前主机资源规格不足"),
+    ("paused", "已暂停", "mute", "已暂停或停止放行"),
+    ("dep", "等依赖", "warn", "等待前置依赖完成"),
+    ("excl", "等独占排空", "warn", "等待独占资源排空"),
+    ("gang", "等成组齐备", "info", "等待成组任务齐备"),
+    ("tag", "等并发上限", "info", "等待同类任务并发配额"),
+    ("vram", "等显存", "info", "等待可用显存"),
+    ("cpu", "等 CPU", "info", "等待可用 CPU"),
+    ("ram", "等内存", "info", "等待可用内存"),
+    ("fair", "公平排位", "info", "按公平份额排队等待"),
+    ("backlog", "待认领", "mute", "共享队列待认领排队"),
+    ("other", "资源等待", "info", "等待可用资源"),
+)
+WAIT_STATE_MAP = {k: {"code": k, "label": lab, "tone": tone, "why": safe} for k, lab, tone, safe in WAIT_STATES}
+_NOFIT_CODES = frozenset(("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "nofit_vram", "nofit_cpu", "xgpu_nofit", "no_gpu", "no_gpu_darwin"))
+_EXCL_CODES = frozenset(("xhost_run", "xhost_hold", "xhost_theirs", "xhost_wait", "xgpu_none", "xgpu_theirs", "xgpu_wait", "pool_hold_other"))
+_VRAM_CODES = frozenset(("vram", "mps_busy", "ext_gpu"))
+_CPU_CODES = frozenset(("cpu", "cpu_est", "cpu_other"))
+_GANG_CODES = frozenset(("gang_hold", "gang_unk"))
+_WHY_NGPU_RE = re.compile(r"要\s*(\d+)\s*张\s*GPU|×\s*(\d+)\s*张")
+
+
+def wait_states_meta():
+    """导出给前端（collect._py_consts）的唯一等待状态规范列表 [[code, label, tone, safe_why], ...]。"""
+    return [list(x) for x in WAIT_STATES]
+
+
+def wait_state_info(code):
+    """按短状态码取 {code, label, tone, why}；未知码安全回退 other。"""
+    return WAIT_STATE_MAP.get(code) or WAIT_STATE_MAP["other"]
+
+
+def wait_state(w):
+    """等待/排队条目的唯一短状态分类函数（#859；pool._pool_queue_items 与 users._anon_waiting/_clean_waiting_row 共用）：
+    优先读取结构化字段（dep / miss / held / code / backlog / pos），兼容旧版 worker 仅带 why 文案时按关键词安全归类。"""
+    if not isinstance(w, dict):
+        return "other"
+    if w.get("other") and w.get("state") in WAIT_STATE_MAP:
+        return w["state"]
+    dep = w.get("dep")
+    if dep in ("failed", "missing", "cycle"):
+        return "dep_fail"
+    if w.get("miss"):
+        return "miss"
+    held = w.get("held")
+    code = w.get("code") or ""
+    why = str(w.get("why") or "")
+    if held == "deadline" or code == "cut" or "截止前跑不完" in why or "前跑不完" in why:
+        return "lease"
+    if held in ("pause", "paused", "drain", "guest") or "已暂停" in why or "不放新任务" in why or "停止放行" in why:
+        return "paused"
+    if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
+        return "dep"
+    if w.get("backlog"):
+        return "backlog"
+    if code in _NOFIT_CODES or why.startswith("放不下") or "没有放得下的卡" in why or "看不到 GPU" in why or "本机无可用 GPU" in why:
+        return "nofit"
+    if code in _EXCL_CODES or "独占" in why or "预约排空" in why:
+        return "excl"
+    if code in _GANG_CODES or "成组" in why:
+        return "gang"
+    if code == "tag" or why.startswith("tag "):
+        return "tag"
+    if code in _VRAM_CODES or "显存" in why or "MPS" in why or "外部（如宿主机）占卡" in why:
+        return "vram"
+    if code in _CPU_CODES or w.get("cpu_wait") or "CPU" in why:
+        return "cpu"
+    if code == "ram" or "内存" in why:
+        return "ram"
+    pos = w.get("pos") if isinstance(w.get("pos"), dict) else None
+    if pos and ((pos.get("n") or 1) > 1 or pos.get("behind")) or "屏障" in why or "让它先" in why:
+        return "fair"
+    if w.get("state") in WAIT_STATE_MAP:
+        return w["state"]
+    return "other"
+
+
+def waiting_gpu_n(w):
+    """从等待/排队条目提取所需 GPU 卡数（唯一实现，#859）：
+    优先读新 worker 写的 gpu_n / ngpu；兼容旧版 worker 缺省时从 hold / excl / why / est 推断（未知返回 None）。"""
+    if not isinstance(w, dict):
+        return None
+    for k in ("gpu_n", "ngpu"):
+        v = w.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            return v
+    name = w.get("name")
+    if name and is_hold(name):
+        return 0
+    why = str(w.get("why") or "")
+    m = _WHY_NGPU_RE.search(why)
+    if m:
+        g = m.group(1) or m.group(2)
+        if g and g.isdigit():
+            return int(g)
+    est = w.get("est")
+    if isinstance(est, dict):
+        vr = est.get("vram")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool):
+            if vr > 0:
+                return 1
+            if vr == 0 and not w.get("excl"):
+                return 0
+    if w.get("excl") == "gpu":
+        return 1
+    return None
+
+
+
