@@ -1106,8 +1106,10 @@ const AI_HOST_SCENES = {
   server_fixed: {id: "server_fixed", desc: "长期固定使用的外部服务器：AI 会逐项确认连通方式、是否属实验室共享盘主机以及工作目录与资源上限。"},
 };
 const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
+// 向用户提问确认时的跨客户端可点击选择题工具引导（#842）：aiOnboardPrompt 的 setup / project / host 共用唯一短句
+const AI_QA_TOOL_HINT = "向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。";
 
-// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）与登记新项目（project）；
+// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）与登记新项目（project）；
 // 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
 function aiOnboardPrompt(base, entry, opts = {}) {
   const b = String(base || "").trim().replace(/\/+$/, "");
@@ -1131,7 +1133,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       `请帮我把当前目录的科研项目接入 labmon 看板${urlPart}：`,
       "",
       "1. 检查客户端：确认本机已安装并登录 `labmon`（未安装先装好并提示我本人运行 `labmon login`，绝不要向我索要口令、设置码、令牌或私钥）；读已安装的 `lab-experiments` skill（SKILL.md）。",
-      "2. 查看可用算力：运行 `labmon host list` 查看我可用的服务器、共有算力池与个人主机，按项目需求与我确认目标算力及目录位置。",
+      `2. 查看可用算力：运行 \`labmon host list\` 查看我可用的服务器、共有算力池与个人主机，按项目需求与我确认目标算力及目录位置。${AI_QA_TOOL_HINT}`,
       "3. 登记项目：按 skill 为当前项目生成并同步配置与任务清单（由命令行登记到看板，不在网页手动建项目），随后运行 `labmon check` 校验配置、主机与盘路径无误。",
       "4. 规范跑实验：后续实验全部按 skill 经 labmon 排队并用 `labmon wait` 盯进度，不再绕过 labmon 直接上卡。",
     ].join("\n");
@@ -1149,7 +1151,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       `请帮我把一台算力主机接入 labmon 看板${urlPart}：`,
       "",
       "1. 确认环境：检查本机 `labmon --version` 与 `labmon skill status`（未安装或未登录时先帮我安装" + caPart + "，并停下来让我本人在终端运行 `labmon login`）。读已安装的 `lab-experiments` skill（SKILL.md）。",
-      `2. 交互式确认信息：${sceneQuestions}`,
+      `2. 交互式确认信息：${sceneQuestions}${AI_QA_TOOL_HINT}`,
       "3. 自动完成接入与自检：全部确认后，按 skill 与 `labmon host` 命令自动完成主机接入、连通测试与 worker 拉起，确认 `labmon host list` 中状态正常。",
       "4. 安全边界：绝不要向我索要看板口令、设置码、令牌或任何 SSH 私钥（我会自己保留私钥并在终端完成授权）。",
     ].join("\n");
@@ -1172,7 +1174,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     "",
     "1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + caBrowserExtra + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
     "2. 停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何私钥，我也不会发给你。",
-    `3. 接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}`,
+    `3. 接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}${AI_QA_TOOL_HINT}`,
     "4. 以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。",
   ].join("\n");
 }

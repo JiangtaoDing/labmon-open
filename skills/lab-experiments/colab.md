@@ -16,7 +16,7 @@
 首选官方 `google-colab-cli`（`colab` 命令）搭配 `labmon colab launch worker`（临时出站 Agent 模式运行统一 `labmon/worker/`）；浏览器 Notebook 只作兜底（[附录 B](#附录-b浏览器-notebook-兜底接入)）：
 
 0. **首次接入一次问清与准备**：
-   - 未经用户同意绝不静默安装本机软件、写系统定时任务或触碰 OAuth 凭据。首次接入 Colab 时，在**一条消息**里一次问清用户，**默认推荐顺带配齐** `google-colab-cli`、`rclone`（用于 Drive 免弹窗高速同步）与空闲 15 分钟定时 `labmon colab sync`（按当前系统配置定时刷新余额，见附录 A）。
+   - 未经用户同意绝不静默安装本机软件、写系统定时任务或触碰 OAuth 凭据。首次接入 Colab 时，在**一条消息**里一次问清用户（提问方式同 [SKILL.md](SKILL.md)「一次问清」：优先调用客户端可点击选择题工具，推荐项放第一位），**默认推荐顺带配齐** `google-colab-cli`、`rclone`（用于 Drive 免弹窗高速同步）与空闲 15 分钟定时 `labmon colab sync`（按当前系统配置定时刷新余额，见附录 A）。
    - 获用户一次性同意后，由实验会话按当前操作系统自动完成安装与定时任务配置，仅把浏览器 OAuth 登录/授权环节留给用户本人完成。
 
 1. **查 CU / Drive 额度与抢卡**：

@@ -45,7 +45,7 @@
 
 1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。
 2. 停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何私钥，我也不会发给你。
-3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；需要上传代码用的 SSH 地址时问我（我只给地址，私钥留在本机）。
+3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；需要上传代码用的 SSH 地址时问我（我只给地址，私钥留在本机）。向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。
 4. 以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。
 ```
 

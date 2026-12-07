@@ -487,6 +487,11 @@ class SkillRewriteConsistencyTest(unittest.TestCase):
             "Get-Command labmon",
             "gpus=0",
             "首次接入尚未建立并登记 `monitor.toml` 前免发",
+            "ask_question",
+            "AskUserQuestion",
+            "request_user_input",
+            "推荐项放第一位",
+            "纯终端 Gemini CLI",
         ):
             self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
         # 不再保留旧的四类主机大段分叉标题与旧菜单名
@@ -523,8 +528,8 @@ class SkillRewriteConsistencyTest(unittest.TestCase):
         colab_text = (ROOT / "skills" / "lab-experiments" / "colab.md").read_text(encoding="utf-8")
         colab_lines = colab_text.splitlines()
         self.assertLess(len(colab_lines), 130, f"colab.md 应大幅精简，当前 {len(colab_lines)} 行")
-        # #821：首次接入 Colab 一次问清并默认推荐配齐 rclone 与空闲 15 分钟定时 labmon colab sync
-        for tok in ("一次问清", "rclone", "15 分钟定时", "labmon colab sync"):
+        # #821 / #842：首次接入 Colab 一次问清（优先调用可点击选择题工具）并默认推荐配齐 rclone 与空闲 15 分钟定时 labmon colab sync
+        for tok in ("一次问清", "可点击选择题工具", "rclone", "15 分钟定时", "labmon colab sync"):
             self.assertIn(tok, colab_text, f"colab.md 缺少 #821 关键内容：{tok}")
         # S6：检查 skills/lab-experiments/ 全文“保活”前均有限定词（GPU 空载保活 / 会话/连接保活 / 两种保活 / 仅作短 exec 保活动词说明时紧跟会话/连接保活段落）
         for p in sorted((ROOT / "skills" / "lab-experiments").glob("*.md")):

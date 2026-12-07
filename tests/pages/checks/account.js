@@ -220,6 +220,11 @@ module.exports = function register(ctx) {
       "labmon host list",
       "共有算力池",
       "需要上传代码用的 SSH 地址时问我",
+      "ask_question",
+      "AskUserQuestion",
+      "request_user_input",
+      "推荐项放第一位",
+      "纯终端 CLI",
       "labmon update",
       "nohup",
       "tmux",
@@ -1447,10 +1452,15 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(groups) === JSON.stringify(["personal", "server"]), "主选项应仅为 personal / server：" + JSON.stringify(groups));
     ok(JSON.stringify(subTypes) === JSON.stringify(["server_temp", "server_fixed"]), "外部服务器子选项应仅为 server_temp / server_fixed：" + JSON.stringify(subTypes));
     ok(JSON.stringify(scenes) === JSON.stringify(["personal", "server_temp", "server_fixed"]), "AI_HOST_SCENES 应仅含 3 种具体场景：" + JSON.stringify(scenes));
+    const qaHint = run(A, "AI_QA_TOOL_HINT");
+    for (const kw of ["ask_question", "AskUserQuestion", "request_user_input", "推荐项放第一位", "纯终端 CLI"]) {
+      ok(qaHint.includes(kw), "AI_QA_TOOL_HINT 缺少跨客户端选择题工具引导：" + kw);
+    }
     for (const sc of ["auto", ...scenes]) {
       const p = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: ${JSON.stringify(sc)}})`);
       ok(p.includes("https://board.example") && p.includes("labmon login") && p.includes("绝不要向我索要"), `场景 ${sc} 缺少关键安全与地址约束`);
       ok(p.includes("逐项") && p.includes("交互式"), `场景 ${sc} 缺少交互式提问要求`);
+      ok(p.includes(qaHint), `场景 ${sc} 未复用唯一 AI_QA_TOOL_HINT`);
       ok(!p.includes("本地 CA 公钥证书"), `公网场景 ${sc} 不应提本地 CA`);
       for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) ok(!p.includes(bad), `场景 ${sc} 不得含敏感词 ${bad}`);
     }
@@ -1462,7 +1472,11 @@ module.exports = function register(ctx) {
     const fixedP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "server_fixed"})');
     has(fixedP, "不要让我一次性手填所有参数"); has(fixedP, "共享盘"); has(fixedP, "算力池");
     const projP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "project"})');
-    has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目");
+    has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目"); has(projP, qaHint);
+    const setupP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "setup"})');
+    has(setupP, qaHint);
+    const guideP = run(A, 'setupGuideText("amy", "https://board.example/")');
+    has(guideP, qaHint);
 
     // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认个人电脑，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
     const extNew = drw(A, "#/ext/new");

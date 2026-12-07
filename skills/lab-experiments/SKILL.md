@@ -29,7 +29,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 先查 `command -v labmon`（Windows PowerShell 用 `Get-Command labmon`）与 `labmon host list`（未配置退 2，未登录退 3），缺命令请用户从看板「我的 → 账号与安装」运行安装脚本（Python ≥ 3.11），连不上核对 `client.toml` 与证书，未登录请用户 `labmon login`。
 
-**第 0 步：一次问清。** 先跑 `labmon host list` 与 `labmon project init <算力>`（不带项目名时只列出共享资源），在**一条消息**里向用户确认：
+**第 0 步：一次问清。** 先跑 `labmon host list` 与 `labmon project init <算力>`（不带项目名时只列出共享资源），在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
 1. 看板标题与 id（推荐标题为项目名，id 为小写短名）；
 2. 用哪些算力（参考 `labmon host list` 单表，借卡与否由用户定）；
 3. 截止与里程碑（换算北京时间 = AoE + 20h）；
