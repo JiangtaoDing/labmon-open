@@ -201,8 +201,11 @@ class ContractTest(unittest.TestCase):
         self.assertEqual((pr["name"], pr["run"]), (run["name"], True))
         self.assertEqual((pw["name"], pw["after"]), (wait["name"], [[run["project"], run["name"]]]))
         self.assertAlmostEqual(pw["t0"], w["start"], delta=1)                                             # 等待表的预计开始取自推演
-        self.assertEqual(set(st["share"]), {"wait_cap_min", "half_life_h", "weight", "use", "run"})
+        self.assertEqual(set(st["share"]), {"wait_cap_min", "half_life_h", "weight", "use", "cuse", "contended", "wait", "run"})
         self.assertEqual(st["share"]["run"][0][0], run["project"])
+        self.assertIsInstance(st["share"]["run"][0][4], list)
+        self.assertIsInstance(st["share"]["contended"], bool)
+        self.assertIsInstance(st["share"]["wait"], list)
         for ln in st["todo"]:                                                                             # 还会跑的（list_state）：别的主机按它认依赖
             self.assertEqual(set(ln), {"project", "root", "queue", "jobs", "deps", "held", "gang"})   # gang：成组的行 {任务: [组名, 人数]}（#180）
         self.assertEqual({(ln["project"], ln["queue"]) for ln in st["todo"]}, {(q["project"], q["jobs"]) for q in st["queues"]})
@@ -214,6 +217,8 @@ class ContractTest(unittest.TestCase):
         self.assertIsInstance(S["cap_min"], NUM)
         self.assertIsInstance(S["hl_h"], NUM)
         self.assertIsInstance(S["use_sum"], NUM)
+        self.assertIsInstance(S["cuse_sum"], NUM)
+        self.assertIsInstance(S["contended"], bool)
         sp = {p["id"]: p for p in S["projects"]}
         self.assertEqual(set(sp), {"pa", "pb"})
         for p in sp.values():

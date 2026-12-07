@@ -190,16 +190,17 @@ function shareBar(p) {
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
-// 一个人的「已用 / 应得」（调度卡按人分组时人那一行）：颜色条是这人名下各项目合起来的用量占比（puse：看板按完整的用量算，含已归档、卡上不列的项目，
-// 与 worker 先比人时用的同一个数），竖线是 该人权重 ÷ 在用人员总权重（无自定义权重时退化为 1 ÷ n）
+// 一个人的「已用 / 应得」（调度卡按人分组时人那一行）：颜色条是这人名下各项目竞争期用量占比（puse：仅多人并用/排队时按动态切片记账，单人独用不计入人层，
+// 分母为全员竞争期用量和 cuse_sum；兼容旧快照回退 use_sum），竖线是 该人权重 ÷ 在用人员总权重（无自定义权重时退化为 1 ÷ n）
 function personBar(ps) {
-  const {on, su, n, totW} = schedOn(), use = ps[0].puse, pw = pwOf(ps[0]), u = su ? 100 * use / su : 0;
+  const {on, su, n, totW} = schedOn(), csu = D.sched?.cuse_sum ?? su, use = ps[0].puse, pw = pwOf(ps[0]), u = csu ? 100 * use / csu : 0;
   const d = ps.some(p => on.includes(p)) && totW ? 100 * pw / totW : null;
   const weighted = Math.abs(pw - 1) > 1e-6 || (n > 0 && Math.abs(totW - n) > 1e-6);
   const rule = weighted ? `人员权重 ×${wtxt(pw)}（占在用 ${n} 人总权重 ${wtxt(totW)} 的 ${Math.round(d)}%）` : `份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%`;
+  const scope = csu ? `竞争期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%` : `近期无多人竞争（独用免记人层账）`;
   return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
     cls: "bar thin", style: "flex:1;min-width:90px",
-    tip: `${who(ps[0])} 名下近期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；${rule}\n竖线是应得的位置`,
+    tip: `${who(ps[0])} 名下${scope}；${rule}\n人层仅在全池 ≥2 人在跑或排队时按动态切片记账，单人独用不攒人层债\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
@@ -1629,7 +1630,7 @@ function schedRuleMeta(ps, {hid = false} = {}) {
     grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
-  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`
+  const how = `份额按人算（分人/项目两层）：先比人，仅在全池 ≥2 人在跑或排队（竞争态）时按动态切片累计各人 GPU 用量 ÷ 人员权重（默认 1，可在算力池按成员调整，单人独用不攒人层债；无估时任务按保守 30 分钟预记），小的先放；同一人的项目之间优先的先，照旧按全量卡·时 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`
     + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。"
     + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : "");
   return {on, fo, pa, many, groups, grouped, gUse, rule, how};
@@ -1654,7 +1655,7 @@ function schedCard() {
     const pw = pwOf(g[0]);
     const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok" ${tip(`该成员在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
     return `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b>${pwBadge} <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
-      <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
+      <td class="sm mut" colspan="${edit ? 3 : 2}">竞争期合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   };
   return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
       <span class="ii" ${tip(how)}>ⓘ</span></span></div>
@@ -1792,8 +1793,8 @@ function rankTip(x, ws) {
   return [`${hostShort(x.h)} 上在等的 ${same.length} 个里排第 ${P.n}`,
     ...(P.owner_prio ? ["机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行"] : []),
     ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
-      ? `先比人：${sx ? who(sx) : "所属人员"}名下用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
-      : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
+      ? `先比人：${sx ? who(sx) : "所属人员"}名下竞争期用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
+      : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的竞争期用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
     `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`,
     `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.starve ? `，等满 ${dur(P.starve * 60)}，排到所有没等这么久的前面（防饿死）` : "")

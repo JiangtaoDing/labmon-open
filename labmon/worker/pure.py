@@ -1000,6 +1000,32 @@ def overrun_left(el):
     return max(OVER_MIN_S, OVER_FRAC * el)
 
 
+def merge_spans(spans, a, b):
+    """合并一个竞争期时间切片 [a, b]（epoch 秒，整数取整）进有序不重叠区间表 [[s, e], ...]（#797）。
+    只保留 b > a 的有效区间；与相邻或重叠区间（间隔 <= 1 秒，容忍四舍五入抖动）自动合并，返回新列表。"""
+    s, e = round(a), round(b)
+    out = [list(x) for x in (spans or ()) if isinstance(x, (list, tuple)) and len(x) == 2 and x[1] > x[0]]
+    if e <= s:
+        return out
+    if out and out[-1][0] <= s <= out[-1][1] + 1:
+        if e > out[-1][1]:
+            out[-1][1] = e
+        return out
+    if not out or s > out[-1][1] + 1:
+        out.append([s, e])
+        return out
+    out.append([s, e])
+    out.sort(key=lambda x: (x[0], x[1]))
+    merged = [out[0]]
+    for x in out[1:]:
+        if x[0] <= merged[-1][1] + 1:
+            if x[1] > merged[-1][1]:
+                merged[-1][1] = x[1]
+        else:
+            merged.append(x)
+    return merged
+
+
 def person_use(pol, use):
     """各人员键（pol["own"]）名下几个项目的用量之和 {人员键: 卡·时}；没写人员键的项目合在键 None 下。
     worker 放行顺序（fair_key）、算力池（pool.py）与看板调度卡（overview.sched_view）共用。"""
@@ -1046,13 +1072,25 @@ def merge_pool_shares(sts):
         return dict(by_pool[pids[0]]), pids, by_pool
     pool_sts = [s for s in sts if str(s["share"].get("pool") or "") in by_pool]
     latest = max(pool_sts, key=lambda s: s.get("t") or 0)["share"]
-    use = {}
+    use, cuse = {}, {}
+    any_cuse = False
     for pid in pids:
-        for proj, v in (by_pool[pid].get("use") or {}).items():
+        ps = by_pool[pid]
+        for proj, v in (ps.get("use") or {}).items():
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 use[proj] = use.get(proj, 0.0) + float(v)
+        has_c = isinstance(ps.get("cuse"), dict)
+        if has_c:
+            any_cuse = True
+        src_c = ps["cuse"] if has_c else (ps.get("use") or {})
+        for proj, v in src_c.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                cuse[proj] = cuse.get(proj, 0.0) + float(v)
     use = {k: round(v, 6) for k, v in use.items()}
-    return {**latest, "use": use, "pool": True}, pids, by_pool
+    out = {**latest, "use": use, "pool": True, "contended": any(bool(by_pool[pid].get("contended")) for pid in pids)}
+    if any_cuse:
+        out["cuse"] = {k: round(v, 6) for k, v in cuse.items()}
+    return out, pids, by_pool
 
 
 def mem_unevictable(use, active_file, inactive_file):

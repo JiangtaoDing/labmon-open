@@ -90,6 +90,81 @@ class PersonShareTest(unittest.TestCase):
         self.assertEqual(v["use_sum"], 11.5)                                               # 各项目占比的分母也是完整的合计
         self.assertEqual(F.share_key("amy"), sp["pa"]["pk"])
 
+    def test_sched_view_cuse_decoupled_and_dual_order_isolation(self):
+        """#797：sched_view 优先按 share.cuse 算人层 puse/cuse_sum（兼容旧 worker 回退 use），且 users.view 双序隔离 share.cuse / share.wait 零串缓存。"""
+        people = {"pa": "amy", "pb": "bob", "priv": "bob"}
+        sh = {
+            "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"pa": 2.0},
+            "use": {"pa": 12.0, "pb": 2.0, "priv": 5.0},
+            "cuse": {"pa": 1.0, "pb": 2.0, "priv": 5.0},
+            "contended": True,
+            "wait": ["pa", "pb", "priv"],
+            "run": [["pa", 1.0, 1000, 2800, [[1200, 1500]]], ["priv", 1.0, 1000, 2800, []]],
+        }
+        pub = fake_host("h-pub", status=dict(share=sh, running=[], waiting=[]))
+        priv_h = fake_host("h-priv", share="private", owner="bob", standalone=True, status=dict(
+            running=[{"project": "priv", "name": "secret_job"}], waiting=[], share=None,
+        ))
+        v = O.sched_view([pub], [{"id": "pa"}, {"id": "pb"}], time.time(), {}, people)
+        sp = {p["id"]: p for p in v["projects"]}
+        self.assertEqual(sp["pa"]["use"], 12.0)
+        self.assertEqual(sp["pa"]["puse"], 1.0)                 # 人层取 cuse，不被独用 12.0 污染
+        self.assertEqual(v["use_sum"], 19.0)
+        self.assertEqual(v["cuse_sum"], 8.0)
+        self.assertTrue(v["contended"])
+        # 双序隔离验证（先管理员后普通用户 + 先普通用户后管理员），原 snap 零原地污染
+        snap = {
+            "sched": v, "hosts": [pub, priv_h],
+            "projects": [{"id": "pa", "owner": "amy"}, {"id": "pb", "owner": "bob"}, {"id": "priv", "owner": "bob"}],
+            "regs": [], "occ": {},
+        }
+        snap_orig = json.dumps(snap, sort_keys=True)
+        adm = U.Ident("admin", "admin", frozenset({"read", "admin"}), "token", "k1")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k2")
+        acc_adm = U.Access({"pa", "pb"}, {"h-pub"}, {"h-pub"})
+        acc_amy = U.Access({"pa"}, {"h-pub"}, {"h-pub"})
+        out_a1 = U.view(adm, snap, acc_adm)
+        out_u1 = U.view(amy, snap, acc_amy)
+        out_u2 = U.view(amy, snap, acc_amy)
+        out_a2 = U.view(adm, snap, acc_adm)
+        self.assertEqual(json.dumps(snap, sort_keys=True), snap_orig)
+        for out_u in (out_u1, out_u2):
+            uh_sh = out_u["hosts"][0]["status"]["share"]
+            self.assertEqual(set(uh_sh["cuse"]), {"pa"})        # 普通用户不泄露 pb / priv
+            self.assertEqual(uh_sh["wait"], ["pa"])
+            self.assertTrue(uh_sh["contended"])
+            self.assertAlmostEqual(uh_sh["cuse_total"], 8.0, places=3)
+            self.assertEqual(out_u["sched"]["cuse_sum"], 8.0)
+        for out_a in (out_a1, out_a2):
+            ah_sh = out_a["hosts"][0]["status"]["share"]
+            self.assertNotIn("priv", ah_sh["cuse"])             # 管理员公共机视图裁剪他人私有机纯私有项目
+            self.assertNotIn("priv", ah_sh["wait"])
+            self.assertIn("pb", ah_sh["cuse"])
+            self.assertIn("pb", ah_sh["wait"])
+
+    def test_multi_pool_merge_aggregates_cuse_and_contended(self):
+        """#797 × #800：多算力池共存时 merge_pool_shares 与 sched_view 同步累加各池 cuse 与 contended，不丢另一池竞争期用量。"""
+        people = {"pa": "amy", "pb": "bob"}
+        now = time.time()
+        h1 = fake_host("p1-h1", pool_id="p1", status=dict(
+            t=now - 5,
+            share={"pool": "p1", "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                   "use": {"pa": 10.0, "pb": 2.0}, "cuse": {"pa": 1.5, "pb": 2.0}, "contended": True, "run": []},
+        ))
+        h2 = fake_host("p2-h1", pool_id="p2", status=dict(
+            t=now,
+            share={"pool": "p2", "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                   "use": {"pa": 4.0}, "cuse": {"pa": 0.5}, "contended": False, "run": []},
+        ))
+        v = O.sched_view([h1, h2], [{"id": "pa"}, {"id": "pb"}], now, {}, people)
+        sp = {p["id"]: p for p in v["projects"]}
+        self.assertAlmostEqual(sp["pa"]["use"], 14.0, places=3)
+        self.assertAlmostEqual(sp["pa"]["puse"], 2.0, places=3)   # 1.5 + 0.5（两池 cuse 合并，不丢 p1）
+        self.assertAlmostEqual(sp["pb"]["puse"], 2.0, places=3)
+        self.assertAlmostEqual(v["use_sum"], 16.0, places=3)
+        self.assertAlmostEqual(v["cuse_sum"], 4.0, places=3)
+        self.assertTrue(v["contended"])                           # 任一池处于竞争态即为 True
+
     def test_sched_view_person_weights_single_and_multi_pool(self):
         """#455：sched_view 同步算力池 member_weights 到项目 pw（单池直取、池外为 1、跨多池按池在线 GPU 加权）。"""
         from labmon import fleet as F

@@ -97,9 +97,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.deps_board_m, self.deps_board_raw, self.deps_board_ok = None, None, False  # deps_board.json 的 fsig 缓存与最近原始字典
         self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推的（load_eta）
         self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
-        self.hacc, self.hacc_at = None, None  # 跑完的任务各项目衰减用量的累加（hist_use 的 DecayAcc）与跟到的历史 (对象, (v, base))
+        self.hacc, self.hcacc, self.hacc_at = None, None, None  # 跑完的任务两层衰减用量的累加（hist_share 的项目层/人层 DecayAcc）与跟到的历史 (对象, (v, base))
         self.hlast, self.hlast_at = {}, None  # 各任务最近一次跑完的结果（hist_last）与跟到的历史位置
         self.peer, self.peer_t, self.peer_by = [], 0.0, {}      # 别的主机在跑的任务（peers；peer_by 按来源主机分开）
+        self.peer_fcache, self.peer_ret_cache, self.peer_reg_cache = {}, (None, set()), {}   # peers 的 fsig 缓存（#797）
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
         self.peer_todo = []                   # 别的主机还会跑的任务 [(主机, 状态已多久没更新, 状态时刻, 清单项)]（各自状态里的 todo，peers 一起读）
         self.elsewhere = {}                   # 别的主机放行、这台不动的清单任务 {队列: (主机, 任务)}（run_elsewhere）：变了才记事件
@@ -145,6 +146,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ka_wait = None                   # 保活被拉起、看门狗正持着平时不持的锁：{t0: 开始等的时刻, said: 满 LOCK_WAIT_S 记过事件}（#38）
         self.procs, self.mine = {}, set()     # 这一轮的进程表（scan_procs）与 labmon 任务的进程：找看门狗用
         self.watch_t, self.watch_seen = 0.0, set()   # 借来的主机上次找看门狗的时刻、记过事件的可能的看门狗
+        self._contended = False               # 当前轮全池竞争态缓存，供 start/grant 放行新任务即刻初始化 c_spans 起点（#797）
         # 保活由 worker 管的前提：未禁用保活（LABMON_NO_KA!=1 且非原生 Windows，#224、#403）、有 ka.env（这台的保活配置）与随 worker 发来的 ka.sh（#105）；缺一样就当这台没配保活（keepalive.ctl 为假）
         self.no_ka = os.environ.get("LABMON_NO_KA") == "1" or _OS.is_windows()
         self.restrict_projects = os.environ.get("LABMON_RESTRICT_PROJECTS") == "1"
@@ -796,6 +798,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
                                       tmp_scripts=list(tmp_scripts))
+        self._init_cspan(self.running[k])
         if aff_cores:
             self.cpu_aff[k] = aff_cores
             self._aff_cursor = aff_next
@@ -832,6 +835,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if wj is not None:
                 wj.detach()
 
+    def _init_cspan(self, j):
+        """放行新任务（start / grant）时同步初始化竞争记账起点，确保两轮 tick 之间跑完的竞争期短任务也能经 usage_rec 补齐 c_spans（#797）。"""
+        if _C.is_hold(j["name"]) or self.job_cards(j) <= 0:
+            return
+        j.setdefault("use", {}).update({"c_spans": [], "c_t": j["t0"], "c_on": bool(getattr(self, "_contended", False))})
+
     def grant(self, r, gpus):
         """放行一次单元申请：写 .ok（含选中的卡），申请方据此设 CUDA_VISIBLE_DEVICES 后 exec 原命令。"""
         base = os.path.join(_C.SLOTS, r["id"])
@@ -845,6 +854,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
         self.running[r["key"]] = dict(r, t0=_C.time.time(), gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]))
+        self._init_cspan(self.running[r["key"]])
         extra = ("；" + r["flex"] if r.get("flex") else "") + ("，降优先级 nice +%d" % nice_inc if nice_inc else "")
         self.event("grant", "放行 %s 的单元 %s（%s）%s" % (r["project"], r["name"], "，".join("GPU %d" % c["i"] for c in gpus) or "不用 GPU", extra),
                    name=r["name"], project=r["project"])
@@ -1124,6 +1134,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         now = _C.time.time()
         gpu_used = u.get("v_last") is not None or (u.get("vram_peak") or 0) > 0
         sus = round(_M.job_sus(j, now))
+        cards = round(self.job_cards(j), 3)
+        c_spans = [list(s) for s in (u.get("c_spans") or ()) if isinstance(s, (list, tuple)) and len(s) == 2 and s[1] > s[0]]
+        if cards > 0 and not _C.is_hold(j["name"]) and u.get("c_on"):
+            c_t = u.get("c_t")
+            if c_t is None:
+                c_t = j["t0"]
+            if now > c_t and now - c_t <= _C.STATUS_STALE_S:
+                c_spans = _P.merge_spans(c_spans, c_t, now)
         return {"t0": round(j["t0"]), "t1": round(now), "min": round(max(0.0, now - j["t0"] - sus) / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # 起止时刻（epoch 秒）；min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
@@ -1146,7 +1164,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                "with_gpu": u.get("with_gpu", []), "with_host": u.get("with_host", []), "void": j.get("void") if requeue else None,
                # 估时与 GPU 型号给 duration 算 实际/估时；停下重排的（暂停、作废、被挤掉）只跑了一段，不进时长
                "est_min": j.get("est_min"), "gpu": self.model() if j["gpus"] else None,
-               "cards": round(self.job_cards(j), 3),   # 公平份额按它记用量
+               "cards": cards,                         # 公平份额按它记用量
+               "c_spans": c_spans if cards > 0 and not _C.is_hold(j["name"]) else [],   # 竞争期动态时间切片（#797；显式写 [] 区分无此字段的旧行）
                "wait": j.get("wait"),                 # 放行前等了多久（分钟，launch 记的；接管来的没有）
                "gang": j.get("gang"),                 # 成组的组名（#180；同组的另几条按 项目 + 组名 认）
                # 共享清单被显式重试隔离、结果作废的一格（fenced，#581）也记 requeued：这一行已交给新的 attempt，依赖（dep_state）、估时与看板
@@ -1764,7 +1783,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         fresh = not old or old[0] != r["name"] or old[2]            # 第一次见、换了任务，或上一轮被挡着
         prev = None if old or r["kind"] != "queue" else self.prev_since.pop((r["q"]["root"], r["q"]["jobs"], r["name"]), None)   # 重启接管：沿用上一个 worker 记的（#586）
         r["since"] = now if r["held"] or r["dep"] else (r["t"] if r["kind"] == "slot" and not old else min(prev, now) if prev else now) if fresh else old[1]
-        r["charge"] = self.cards(r["ngpu"], r["est"]["vram"], r["excl"]) * (r["dur"] or 0.0) / 60
+        r["charge"] = _S.charge_hours(self.cards(r["ngpu"], r["est"]["vram"], r["excl"]), r["dur"])
         return r
 
     def stage_bg(self, r, cp):
@@ -1856,7 +1875,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lap = _C.Laps()                           # 各阶段耗时：整轮超过 TICK_SLOW_S 记一行（#599）
         limits, pol = self.settle(queues)
         lap("收尾")
-        waiting, reqs = self.requests(queues, first)
+        waiting, reqs = self.requests(queues, first, pol=pol)
         lap("读请求")
         try:
             self.sample(queues)                   # 先读主机现状：准入要用当前的内存与各任务实测
@@ -1877,9 +1896,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for r in reqs:
             self.prep(r, now, limits)
         lap("依赖与预处理")
+        admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
+        contended = self.is_contended(now, pol, admit_reqs)
+        self._contended = contended
+        self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
         gpus, apps = self.gpu_state(reqs, now)
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        use = self.share(now, pol)
+        use, cuse = self.share_pair(now, pol, contended=contended)
         self.io_suspect(now)                      # 只记录：已跑过同类历史 1.5 倍、共享盘又慢的任务记一条事件（用 share 里 peers 读的同机任务）
         waiting += [dict(r, why=(r["held"] or r["dep"])[1]) for r in reqs if r["held"] or r["dep"]]     # 被临时指令、依赖挡住的不参与排队（没有排位）
         rest_box = [()]
@@ -1890,9 +1913,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
             return self.place(r, S)
 
-        for r, why, pos in _S.admit([r for r in reqs if not r["held"] and not r["dep"]], focus, pol, use, now,
+        for r, why, pos in _S.admit(admit_reqs, focus, pol, use, now,
                                     place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
-                                    before=lambda r, rest: rest_box.__setitem__(0, rest)):
+                                    before=lambda r, rest: rest_box.__setitem__(0, rest),
+                                    cuse=cuse, contended=contended):
             waiting.append(dict(r, why=why, pos=pos))
             if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
                 u = self.shadow(r, now, pol, focus, limits)
@@ -1912,7 +1936,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lap("记等待")
         self.scan_local(queues, now)
         lap("扫本地盘")
-        self.write_status(queues, waiting, limits, pol, use, now)
+        self.write_status(queues, waiting, limits, pol, use, now, cuse=cuse, contended=contended)
         lap("写状态")
         if lap.total() >= _C.TICK_SLOW_S:         # 看板那边会显示「worker 慢」：这里记下慢在哪一段
             self.wlog("这一轮用了 %.0f 秒（超过 %d 秒）：%s" % (lap.total(), _C.TICK_SLOW_S, lap.text()))
@@ -1985,13 +2009,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         out.update({n: "failed" for n in m_failed})
         return out
 
-    def requests(self, queues, first):
+    def requests(self, queues, first, pol=None):
         """各队列这一轮的请求：休眠中的跳过；目录不在、旧 gpu_queue.sh 还在跑、已暂停的直接进等待表；清单跑空的标 empty（项目暂时没实验）、收掉 lock，
         空满 IDLE_REG_S（2 天，#164）转休眠；其余取队首拼请求（new_req），加上单元申请（slot_reqs）。状态目录里有不是本机在盯的 current 时：
         别的主机放行的（run_elsewhere）不动、进等待表，其余接管（adopt：第一轮是上一个 worker 留下的；之后是那台被看板标成已归还以后留下的）。返回 (等待表, 请求)。"""
         waiting, reqs = [], []
         now = _C.time.time()
-        self.peers(now)                              # 第一轮也要知道看板说哪些主机已归还（gone）
+        self.peers(now, every=self.peer_every(pol))  # 第一轮也要知道看板说哪些主机已归还（gone）；池内按 15s 刷新
         elsewhere = {}
         if first:
             self.adopt_left(queues)
@@ -2328,12 +2352,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.wlog("统计%s出错：%r" % (name, e))
                 self.noted["_du" + name] = str(e)
 
-    def write_status(self, queues, waiting, limits, pol, use, now):
+    def write_status(self, queues, waiting, limits, pol, use, now, cuse=None, contended=False):
         """写 status.json（看板探针读；字段是看板 ↔ worker 的契约，tests/test_contract.py 守着）。"""
         S = self.snapshot(limits)
         u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与并行清单加行门槛（local_cards）用
         self.cpu_hints(S, u10)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
+        wait_gpu = sorted(_S.wait_gpu_projs(waiting))
         _C.write(self.p.status, json.dumps({
             "t": _C.time.time(), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": self.info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
@@ -2400,11 +2425,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "plan": self.plan,                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
             "dep_miss": [[p, n, int(t)] for (p, n), t in sorted(self.dep_miss.items())],   # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）
-            # 公平份额：生效的设置、这一轮开始时各项目衰减后的 GPU 用量（卡·时）、本机在跑的（别的主机读它算进用量）
+            # 公平份额：生效的设置、这一轮开始时各项目全量与人层竞争期衰减 GPU 用量（卡·时）、此刻竞争态、本机在跑与在排 GPU 项目（别的主机读它算进用量与竞争态）
             "share": {"wait_cap_min": pol["cap"] / 60, "half_life_h": pol["hl"] / 3600, "weight": pol["w"],
                       **({"person_weight": pol["pw"]} if pol.get("pw") else {}),
                       **({"owner_projects": pol["owner_projects"]} if pol.get("owner_projects") else {}),
-                      "use": {k: round(v, 3) for k, v in use.items()}, "run": self.own_runs(now),
+                      "use": {k: round(v, 3) for k, v in use.items()},
+                      "cuse": {k: round(v, 3) for k, v in (use if cuse is None else cuse).items()},
+                      "contended": bool(contended),
+                      "wait": wait_gpu,
+                      "run": self.own_runs(now),
                       **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
             "running": [dict(self.job_view(j), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),

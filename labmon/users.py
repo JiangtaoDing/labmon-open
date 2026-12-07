@@ -1860,9 +1860,11 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         if exclude_projs and isinstance(st.get("share"), dict):
             sh = st["share"]
             nsh = dict(sh)
-            for dk in ("weight", "use", "owner"):
+            for dk in ("weight", "use", "cuse", "owner"):
                 if isinstance(sh.get(dk), dict):
                     nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
+            if isinstance(sh.get("wait"), list):
+                nsh["wait"] = [p for p in sh["wait"] if str(p) not in exclude_projs]
             if isinstance(sh.get("run"), list):
                 nsh["run"] = [r for r in sh["run"] if not (isinstance(r, (list, tuple)) and r and str(r[0]) in exclude_projs)]
             elif isinstance(sh.get("run"), dict):
@@ -1959,12 +1961,17 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst["local"] = loc
     if isinstance(st.get("share"), dict):
         sh = st["share"]
-        nsh = {k: sh[k] for k in ("wait_cap_min", "half_life_h") if k in sh}
+        nsh = {k: sh[k] for k in ("wait_cap_min", "half_life_h", "contended") if k in sh}
         if isinstance(sh.get("weight"), dict):
             nsh["weight"] = {k: v for k, v in sh["weight"].items() if k in own_set}
         if isinstance(sh.get("use"), dict):
             nsh["use"] = {k: v for k, v in sh["use"].items() if k in own_set}
             nsh["use_total"] = round(sum(v for v in sh["use"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
+        if isinstance(sh.get("cuse"), dict):
+            nsh["cuse"] = {k: v for k, v in sh["cuse"].items() if k in own_set}
+            nsh["cuse_total"] = round(sum(v for v in sh["cuse"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
+        if isinstance(sh.get("wait"), list):
+            nsh["wait"] = [p for p in sh["wait"] if p in own_set]
         if isinstance(sh.get("run"), list):
             nsh["run"] = [r for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
         elif isinstance(sh.get("run"), dict):

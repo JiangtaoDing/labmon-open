@@ -142,6 +142,9 @@ STARVE_S = 4 * 3600      # 防饿死：请求等了这么久（不少于 wait_ca
 HALF_LIFE_S = 86400      # 缺省：项目之间比的 GPU 用量（卡·时）按这个半衰期衰减；sched.json 的 half_life_h 可改
 
 
+DEFAULT_CHARGE_MIN = 30  # 无估时任务（dur is None）在公平份额放行预记（charge）与在跑未来预计段使用的保守默认时长（分钟，#797）
+
+
 ONCE_HOLD_S = 1800       # 不带 --host 的 pause --now 下的“只停一次”：等全局暂停随 sched.json 送到才删，最多挡这么久（看板约 1 分钟一轮）
 
 
@@ -149,6 +152,9 @@ POLICY = {"cap": WAIT_CAP_S, "hl": HALF_LIFE_S, "w": {}, "own": {}}   # 调度�
 
 
 PEER_EVERY = 60          # 别的主机在跑的任务（各自状态里的 share.run，公平份额要算上）多久重读一次
+
+
+PEER_EVERY_POOL = 15     # 共有算力池内跨主机状态重读周期（秒，复用 fsig 跳过未变文件，#797）
 
 
 DEP_STALE_S = 86400      # 别的主机 worker 不在（状态没更新、也没 worker stop）这么久以内，它清单里没跑完的照样算还会跑：续租、重启时等它的不误报找不到

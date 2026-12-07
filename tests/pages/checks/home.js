@@ -174,7 +174,18 @@ module.exports = function register(ctx) {
     ok(r[0].indexOf("<b>其他人</b>") < r[0].indexOf("<b>张三</b>"), "人按近期用量合计从小到大排（与放行先后一致）");
     has(r[1], "/ 50%", "两个人各应得一半"); has(r[2], "/ 25%", "张三的一半再按权重分给他的两个项目");
     has(tips(r[2]), "应得 1 ÷ 2 人"); ok(tips(r[0]).includes("份额按人算"), "ⓘ 说明份额按人算");
-    has(r[3], "先比人：其他人名下几个项目的用量合计 1.0 卡·时"); has(r[3], "这人近期用得更少（0.5 < 1.0 卡·时）");
+    has(r[3], "先比人：其他人名下几个项目的竞争期用量合计 1.0 卡·时"); has(r[3], "这人近期用得更少（0.5 < 1.0 卡·时）");
+    // #797：人层竞争期用量（cuse_sum）与项目层全量（use_sum）解耦：独用攒下 100 卡·时不影响人层占比分母
+    const pb = run(O, `(() => { const S = D.sched, old = JSON.stringify(S);
+      S.use_sum = 104.0; S.cuse_sum = 4.0; S.contended = true;
+      S.projects = [
+        {...S.projects[0], id: "proj-a", person: "张三", pk: "k1", puse: 2.0, pw: 1, w: 1, use: 102.0, cards: 1},
+        {...S.projects[1], id: "proj-b", person: "李四", pk: "k2", puse: 2.0, pw: 1, w: 1, use: 2.0, cards: 1},
+      ];
+      const out = personBar([S.projects[0]]);
+      Object.assign(S, JSON.parse(old)); return out; })()`);
+    has(pb, "50% ", "人层占比应按竞争期 cuse_sum=4.0 计算（2/4=50%），不被独用全量 104 压扁");
+    has(tips(pb), "竞争期用量合计 2.0 卡·时");
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
     const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
     // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
@@ -201,7 +212,7 @@ module.exports = function register(ctx) {
   t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
     const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);
       Object.assign(S.projects[0], {person: "张三", pk: "k1", puse: 22.1}); Object.assign(S.projects[1], {person: "李四", pk: "k2", puse: 33.2});   // 李四已归档的项目还有 30 卡·时
-      S.use_sum = 52.1;
+      S.use_sum = 52.1; S.cuse_sum = 52.1;
       const out = [schedCard(), personBar([S.projects[1]])]; S.projects = JSON.parse(save); Object.assign(D, {sched: JSON.parse(old)}); return out; })()`);
     clean(r[0], "按人的调度卡（含已归档用量）");
     ok(r[0].indexOf("<b>张三</b>") < r[0].indexOf("<b>李四</b>"), "李四名下合计更多（含已归档的），排在张三后面，与 worker 放行先后一致");

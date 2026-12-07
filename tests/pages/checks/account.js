@@ -80,7 +80,7 @@ module.exports = function register(ctx) {
       const mine = {project: "proj-a", name: "a1", h, pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0}, since: D.generated - 60, why: "放不下"};
       const out = [rankTip(other1, [other1, mine]), rankTip(mine, [other1, mine])]; D.sched.people_n = old; return out; })()`);
     ok(!rt[0].includes("权重 1") && !rt[0].includes("看板上没有的项目"), "他人任务的 rankTip 不应回退写权重 1 或看板上没有的项目：" + rt[0]);
-    has(rt[0], "所属人员名下几个项目的用量合计 0.5 卡·时");
+    has(rt[0], "所属人员名下几个项目的竞争期用量合计 0.5 卡·时");
     ok(!rt[1].includes("看板上没有的项目"), "排在他人后面的本人任务 rankTip 不应把他人项目标成看板上没有的项目：" + rt[1]);
     has(rt[1], "前面的 proj-b 所属人员近期用得更少（0.5 < 1.0 卡·时）");
     has(rt[1], "（权重 1）", "本人项目元数据可见时仍显示准确权重");

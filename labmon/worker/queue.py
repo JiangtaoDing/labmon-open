@@ -67,11 +67,11 @@ def regs(qdir, *, cache=None, with_meta=False):
     return out
 
 
-def registry(qdir, *, read_env=True):
+def registry(qdir, *, read_env=True, cache=None):
     """登记的队列（load_queue 载入，带登记文件 file）与坏了的登记 [(文件, 异常)]（不是 JSON、缺 root / jobs / project）。
     read_env=False 时不读 .env、不查其存在（peers 认归属、休眠登记用，省掉共享盘 I/O）。"""
     qs, bad = [], []
-    for f, reg in regs(qdir):
+    for f, reg in regs(qdir, cache=cache):
         try:
             if isinstance(reg, Exception):
                 raise reg

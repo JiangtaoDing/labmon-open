@@ -282,8 +282,15 @@ class ShareTest(UnitBase):
                                                                    "est": {"ram": 1.0, "vram": vram}, "use": {}, "excl": None}
         self.w.running = {"a": j("a", "pa", now - 1800, 60), "h": j("hold_x", "pa", now - 60, None), "b": j("b", "pb", now - 60, 10, ngpu=0)}
         runs = self.w.own_runs(now)
-        self.assertEqual([(p, c, t0) for p, c, t0, _ in runs], [("pa", 0.512, round(now - 1800)), ("pb", 0.0, round(now - 60))])   # 20 GiB 占 39 GiB 卡；占位不算
+        self.assertEqual([(p, c, t0) for p, c, t0, _t1, _cs in runs], [("pa", 0.512, round(now - 1800)), ("pb", 0.0, round(now - 60))])   # 20 GiB 占 39 GiB 卡；占位不算
         self.assertEqual(runs[0][3], round(now + 1800))
+        self.assertEqual(runs[0][4], [])
+        # #797：无估时在跑 GPU 任务在 own_runs 中按 DEFAULT_CHARGE_MIN=30 分钟保守预记未来段，但不改 run_end() 返回 None
+        self.w.running["no_est"] = j("no_est", "pc", now - 600, None, ngpu=1, vram=40.0)
+        self.assertIsNone(self.w.run_end(self.w.running["no_est"], now))
+        runs2 = {r[0]: r for r in self.w.own_runs(now)}
+        self.assertEqual(runs2["pc"][3], round(now + self.m.DEFAULT_CHARGE_MIN * 60))
+        self.w.running.pop("no_est")
         use = self.w.share(now, self.m.POLICY)
         self.assertAlmostEqual(use["pa"], 0.512 * (0.5 + 0.5), delta=0.01)                 # 已跑半小时（衰减一点）+ 预计还要跑半小时
         self.assertEqual(use["pb"], 0.0)
@@ -1730,6 +1737,430 @@ class HistResetTest(UnitBase):
         # duration 不受水印影响
         d_heavy = self.m.duration(hist, {"project": "pa", "name": "train_s2", "tag": "heavy", "ngpu": 1}, "GPU-a", 1)["min"]
         self.assertAlmostEqual(d_heavy, 40.0, places=1)
+
+
+class ContendedCspansTest(UnitBase):
+    """#797：竞争期动态切片 c_spans、人/项目两层解耦、无估时默认充电 30 分钟、推演零分叉、池内 PEER_EVERY_POOL=15s 与 fsig 跳过未变文件。"""
+
+    def _job(self, name, project, t0, est_min=60, ngpu=1, vram=40.0, use=None, excl=None):
+        return {
+            "key": name, "kind": "slot", "name": name, "project": project, "t0": t0,
+            "est_min": est_min, "gpus": ["GPU-a"] if ngpu else [], "ngpu": ngpu,
+            "est": {"ram": 1.0, "vram": vram, "cpus": 1}, "use": {} if use is None else dict(use), "excl": excl,
+        }
+
+    def test_merge_spans_edges(self):
+        ms = self.m.merge_spans
+        self.assertEqual(ms([], 100, 100), [])
+        self.assertEqual(ms([], 120, 100), [])
+        s = ms([], 100.2, 110.4)
+        self.assertEqual(s, [[100, 110]])
+        s = ms(s, 110.1, 120.0)
+        self.assertEqual(s, [[100, 120]])                  # 相邻自动合并
+        s = ms(s, 121.0, 130.0)
+        self.assertEqual(s, [[100, 130]])                  # <= 1s 舍入容差合并
+        s = ms(s, 200.0, 210.0)
+        self.assertEqual(s, [[100, 130], [200, 210]])      # 断开开启新段
+        s = ms(s, 130.0, 200.0)
+        self.assertEqual(s, [[100, 210]])                  # 跨段补齐归并成一段
+
+    def test_solo_no_person_debt_and_project_weights_preserved(self):
+        """单人多项目独用全池不攒人层竞争债，但项目层照旧按全量 [t0, t1] 积分并维持 [sched.weight] 顺序。"""
+        now = self.hosts.now()
+        self.cards(40000)
+        Path(self.w.p.sched).write_text(json.dumps({
+            "owner": {"pa1": "pk_amy", "pa2": "pk_amy", "pb": "pk_bob"},
+            "weight": {"pa1": 1.0, "pa2": 4.0},
+            "pool": "main",
+            "pool_hosts": ["t", "p2"],
+        }))
+        pol = self.w.policy()
+        # Amy 独用跑完两个项目（显式 c_spans=[]）：pa1 2 卡·时、pa2 4 卡·时
+        self.hosts.usage("t", [
+            dict(usage_row("a1", "pa1", now - 3 * 3600, now - 1 * 3600, cards=1.0, host="t"), c_spans=[]),
+            dict(usage_row("a2", "pa2", now - 5 * 3600, now - 1 * 3600, cards=1.0, host="t"), c_spans=[]),
+        ])
+        self.w.reload_hist()
+        # 此刻 Amy 的两个项目在跑/排队：仍是 1 人独用，不触发竞争态
+        self.w.running = {"r1": self._job("r1", "pa1", now - 600, est_min=120)}
+        reqs = [{"key": "q2", "kind": "queue", "project": "pa2", "name": "j2", "ngpu": 1, "since": now - 10, "dur": 60, "charge": 1.0}]
+        self.assertFalse(self.w.is_contended(now, pol, reqs))
+        self.w.update_cspans(now, False)
+        self.assertEqual(self.w.running["r1"]["use"].get("c_spans"), None)
+        use, cuse = self.w.share_pair(now, pol, contended=False)
+        self.assertGreater(use["pa1"], 1.5)
+        self.assertGreater(use["pa2"], 3.0)
+        self.assertEqual(cuse, {})                         # 单人独用人层竞争账严格为 0
+        # 同一人名下 pa1(use~3.5/w1) vs pa2(use~3.5/w4=0.9)：项目层仍按全量 ÷ 项目权重，pa2 先放
+        order = []
+        reqs_amy = [
+            {"key": "qa1", "kind": "queue", "project": "pa1", "name": "ja1", "since": now - 60, "dur": 60, "charge": 1.0},
+            {"key": "qa2", "kind": "queue", "project": "pa2", "name": "ja2", "since": now - 30, "dur": 60, "charge": 1.0},
+        ]
+        self.m.admit(reqs_amy, set(), pol, use, now, lambda r: order.append(r["key"]), cuse=cuse, contended=False)
+        self.assertEqual(order, ["qa2", "qa1"])
+
+    def test_idle_long_job_enters_cspans_when_other_arrives(self):
+        """闲时开跑的长任务：独用期不记 c_spans；他人到来排队立即切入 c_spans 并预记剩余未来段进人层；他人离开后停止追加，usage_rec 精确落盘竞争段。"""
+        t0 = self.hosts.now()
+        self.cards(40000)
+        Path(self.w.p.sched).write_text(json.dumps({
+            "owner": {"pa": "pk_amy", "pb": "pk_bob"},
+            "pool": "main",
+            "pool_hosts": ["t"],
+        }))
+        pol = self.w.policy()
+        # t0 启动 Amy 的 4 小时任务
+        j = self._job("a_long", "pa", t0, est_min=240, ngpu=1, vram=40.0)
+        self.w.running = {"a": j}
+        # 独跑 1 小时（每 60s 推进一次）：始终非竞争
+        for step in range(1, 61):
+            t_cur = t0 + step * 60
+            c = self.w.is_contended(t_cur, pol, [])
+            self.assertFalse(c)
+            self.w.update_cspans(t_cur, c)
+        self.assertEqual(j["use"].get("c_spans"), None)
+        # t1 = t0 + 3600：Bob 提交一个 GPU 请求排队（此刻尚未拿到卡，仍在 reqs 里）
+        t1 = t0 + 3600
+        bob_req = [{"key": "qb", "kind": "queue", "project": "pb", "name": "b1", "ngpu": 1, "since": t1, "dur": 60, "charge": 1.0}]
+        self.assertTrue(self.w.is_contended(t1, pol, bob_req))
+        # 竞争 10 分钟（每次推进 10s）
+        for step in range(1, 61):
+            t_cur = t1 + step * 10
+            c = self.w.is_contended(t_cur, pol, bob_req)
+            self.assertTrue(c)
+            self.w.update_cspans(t_cur, c)
+        t2 = t1 + 600
+        self.assertEqual(j["use"]["c_spans"], [[round(t1), round(t2)]])
+        # 在 t2 竞争态下：Amy 人层含竞争段 10 分钟 + 剩余预计未来段 ~170 分钟；Bob 为 0 → Bob 立刻排在 Amy 新请求前面
+        use, cuse = self.w.share_pair(t2, pol, contended=True)
+        self.assertGreater(cuse["pa"], 2.5)
+        self.assertEqual(cuse.get("pb", 0.0), 0.0)
+        order = []
+        self.m.admit([
+            {"key": "qa2", "kind": "queue", "project": "pa", "name": "a2", "since": t2 - 300, "dur": 60, "charge": 1.0},
+            {"key": "qb1", "kind": "queue", "project": "pb", "name": "b1", "since": t2 - 10, "dur": 60, "charge": 1.0},
+        ], set(), pol, use, t2, lambda r: order.append(r["key"]), cuse=cuse, contended=True)
+        self.assertEqual(order, ["qb1", "qa2"])
+        # t2 之后 Bob 离开，恢复独用，10 分钟后在 t3 结束
+        for step in range(1, 61):
+            t_cur = t2 + step * 10
+            c = self.w.is_contended(t_cur, pol, [])
+            self.assertFalse(c)
+            self.w.update_cspans(t_cur, c)
+        t3 = t2 + 600
+        self.hosts.advance(t3 - t0)
+        rec = self.w.usage_rec(j, "0", None, False)
+        self.assertEqual(rec["c_spans"], [[round(t1), round(t2)]])
+
+    def test_legacy_usage_without_cspans_and_explicit_empty_cspans(self):
+        """无 c_spans 的旧历史行按 [t0, t1] 自然衰减过渡；显式 c_spans=[] 的新行在人层记 0、项目层照常记全量。"""
+        now = self.hosts.now()
+        self.hosts.usage("t", [
+            usage_row("old_row", "p_old", now - 2 * 3600, now - 1 * 3600, cards=1.0, host="t"),
+            dict(usage_row("new_solo", "p_solo", now - 2 * 3600, now - 1 * 3600, cards=1.0, host="t"), c_spans=[]),
+            dict(usage_row("new_half", "p_half", now - 2 * 3600, now - 1 * 3600, cards=1.0, host="t"),
+                 c_spans=[[round(now - 90 * 60), round(now - 60 * 60)]]),
+        ])
+        self.w.reload_hist()
+        h_use, h_cuse = self.w.hist_share(now, self.m.HALF_LIFE_S)
+        self.assertAlmostEqual(h_use["p_old"], h_cuse["p_old"], places=6)       # 旧行兼容全量过渡
+        self.assertGreater(h_use["p_solo"], 0.9)
+        self.assertNotIn("p_solo", h_cuse)                                      # 显式 [] 人层记 0
+        self.assertAlmostEqual(h_cuse["p_half"] / h_use["p_half"], 0.5, delta=0.02)
+
+    def test_no_est_default_charge_prevents_sweep(self):
+        """无估时任务（dur=None）按 DEFAULT_CHARGE_MIN=30 分钟充电，双人抢 4 张空卡严格交替放行，杜绝 charge=0 单轮扫空全池。"""
+        now = self.hosts.now()
+        self.cards(40000)
+        pol = dict(self.m.POLICY, own={"pa": "pk_amy", "pb": "pk_bob"})
+        self.assertAlmostEqual(self.m.charge_hours(1.0, None), 0.5, places=6)
+        self.assertEqual(self.m.charge_hours(0.0, None), 0.0)
+        # 经 Worker.prep 构造 4 个 Amy + 4 个 Bob 无估时 GPU 请求
+        reqs = []
+        for who, proj in (("a", "pa"), ("b", "pb")):
+            for idx in range(4):
+                r = self.req(key="%s%d" % (who, idx), name="%s%d" % (who, idx), project=proj, ngpu=1, vram=40.0, est_min=None)
+                r["t"] = now - (100 - idx)
+                self.w.prep(r, now, {})
+                self.assertAlmostEqual(r["charge"], 0.5, places=3)
+                reqs.append(r)
+        picked = []
+        def place_4(r):
+            if len(picked) >= 4:
+                return ("显存不够", True)
+            picked.append(r["project"])
+            return None
+        self.m.admit(reqs, set(), pol, {}, now, place_4, cuse={}, contended=True)
+        self.assertEqual(picked, ["pa", "pb", "pa", "pb"])
+
+    def test_non_gpu_hold_held_dep_do_not_trigger_contention(self):
+        """纯 CPU（gpus=0）、占位任务（is_hold）、被临时指令挡住（held）与等依赖（dep）的请求均不触发 GPU 竞争态。"""
+        now = self.hosts.now()
+        self.cards(40000)
+        pol = dict(self.m.POLICY, own={"pa": "pk_amy", "pb": "pk_bob"})
+        self.w.running = {"a": self._job("a1", "pa", now - 600, est_min=60, ngpu=1)}
+        reqs = [
+            {"key": "cpu", "kind": "queue", "project": "pb", "name": "prep", "ngpu": 0, "excl": None, "held": None, "dep": None},
+            {"key": "hold", "kind": "queue", "project": "pb", "name": "hold_wait", "ngpu": 1, "excl": None, "held": None, "dep": None},
+            {"key": "paused", "kind": "queue", "project": "pb", "name": "b_p", "ngpu": 1, "excl": None, "held": ("pause", "暂停"), "dep": None},
+            {"key": "dep", "kind": "queue", "project": "pb", "name": "b_d", "ngpu": 1, "excl": None, "held": None, "dep": ("wait", "等依赖")},
+        ]
+        self.assertFalse(self.w.is_contended(now, pol, reqs))
+        # 一旦出现真正可排队的非占位 GPU 请求即刻触发竞争态
+        reqs.append({"key": "gpu", "kind": "queue", "project": "pb", "name": "b_real", "ngpu": 1, "excl": None, "held": None, "dep": None})
+        self.assertTrue(self.w.is_contended(now, pol, reqs))
+
+    def test_adopt_preserves_cspans_and_stale_gap_not_charged(self):
+        """重启接管保留 use.c_spans；停机超 STATUS_STALE_S 不补记空白期；竞争期内收尾自动补齐最后数秒。"""
+        now = self.hosts.now()
+        self.cards(40000)
+        j = self._job("j1", "pa", now - 1000, est_min=60, ngpu=1,
+                      use={"c_spans": [[round(now - 900), round(now - 700)]], "c_t": round(now - 700), "c_on": True})
+        self.w.running = {"j1": j}
+        # 停机 700s > STATUS_STALE_S=180s 后恢复：不把 [now-700, now] 补记进 c_spans
+        self.w.update_cspans(now, True)
+        self.assertEqual(j["use"]["c_spans"], [[round(now - 900), round(now - 700)]])
+        self.assertAlmostEqual(j["use"]["c_t"], now, places=3)
+        # 8 秒后在竞争态下结束收尾：自动补齐 [now, now+8]
+        self.hosts.advance(8)
+        rec = self.w.usage_rec(j, "0", None, False)
+        self.assertEqual(rec["c_spans"], [[round(now - 900), round(now - 700)], [round(now), round(now + 8)]])
+
+    def test_pool_peer_every_15s_and_fsig_skip(self):
+        """多主机（tests/fixtures.Hosts）：池内 PEER_EVERY_POOL=15s 刷新、池外 60s；fsig 跳过未变文件零重读；share.wait 跨机触发竞争态且隔离池外主机。"""
+        now = self.hosts.now()
+        self.cards(40000)
+        self.hosts.status("p2", age=0, reread=True, share={"run": [], "wait": ["pb"]})
+        self.hosts.status("x_out", age=0, reread=True, share={"run": [["pc", 2.0, now - 600, now + 600]], "wait": ["pc"]})
+        Path(self.w.p.sched).write_text(json.dumps({
+            "owner": {"pa": "pk_amy", "pb": "pk_bob", "pc": "pk_carol"},
+            "pool": "main",
+            "pool_hosts": ["t", "p2"],
+        }))
+        pol = self.w.policy()
+        self.assertEqual(self.w.peer_every(pol), self.m.PEER_EVERY_POOL)
+        self.assertEqual(self.w.peer_every({}), self.m.PEER_EVERY)
+        self.w.peers(now, every=self.w.peer_every(pol))
+        self.w.running = {"a": self._job("a1", "pa", now - 60, est_min=60, ngpu=1)}
+        # p2 的 share.wait=["pb"] 触发池内竞争态
+        self.assertTrue(self.w.is_contended(now, pol, []))
+        # 16 秒后（> 15s < 60s）池成员重读 p2 新状态（pb 离开排队），x_out（池外机）的 pc 不污染池内竞争态
+        self.hosts.advance(16)
+        now2 = self.hosts.now()
+        self.hosts.status("p2", age=0, reread=False, share={"run": [], "wait": []})
+        self.w.peers(now2, every=self.w.peer_every(pol))
+        self.assertFalse(self.w.is_contended(now2, pol, []))
+        # 未变文件再次触发 peers 刷新：命中 fsig 缓存，不重新调用 json.loads 读盘
+        self.hosts.advance(16)
+        now3 = self.hosts.now()
+        with mock.patch("labmon.worker.common.read", wraps=self.m.read) as spy_read:
+            self.w.peers(now3, every=self.w.peer_every(pol))
+            status_reads = [c for c in spy_read.call_args_list if c.args and str(c.args[0]).endswith("status.json")]
+            self.assertEqual(status_reads, [])
+
+    def test_simulate_zero_divergence_with_admit(self):
+        """推演 simulate() 与真放行零分叉：独用历史免记人层债 + 推演时间轴动态切入竞争态 + 无估时默认充电 30 分钟。"""
+        now = self.hosts.now()
+        pol = dict(self.m.POLICY, own={"pa": "pk_amy", "pb": "pk_bob"})
+        snap = {
+            "cards": [{"i": i, "uuid": "GPU-%d" % i, "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False} for i in range(4)],
+            "ngpus": 4, "room": None, "margin": 8.0, "limit": None, "cpu_cap": None, "cpu_room": None,
+            "jobs": [], "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
+            "who": "对方", "kept": False, "cut": None, "brief": True,
+        }
+        def mkq(k, p, names, dur=30.0):
+            return {
+                "key": k, "lane": k, "kind": "queue", "project": p, "allowed": None, "par": 1, "since": now - 60,
+                "jobs": [{
+                    "key": k, "lane": k, "project": p, "name": n, "ngpu": 1, "vram": 35.0,
+                    "ram": 1.0, "cpus": 1, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值",
+                    "excl": None, "tag": None, "hold": False, "allowed": None, "dur": dur,
+                    "cut": None if dur is None else dur * 1.2, "cards": 1.0, "since": now - 60,
+                } for n in names],
+            }
+        # 场景 1：单卡上 Amy 独用全量 10 卡·时但人层 cuse=0，Bob 竞争期 cuse=1.0 → 推演与真放行均先放 Amy
+        snap1 = dict(snap, cards=snap["cards"][:1], ngpus=1)
+        out1, _ = self.m.simulate(now, snap1, [mkq("qa", "pa", ["a1"]), mkq("qb", "pb", ["b1"])],
+                                  set(), pol=pol, use={"pa": 10.0, "pb": 1.0}, cuse={"pa": 0.0, "pb": 1.0})
+        st1 = {e["name"]: e["t0"] for e in out1}
+        self.assertLess(st1["a1"], st1["b1"])
+        # 场景 2：4 张空卡，Amy 与 Bob 各 2 条无估时（dur=None）队列 → 推演按 DEFAULT_CHARGE_MIN 充电，同刻交替放行 2A+2B
+        out2, _ = self.m.simulate(now, snap, [
+            mkq("qa1", "pa", ["a1"], dur=None), mkq("qa2", "pa", ["a2"], dur=None),
+            mkq("qa3", "pa", ["a3"], dur=None), mkq("qb1", "pb", ["b1"], dur=None),
+            mkq("qb2", "pb", ["b2"], dur=None),
+        ], set(), pol=pol, use={}, cuse={})
+        launched_now = [e["project"] for e in out2 if e["t0"] == now]
+        self.assertEqual(launched_now.count("pa"), 2)
+        self.assertEqual(launched_now.count("pb"), 2)
+        # 场景 3：单卡上 Amy 在跑长任务（t0=now-3600, t1=now+7200，独用 c_spans=[]），Bob 任务 b1 因 after=dep 在 now+1800 解锁
+        # 在 t=now+1800 推演切入竞争态，Amy 任务在 [now+1800, now+7200] 累积竞争账 1.5 卡·时；到 t=now+7200 卡腾出时 Bob(0) 先于 Amy 的 a2 放行
+        snap3 = dict(snap1, jobs=[{
+            "key": "run_a", "lane": "run_a", "name": "a_run", "project": "pa",
+            "t0": now - 3600, "t1": now + 7200, "gpus": ["GPU-0"], "vram": {"GPU-0": 35840.0},
+            "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1.0, "c_spans": [],
+        }])
+        qb_dep = mkq("qb", "pb", ["b1"], dur=30.0)
+        qb_dep["jobs"][0]["deps"] = ["px/pre"]
+        qa_next = mkq("qa", "pa", ["a2"], dur=30.0)
+        qa_next["since"] = now - 300
+        out3, _ = self.m.simulate(now, snap3, [qa_next, qb_dep], set(), pol=pol,
+                                  use={"pa": 5.0}, cuse={}, ends={("px", "pre"): now + 1800})
+        st3 = {e["name"]: e["t0"] for e in out3}
+        self.assertEqual(st3["b1"], now + 7200)
+        self.assertEqual(st3["a2"], now + 9000)
+
+    def test_performance_regression_cspans_and_peers(self):
+        """性能回归用例（#797 第 17 维）：增量双 DecayAcc 不重建 + 4卡×16队列×20行=320行推演余量充足 + peers 缓存零重读。"""
+        now = self.hosts.now()
+        self.hosts.usage("t", [
+            dict(usage_row("j%d" % i, "p%d" % (i % 8), now - (500 - i) * 60, now - (500 - i) * 60 + 300, cards=1.0, host="t"),
+                 c_spans=[[round(now - (500 - i) * 60), round(now - (500 - i) * 60 + 180)]])
+            for i in range(500)
+        ])
+        self.w.reload_hist()
+        pol = dict(self.m.POLICY, own={"p%d" % i: "pk-%d" % (i % 4) for i in range(8)}, pool="main", pool_hosts=["t"])
+        self.w.share_pair(now, pol, contended=True)
+        hacc0, hcacc0 = self.w.hacc, self.w.hcacc
+        for k in range(1, 20):
+            self.w.share_pair(now + k, pol, contended=True)
+        self.assertIs(self.w.hacc, hacc0)
+        self.assertIs(self.w.hcacc, hcacc0)
+        # 320 行推演耗时远低于 2.0s（本机约 80ms，留足 CI 余量）
+        snap = {
+            "cards": [{"i": i, "uuid": "GPU-%d" % i, "total": 49152.0, "free": 49152.0, "keep": 0.0, "other": 0.0, "ka": False} for i in range(4)],
+            "ngpus": 4, "room": 256.0, "margin": 8.0, "limit": 256.0, "cpu_cap": 32, "cpu_room": 32.0,
+            "jobs": [], "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
+            "who": "对方", "kept": False, "cut": None, "brief": True,
+        }
+        pol16 = dict(self.m.POLICY, own={"p%d" % i: "pk-%d" % (i % 4) for i in range(16)})
+        qs = [{
+            "key": "q%d" % q, "lane": "q%d" % q, "kind": "queue", "project": "p%d" % q, "allowed": None, "par": 1, "since": now - 60,
+            "jobs": [{
+                "key": "q%d" % q, "lane": "q%d" % q, "project": "p%d" % q, "name": "job_%d_%d" % (q, j), "ngpu": 1,
+                "vram": 20.0, "ram": 4.0, "cpus": 2, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值",
+                "excl": None, "tag": None, "hold": False, "allowed": None, "dur": 20.0, "cut": 24.0, "cards": 0.5, "since": now - 60,
+            } for j in range(20)],
+        } for q in range(16)]
+        t0 = time.perf_counter()
+        out, stuck = self.m.simulate(now, snap, qs, set(), pol=pol16, use={}, cuse={})
+        dt = time.perf_counter() - t0
+        self.assertEqual((len(out), len(stuck)), (320, 0))
+        self.assertLess(dt, 2.0)
+
+    def test_contended_from_shared_rules(self):
+        """#797 P1 回归：contended_from 与 wait_gpu_projs 唯一判定覆盖单人多项目、多人、占位、纯 CPU、held/dep 与同行过期。"""
+        pol = dict(self.m.POLICY, own={"pa1": "pk-a", "pa2": "pk-a", "pb": "pk-b"})
+        self.assertFalse(self.m.contended_from(pol, [("pa1", 1.0, 100, 500)], ["pa2"], now=200))
+        self.assertTrue(self.m.contended_from(pol, [("pa1", 1.0, 100, 500)], ["pb"], now=200))
+        # 同行已过结束时刻（end <= now）不再算活跃
+        self.assertFalse(self.m.contended_from(pol, [("pa1", 1.0, 100, 150), ("pb", 1.0, 100, 500)], (), now=200))
+        # wait_gpu_projs 过滤占位、纯 CPU、held、dep，保留非占位 GPU 与整机独占
+        reqs = [
+            {"project": "pa1", "name": "hold_x", "ngpu": 1},
+            {"project": "pa2", "name": "cpu_job", "ngpu": 0},
+            {"project": "pb", "name": "paused_job", "ngpu": 1, "held": ("pause", "暂停")},
+            {"project": "pb", "name": "dep_job", "ngpu": 1, "dep": ("wait", "等依赖")},
+            {"project": "pb", "name": "host_excl", "ngpu": 0, "excl": "host"},
+            {"project": "pa1", "name": "gpu_job", "ngpu": 1},
+        ]
+        self.assertEqual(self.m.wait_gpu_projs(reqs), {"pa1", "pb"})
+        self.assertTrue(self.m.contended_from(pol, (), self.m.wait_gpu_projs(reqs)))
+
+    def test_contended_short_job_finishes_before_next_tick(self):
+        """#797 P2 回归：竞争态下 start()/grant() 放行的短 GPU 任务在下一轮 tick 前完成，usage_rec 仍准确补齐非空 c_spans；独用态为 []。"""
+        root = Path(self.tmp.name) / "short_q"
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        (root / "logs").mkdir(parents=True, exist_ok=True)
+        (root / "jobs.txt").write_text("short_c\tpython3 -c 'import time; time.sleep(1.2)'\n")
+        q = {"key": "q_short", "root": str(root), "jobs": "jobs.txt", "state": str(root / "state"),
+             "logs": str(root / "logs"), "project": "pa", "stop": "kill", "gpus": None, "env": None}
+        gpu = {"i": 0, "uuid": "GPU-0", "name": "fake", "total": 46068.0, "free": 45000.0}
+        self.w.info = {"gpus": [gpu], "cpu_quota": 16.0, "mem": {"limit": 100.0, "anon": 5.0}}
+        # 1) 竞争态下 start() 放行并在未再次调用 update_cspans 前结束收尾
+        self.w._contended = True
+        job = {"key": "short_c", "name": "short_c", "cmd": "python3 -c 'import time; time.sleep(1.2)'", "ngpu": 1,
+               "vram": 40.0, "ram": 1.0, "cpus": 1, "excl": None, "tag": None,
+               "est": {"vram": 40.0, "ram": 1.0, "cpus": 1, "cpu_src": "提示值"}}
+        self.assertIsNone(self.w.start(q, job, [gpu]))
+        k = next(iter(self.w.running))
+        self.assertTrue(self.w.running[k]["use"].get("c_on"))
+        t_wait = time.time()
+        while not (root / "state" / "short_c.rc").exists() and time.time() - t_wait < 10:
+            time.sleep(0.05)
+        rec = self.w.usage_rec(self.w.running[k], "0", None, False)
+        self.assertTrue(rec["c_spans"], "竞争态放行的短任务未跨 tick 也必须记入非空 c_spans")
+        self.assertGreater(rec["c_spans"][0][1], rec["c_spans"][0][0])
+        self.w.running.clear()
+        # 2) 竞争态下 grant() 放行的短单元任务同样初始化 c_on 并记入 c_spans
+        os.makedirs(self.m.SLOTS, exist_ok=True)
+        r_slot = {"key": "slot:sc", "id": "sc", "pid": os.getpid(), "project": "pb", "name": "slot_short",
+                  "ngpu": 1, "vram": 40.0, "ram": 1.0, "cpus": 1, "excl": None, "tag": None,
+                  "est": {"vram": 40.0, "ram": 1.0, "cpus": 1, "cpu_src": "提示值"}}
+        self.w.grant(r_slot, [gpu])
+        self.assertTrue(self.w.running["slot:sc"]["use"].get("c_on"))
+        self.w.running["slot:sc"]["t0"] -= 5.0
+        self.w.running["slot:sc"]["use"]["c_t"] -= 5.0
+        rec_s = self.w.usage_rec(self.w.running["slot:sc"], "0", None, False)
+        self.assertTrue(rec_s["c_spans"])
+        self.assertGreaterEqual(rec_s["c_spans"][0][1] - rec_s["c_spans"][0][0], 4)
+        self.w.running.clear()
+        # 3) 独用非竞争态下放行的同款短任务写 c_spans: []
+        self.w._contended = False
+        self.w.grant(dict(r_slot, key="slot:solo", id="solo"), [gpu])
+        self.assertFalse(self.w.running["slot:solo"]["use"].get("c_on"))
+        self.w.running["slot:solo"]["t0"] -= 5.0
+        self.w.running["slot:solo"]["use"]["c_t"] -= 5.0
+        rec_solo = self.w.usage_rec(self.w.running["slot:solo"], "0", None, False)
+        self.assertEqual(rec_solo["c_spans"], [])
+
+    def test_fit_queue_block_recomputes_contended_future_cuse(self):
+        """#797 P2 回归：目标主机原先只有 A 独用（在跑剩 2h + 31m 资源屏障，contended=False），
+        B 评估需跑 3h 的新 GPU 请求时 FitHost.queue_block 重算竞争态并补记 A 未来 2h，按 A=2、B=1 先放 B（与真放行零分叉）。"""
+        now = self.hosts.now()
+        # 写入主机 t 的 sched.json：A 与 B 属不同人员
+        Path(self.w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.w.p.sched).write_text(json.dumps({
+            "half_life_h": 24.0, "wait_cap_min": 30.0, "weight": {},
+            "owner": {"pa": "pk-a", "pb": "pk-b"},
+        }))
+        st = {
+            "t": now, "host": "t", "standalone": True,
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 49152.0, "free": 24576.0}],
+                     "mem": {"limit": 128.0, "anon": 10.0}, "cpu_quota": 16.0},
+            "room": {"ram": 100.0, "margin": 8.0, "gpus": {"GPU-0": 24576.0}, "cpu": 14.0, "cpu_cap": 16},
+            "running": [], "external": [], "overrides": [], "limits": {"tags": {}}, "gpu_procs": [],
+            "waiting": [{
+                "kind": "queue", "project": "pa", "name": "a_bar", "root": "/r", "queue": "a.txt",
+                "since": now - 31 * 60, "ngpu": 1, "why": "显存不够",
+                "pos": {"n": 1, "puse": 0.0, "focus": False, "ratio": 0.0, "barrier": True, "until": now + 7200},
+            }],
+            "share": {
+                "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                "use": {"pa": 2.0, "pb": 1.0},
+                "cuse": {"pa": 0.0, "pb": 1.0},          # 此前 A 独用，未来 2h 未预记进人层
+                "contended": False,
+                "wait": ["pa"],
+                "run": [["pa", 1.0, now - 600, now + 7200, []]],
+            },
+        }
+        fh = self.m.FitHost("t", st, [], {})
+        r_b = {"project": "pb", "name": "b_new", "root": "/rb", "queue": "b.txt"}
+        x_b = {"key": "fit:b_new", "project": "pb", "name": "b_new", "ngpu": 1, "excl": None, "dur": 180.0, "cards": 1.0}
+        # B 历史 cuse=1 < A 补记未来段后 cuse=2：B 排在 A 屏障之前，立刻可放行（返回 None）
+        self.assertIsNone(fh.queue_block(r_b, x_b, now))
+        # 对照 1：若 B 历史 cuse=3 > A 补记未来段后 cuse=2，且 3h 任务赶不上 2h 屏障：必须让位
+        st2 = json.loads(json.dumps(st))
+        st2["share"]["cuse"]["pb"] = 3.0
+        fh2 = self.m.FitHost("t", st2, [], {})
+        why2 = fh2.queue_block(r_b, x_b, now)
+        self.assertIsNotNone(why2)
+        self.assertIn("排在它后面", why2)
+        # 对照 2：B 评估的是纯 CPU 任务（ngpu=0），不触发 GPU 竞争态，A 的 cuse 仍为 0 < B=1，仍按屏障让位
+        x_cpu = {"key": "fit:b_cpu", "project": "pb", "name": "b_cpu", "ngpu": 0, "excl": None, "dur": 180.0, "cards": 0.0}
+        why_cpu = fh.queue_block(r_b, x_cpu, now)
+        self.assertIsNotNone(why_cpu)
 
 
 if __name__ == "__main__":

@@ -182,7 +182,9 @@ class FitHost:
         原因里别的项目只说“他项任务”，不写项目与任务名（#197）。"""
         if _P.barrier_of(self.st) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
-        me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"]}
+        me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
+              "ngpu": x.get("ngpu", 0), "excl": x.get("excl"),
+              "charge": _S.charge_hours(x.get("cards", 0), x["dur"])}
         reqs = []
         for i, wt in enumerate(self.st.get("waiting") or []):
             pos, since = wt.get("pos"), wt.get("since")
@@ -196,13 +198,36 @@ class FitHost:
             reqs.append({"kind": wt.get("kind") or "queue", "key": ("wait", i), "project": wt.get("project"), "name": wt["name"],
                          "since": float(since), "dur": None, "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
-        w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json（policy 会顺手记几个开关），不动 self.w
-        w.p = _C.Paths(self.host)
+        w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json 与同盘同行状态，不动 self.w
+        w.host, w.p, w.info = self.host, _C.Paths(self.host), self.w.info
+        w.standalone = bool(self.st.get("standalone"))
+        w.peer, w.peer_by, w.peer_st, w.peer_t = [], {}, {}, -1e18
+        w.peer_fcache, w.peer_ret_cache, w.peer_reg_cache = {}, {}, {}
         pol = w.policy()
-        use = {k: float(v) for k, v in ((self.st.get("share") or {}).get("use") or {}).items() if isinstance(v, (int, float))}
+        sh = self.st.get("share") or {}
+        use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
+        cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
+        contended = sh.get("contended") if "contended" in sh else None
+        if cuse is not None:
+            # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段（#797）
+            w.peers(t, every=0)
+            sc = pol.get("pool_hosts")
+            peer_runs = w.peer if sc is None else [row for h, rows in w.peer_by.items() if h in sc for row in rows]
+            all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
+            wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)
+                          else _S.wait_gpu_projs(wt for wt in (self.st.get("waiting") or ()) if isinstance(wt, dict) and isinstance(wt.get("pos"), dict)))
+            wait_projs |= w.peer_wait_projs(pol) | _S.wait_gpu_projs([me])
+            new_contended = bool(contended) or _S.contended_from(pol, all_runs, wait_projs, now=t)
+            if not contended and new_contended:
+                fut_runs = [(row[0], row[1], max(row[2], t), row[3], [])
+                            for row in all_runs if row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
+                if fut_runs:
+                    cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
+            contended = new_contended
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
         out = _S.admit(reqs + [me], focus, pol, use, t,
-                       lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"))
+                       lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
+                       cuse=cuse, contended=contended)
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None

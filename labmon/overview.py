@@ -1647,7 +1647,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         return {"until": max((o.get("until") for _, o in on), key=lambda u: u or float("inf")), "hosts": sorted({h for h, _ in on}),
                 **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})}
     keys = {p: F.share_key(n) for p, n in people.items() if n}
-    puse = person_use({"own": keys}, sh["use"])
+    cuse_raw = sh.get("cuse") if isinstance(sh.get("cuse"), dict) else sh["use"]
+    puse = person_use({"own": keys}, cuse_raw)
     by_pool_pw = {pid: s.get("person_weight") for pid, s in sh_by_pool.items()} if sh_by_pool else None
     eff_pw = _sched_person_weights(scope_hosts, eff_pool_map, fcfg, sh.get("person_weight"), by_pool_pw=by_pool_pw)
     out = []
@@ -1664,7 +1665,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                     "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
                     "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
                     "focus": flag("focus", pid), "paused": flag("pause", pid)})
-    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3), "pool_only": bool(sh.get("pool")), "projects": out}
+    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3),
+            "cuse_sum": round(sum(cuse_raw.values()), 3), "contended": bool(sh.get("contended")),
+            "pool_only": bool(sh.get("pool")), "projects": out}
 
 
 def platform_ok(url: str) -> bool:

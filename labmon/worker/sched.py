@@ -13,6 +13,7 @@ from . import queue as _Q
 from . import measure as _M
 from . import deps as _DP
 from . import osutil as _OS
+from . import pure as _P
 from .pure import person_use
 
 def card_share(ngpu, vram, excl, card, ncards):
@@ -25,16 +26,103 @@ def card_share(ngpu, vram, excl, card, ncards):
     return float(ngpu) if excl == "gpu" or not card else ngpu * min(1.0, vram / card)
 
 
-def usage(rows, t, hl, base=None):
-    """各项目衰减后的 GPU 用量（卡·时）：rows [(项目, 卡数, 开始, 结束)]，t 之前跑的部分按半衰期 hl（秒）衰减；
-    结束在 t 之后的（在跑的、刚放行的）把预计还要跑的整段照记（开跑先记一笔，免得几台主机同时偏向同一个项目）；结束为 None 的只记已跑的。base 给了时在它（各项目已算好的用量，如 DecayAcc.value）上接着加。"""
+def wait_gpu_projs(reqs):
+    """提取待调度请求/等待项中参与 GPU 竞争的项目集合（非占位、未被 held/dep 挡住且 ngpu > 0 或 excl == "host"，#797）。
+    Worker.is_contended、Worker.peer_wait_projs、Worker.write_status、forecast.simulate、FitHost.queue_block 与 admit 共用。"""
+    out = set()
+    for r in reqs or ():
+        if not isinstance(r, dict):
+            continue
+        p = r.get("project") or (r["q"]["project"] if isinstance(r.get("q"), dict) else None)
+        n = r.get("name")
+        if not p or not n or r.get("held") or r.get("dep") or r.get("hold") or _C.is_hold(n):
+            continue
+        if r.get("ngpu", 1) > 0 or r.get("excl") == "host":
+            out.add(p)
+    return out
+
+
+def contended_from(pol, runs=(), wait_projs=(), now=None):
+    """竞争态唯一判定（#797；真放行 Worker.is_contended、推演 forecast.simulate、FitHost.queue_block 与 admit 共用）：
+    口径内存在 >= 2 个不同人员键（pol["own"]，未写归 None）在跑非占位 GPU 任务或排队要非占位 GPU 卡时返回 True；
+    真正 1 人独用（含单人多项目或未配置 owner）时为 False。
+    - runs：在跑非占位 GPU 任务列表，元素为 (proj, cards[, t0, end, ...])（cards > 0 生效；传入 now 时跳过 end <= now 的已结束同行）；
+    - wait_projs：排队要非占位 GPU 卡的项目集合（经 wait_gpu_projs 或 share.wait 提取）。"""
+    own = pol.get("own") or {}
+    if not own:
+        return False
+    projs = set()
+    for row in runs or ():
+        if isinstance(row, str):
+            if row:
+                projs.add(row)
+        elif isinstance(row, (list, tuple)) and len(row) >= 2 and row[0] and row[1] > 0:
+            if now is not None and len(row) >= 4 and row[3] is not None and row[3] <= now:
+                continue
+            projs.add(row[0])
+    for p in wait_projs or ():
+        if p:
+            projs.add(p)
+    if len(projs) < 2:
+        return False
+    return len({own.get(p) for p in projs}) >= 2
+
+
+def charge_hours(cards, dur_min):
+    """请求放行时先记的预计卡·时（Worker.prep 与 forecast.simulate 共用唯一实现，#797）：
+    dur_min 为 None（无估时且无同类历史）时按保守默认时长 DEFAULT_CHARGE_MIN（30 分钟）充电，杜绝无估时单轮扫空全池；
+    cards <= 0（纯 CPU / 占位任务）不充电，返回 0.0。"""
+    c = float(cards or 0.0)
+    if c <= 0.0:
+        return 0.0
+    d = _C.DEFAULT_CHARGE_MIN if dur_min is None else float(dur_min)
+    return max(0.0, c * max(0.0, d) / 60.0)
+
+
+def usage(rows, t, hl, base=None, default_min=0.0):
+    """各项目衰减后的 GPU 用量（卡·时）：rows [(项目, 卡数, 开始, 结束[, …])]，t 之前跑的部分按半衰期 hl（秒）衰减；
+    结束在 t 之后的（在跑的、刚放行的）把预计还要跑的整段照记（开跑先记一笔，免得几台主机同时偏向同一个项目）；
+    结束为 None 的按 t + default_min × 60 预记未来段（缺省 0 只记已跑的，公平份额在跑任务传 DEFAULT_CHARGE_MIN，#797）。
+    base 给了时在它（各项目已算好的用量，如 DecayAcc.value）上接着加。"""
     k, out = math.log(2) / hl, dict(base or {})
-    for p, n, a, b in rows:
-        b = t if b is None else b
+    for row in rows:
+        p, n, a, b = row[:4]
+        if not p:
+            continue
+        b = t + default_min * 60.0 if b is None else b
         e = min(b, t)
         past = (math.exp(-k * (t - e)) - math.exp(-k * (t - a))) / k if e > a else 0.0
         out[p] = out.get(p, 0.0) + n * (past + max(0.0, b - max(a, t))) / 3600
     return out
+
+
+def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
+    """在跑任务的人层竞争期衰减 GPU 用量（卡·时，与 usage 共用唯一指数衰减公式，#797）：
+    - runs 每条为 (项目, 卡数, 开始, 预计结束[, c_spans])：
+      - 过去段（<= t）：带 c_spans 列表（新 worker，含 []）时逐段截断至 min(e, t) 积分；无 c_spans（旧 worker 4 元组）时兼容按 [a, min(t, b)] 自然衰减过渡；
+      - 未来预计段（> t）：仅当全池此刻处于竞争态（contended=True）时预记 [max(a, t), b_eff]（b 为 None 按 default_min 兜底）；独用时不预记未来进人层。"""
+    crows = []
+    for row in runs:
+        p, n, a, b = row[:4]
+        if not p or not n:
+            continue
+        cs = row[4] if len(row) > 4 else None
+        if isinstance(cs, list):
+            for seg in cs:
+                if isinstance(seg, (list, tuple)) and len(seg) == 2:
+                    s, e = seg[0], min(seg[1], t)
+                    if e > s:
+                        crows.append((p, n, s, e))
+        else:
+            e = t if b is None else min(b, t)
+            if e > a:
+                crows.append((p, n, a, e))
+        if contended:
+            b_eff = t + default_min * 60.0 if b is None else b
+            s_fut = max(a, t)
+            if b_eff > s_fut:
+                crows.append((p, n, s_fut, b_eff))
+    return usage(crows, t, hl, base)
 
 
 class DecayAcc:
@@ -783,29 +871,38 @@ def starve_s(pol):
     return max(_C.STARVE_S, pol["cap"])
 
 
-def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None):
-    """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：个人共享机上先放机主项目（非抢占优先），再比人（同一人的几个项目的用量合起来 ÷ 人员权重）；
-    同一人的项目之间 focus 的先，再比衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]），
-    成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
+def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None):
+    """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。每次取排在最前的一个（fair_key）：
+    个人共享机上先放机主项目（非抢占优先），再比人（人层竞争期用量 cuse 按人合起来 ÷ 人员权重，#797；未传 cuse 时兼容退化为 use）；
+    同一人的项目之间 focus 的先，再比项目层全量衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]；
+    人层 cuse 仅当处于竞争态时同步累加），成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
     项目内先来先跑。独占任务不另排前面，轮到它时才留卡（place 里）。等得久不另排前面（否则单卡跑长任务时轮到的总是等了一整个任务的那个，
     权重不起作用；等满防饿死门槛的除外，见下），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
     成为屏障，shadow(r) 给它预计最早能放行的时刻，排在它后面的（占位任务除外）只有预计在那之前跑完的才放（回填，fits_before），其余让位。
     防饿死（#586）：等满 starve_s(pol)（STARVE_S，不少于 cap）的请求（占位任务除外）排到所有没等这么久的前面，它们之间仍按 fair_key；
     公平份额更优先的项目不断用掉腾出的资源时，等得再久的大请求也凑不够资源，屏障只拦排在它后面的挡不住这种情况。
     before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
-    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
+    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效竞争期用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
     starve 等满防饿死门槛、排到了最前（门槛分钟数，仅命中时附带）, behind 被哪个屏障挡着 [项目, 任务], until 屏障自己的这一格才有：shadow 推出的预计最早放行时刻
     （epoch 秒，推不出为 None；后面没有要它推的请求时不推、不写，真放行由 Worker.tick 补，fit 判新来的回填照它，#592）}，看板的等待表据此逐条解释。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
+    hold = lambda r: r["kind"] == "queue" and _C.is_hold(r["name"])
+    if cuse is None:
+        cuse_map, charge_c = dict(use), True
+    else:
+        cuse_map = dict(cuse)
+        if contended is None:
+            charge_c = contended_from(pol, (), wait_gpu_projs(reqs))
+        else:
+            charge_c = bool(contended)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
-    hold = lambda r: r["kind"] == "queue" and _C.is_hold(r["name"])
     sv = starve_s(pol)
     starving = lambda r: now - r["since"] >= sv and not hold(r)
     keys = None                                    # 各请求的 (没等满防饿死门槛, fair_key)：只在用量变了（放行、成组留下）时重算（#598），不每挑一个全算一遍
     while left:
         if keys is None:
-            tot = person_use(pol, use)
+            tot = person_use(pol, cuse_map)
             keys = [(not starving(x), fair_key(x, focus, pol, use, tot)) for x in left]
         i = min(range(len(left)), key=keys.__getitem__)
         r, (_, k) = left.pop(i), keys.pop(i)
@@ -834,7 +931,10 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
             before(r, left)
         res = place(r)
         if res is None or r.get("code") == "gang_hold":
-            use[r["project"]] = use.get(r["project"], 0.0) + (r.get("charge") or 0.0)
+            ch = r.get("charge") or 0.0
+            use[r["project"]] = use.get(r["project"], 0.0) + ch
+            if charge_c:
+                cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
             keys = None
         if res is None:
             continue
@@ -1764,7 +1864,8 @@ class SchedMixin:
                 seen[g] = seen.get(g, 0.0) + vb.get(g, 0.0)
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
-                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": j.get("use") or {}, "cards": self.job_cards(j), "gang": j.get("gang")})
+                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": j.get("use") or {}, "cards": self.job_cards(j), "gang": j.get("gang"),
+                         "c_spans": [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]})
         stuck = {}                            # worker 停不了的保活（ka_stuck，#102）：推演当它一直占着（卡的 other 只有推演用；真放行的空闲是 nvidia-smi 实测、已扣）
         for g in self.gp if self.ka_stuck() else ():
             if g["owner"] == "keepalive":
@@ -2081,81 +2182,195 @@ class SchedMixin:
         """运行中任务占几张卡（cards）：按所用的卡数、显存估计值与独占算。份额、快照与用量记录共用。"""
         return self.cards(len(j["gpus"]), (j.get("est") or {}).get("vram") or 0.0, j.get("excl"))
 
-    def share(self, now, pol):
-        """各项目衰减后的 GPU 用量（卡·时，usage）：各主机跑完的（usage.jsonl）、别的主机在跑的（peers）与本机在跑的（own_runs，按预计结束先记一笔）。
-        池成员只算池成员主机的（pol["pool_hosts"]，#683），见 share_base。"""
-        self.peers(now)
-        runs, base = self.share_base(now, pol)
-        return usage(runs + self.own_runs(now), now, pol["hl"], base)
+    def peer_every(self, pol=None):
+        """跨主机状态重读周期（秒，#797）：共有算力池成员收紧至 PEER_EVERY_POOL（15s），池外维持 PEER_EVERY（60s）。"""
+        return _C.PEER_EVERY_POOL if (pol or {}).get("pool_hosts") else _C.PEER_EVERY
 
-    def share_base(self, now, pol):
-        """份额里别的主机的那部分：(别的主机在跑的 [(项目, 卡数, 开始, 预计结束)]（peers 已读好的）, 各主机跑完的各项目衰减用量 hist_use)。
-        份额的口径只在这里定（share 与推演 forecast 共用）：pol 带 pool_hosts（池成员，含本机）时只算这几台的（#683：借来给池干活的卡、
-        同盘未入池的主机都不算）；没有时（池外主机）算同一 worker_home 下的所有主机。"""
+    def peer_wait_projs(self, pol):
+        """份额考察范围内别的主机上正在排队要卡（非占位、未被临时指令或依赖挡住）的项目集合（#797）：
+        优先读新 worker 写的 share.wait，兼容旧 worker 回退读 status.waiting。"""
+        sc = pol.get("pool_hosts")
+        sc_set = None if sc is None else set(sc)
+        out = set()
+        for h, st in (self.peer_st or {}).items():
+            if sc_set is not None and h not in sc_set:
+                continue
+            sh = st.get("share") or {}
+            if isinstance(sh.get("wait"), list):
+                for p in sh["wait"]:
+                    if p:
+                        out.add(p)
+            else:
+                out |= wait_gpu_projs(st.get("waiting"))
+        return out
+
+    def is_contended(self, now, pol, reqs=()):
+        """全池（份额考察范围：池成员按 pol["pool_hosts"]，池外共享盘按同 worker_home 在用主机，独立机按本机）此刻是否处于竞争态（#797）：
+        组装本机/同口径在跑非占位 GPU 任务与排队要卡项目后委托唯一纯函数 contended_from 判定。"""
+        sc = pol.get("pool_hosts")
+        sc_set = None if sc is None else set(sc)
+        runs = [(j["project"], self.job_cards(j)) for j in self.running.values()
+                if j.get("project") and not _C.is_hold(j["name"])]
+        for h, rows in (self.peer_by or {}).items():
+            if sc_set is not None and h not in sc_set:
+                continue
+            runs.extend(rows)
+        return contended_from(pol, runs, wait_gpu_projs(reqs) | self.peer_wait_projs(pol))
+
+    def update_cspans(self, now, contended):
+        """按本轮竞争态推进本机所有在跑非占位 GPU 任务的动态竞争切片 use["c_spans"]（#797）：
+        连续竞争轮次经 pure.merge_spans 自动合并，非竞争轮次暂停追加；重启停机超过 STATUS_STALE_S 的空白期不补记。"""
+        for j in self.running.values():
+            if _C.is_hold(j["name"]) or self.job_cards(j) <= 0:
+                continue
+            u = j.setdefault("use", {})
+            t_prev = u.get("c_t")
+            if t_prev is None:
+                t_prev = j["t0"]
+            if contended and now > t_prev and now - t_prev <= _C.STATUS_STALE_S:
+                u["c_spans"] = _P.merge_spans(u.get("c_spans"), t_prev, now)
+            u["c_t"] = now
+            u["c_on"] = bool(contended)
+
+    def share_pair(self, now, pol, contended=False):
+        """项目层全量与人层竞争期两份衰减 GPU 用量 (use, cuse)（卡·时，#797）：
+        - use：项目层照旧按全量 [t0, t1] 积分（含无估时在跑未来 30 分钟保守预记），保住单人多项目 [sched.weight] 权重与偏好顺序；
+        - cuse：人层仅按竞争期切片 c_spans 积分（兼容无 c_spans 的旧记录按 [t0, t1] 自然衰减过渡），且在跑未来段仅当 contended=True 时预记。"""
+        self.peers(now, every=self.peer_every(pol))
+        runs, h_use, h_cuse = self.share_parts(now, pol)
+        all_runs = runs + self.own_runs(now)
+        use = usage(all_runs, now, pol["hl"], h_use, default_min=_C.DEFAULT_CHARGE_MIN)
+        cuse = usage_cuse(all_runs, now, pol["hl"], h_cuse, contended=contended, default_min=_C.DEFAULT_CHARGE_MIN)
+        return use, cuse
+
+    def share(self, now, pol):
+        """各项目衰减后的全量 GPU 用量（卡·时，兼容既有调用方；委托 share_pair）。"""
+        return self.share_pair(now, pol, contended=False)[0]
+
+    def share_parts(self, now, pol):
+        """份额里别的主机的那部分：(别的主机在跑的 [(项目, 卡数, 开始, 预计结束[, c_spans])], 跑完的全量用量 hist_use, 跑完的竞争期用量 hist_cuse)。
+        份额的口径只在这里定（share_pair 与推演 forecast 共用）：pol 带 pool_hosts（池成员，含本机）时只算这几台的（#683）；
+        没有时（池外主机）算同一 worker_home 下的所有主机。"""
         sc = pol.get("pool_hosts")
         runs = self.peer if sc is None else [x for h, rows in self.peer_by.items() if h in sc for x in rows]
-        return runs, self.hist_use(now, pol["hl"], tuple(sc) if sc is not None else None)
+        h_use, h_cuse = self.hist_share(now, pol["hl"], tuple(sc) if sc is not None else None)
+        return runs, h_use, h_cuse
 
-    def hist_use(self, now, hl, hosts=None):
-        """各主机跑完的（usage.jsonl）各项目衰减后的用量（卡·时）：DecayAcc 只把新行累加进去（HistRows.since，#612），
-        历史整份重建过、半衰期、口径（hosts：只算这几台的行，None 为全部，#683）或历史对象换了才从头加。经 share_base 给 share 与推演（forecast）。"""
+    def share_base(self, now, pol):
+        """份额里别的主机的在跑列表与全量历史用量（兼容既有调用方；委托 share_parts）。"""
+        runs, h_use, _ = self.share_parts(now, pol)
+        return runs, h_use
+
+    def hist_share(self, now, hl, hosts=None):
+        """各主机跑完的（usage.jsonl）两份衰减用量 (项目层全量 hist_use, 人层竞争期 hist_cuse)（卡·时，#612/#797）：
+        同一次 hist_since 遍历同步增量维护 self.hacc（全量 [t0, t1]）与 self.hcacc（有 c_spans 列表的按各竞争段，无 c_spans 旧行兼容按 [t0, t1]）；
+        历史整份重建过、半衰期、口径（hosts）或历史对象换了才从头加。"""
         acc = getattr(self, "hacc", None)
-        same = acc is not None and acc.hl == hl and getattr(self, "hacc_hosts", None) == hosts
+        cacc = getattr(self, "hcacc", None)
+        same = acc is not None and cacc is not None and acc.hl == hl and getattr(self, "hacc_hosts", None) == hosts
         new, self.hacc_at = self.hist_since(getattr(self, "hacc_at", None) if same else None)
         if new is None:
             acc = self.hacc = DecayAcc(hl, now, 30 * 86400)
+            cacc = self.hcacc = DecayAcc(hl, now, 30 * 86400)
             self.hacc_hosts = hosts
             new = self.hist
         hs = None if hosts is None else set(hosts)
         for x in new:
             if x.get("shared_hist") or (hs is not None and x.get("host") not in hs):
                 continue
-            # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的（如 project-a）与项目 id 对不上，
-            # 份额里会冒出幽灵项目，所以不计（只留给估时用，hist_key）；半衰期 12 小时，它们很快就不起作用
+            # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的与项目 id 对不上，不计入份额
             n, p = x.get("cards"), x.get("project")
             if n and p and x.get("t1"):                # 30 天前结束的不算（DecayAcc 的窗口，滑出的取值时减掉）
                 acc.add(p, n, x["t0"], x["t1"], now)
-        return acc.value(now)
+                if "c_spans" in x and isinstance(x["c_spans"], list):
+                    for seg in x["c_spans"]:
+                        if isinstance(seg, (list, tuple)) and len(seg) == 2 and seg[1] > seg[0]:
+                            cacc.add(p, n, seg[0], seg[1], now)
+                else:
+                    cacc.add(p, n, x["t0"], x["t1"], now)
+        return acc.value(now), cacc.value(now)
+
+    def hist_use(self, now, hl, hosts=None):
+        """各主机跑完的全量衰减用量（兼容既有调用方；委托 hist_share）。"""
+        return self.hist_share(now, hl, hosts)[0]
 
     def hist_since(self, at):
         """at（上一次跟到的位置，hist_since 给的）之后用量历史新加的行与新的位置：(新行, 位置)；整份重建过、历史对象换了、落后太多或 at 为 None 时新行为 None，
-        调用方从头算（份额 hist_use、依赖完成表 hist_last，#612）。普通列表（fit 读的、测试直接赋值的）认不出改了什么，每次从头算。"""
+        调用方从头算（份额 hist_share、依赖完成表 hist_last，#612）。普通列表（fit 读的、测试直接赋值的）认不出改了什么，每次从头算。"""
         h = self.hist
         if not isinstance(h, _C.HistRows):
             return None, None
         return (h.since(*at[1]) if at is not None and at[0] is h else None), (h, (h.v, h.base))
 
     def own_runs(self, now):
-        """本机在跑的任务 [(项目, 卡数, 开始, 预计结束)]：算用量，也写进状态的 share.run 给别的主机。"""
-        return [(j.get("project"), round(self.job_cards(j), 3), round(j["t0"]), round(self.run_end(j, now) or now))
-                for j in self.running.values() if not _C.is_hold(j["name"])]
+        """本机在跑的任务 [(项目, 卡数, 开始, 预计结束, c_spans)]：算用量，也写进状态的 share.run 给别的主机（#797）。
+        无估时且用卡（cards > 0）的在跑任务预计结束按 now + DEFAULT_CHARGE_MIN × 60 保守预记，不改 run_end() 的 None 契约。"""
+        out = []
+        for j in self.running.values():
+            if _C.is_hold(j["name"]):
+                continue
+            cards = round(self.job_cards(j), 3)
+            end = self.run_end(j, now)
+            if end is None:
+                end = now + _C.DEFAULT_CHARGE_MIN * 60.0 if cards > 0 else now
+            cs = [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]
+            out.append((j.get("project"), cards, round(j["t0"]), round(end), cs))
+        return out
 
-    def peers(self, now):
-        """别的主机在跑的任务 [(项目, 卡数, 开始, 预计结束)]：各自状态里的 share.run（共享盘上同一个 HOME，PEER_EVERY 秒读一次；
-        STATUS_STALE_S 秒没更新的状态不算，那台 worker 不在）。同时按主机记下各自推演（plan，含在跑的 run 条）里每个任务的预计结束
-        （peer_ends，跳过已 stopped 主机）与还会跑的任务（状态里的 todo，见 list_state；peer_todo）：依赖等别的主机上的任务时查（dep_state、dep_base_ends、forecast）。
+    def peers(self, now, every=None):
+        """别的主机在跑的任务 [(项目, 卡数, 开始, 预计结束[, c_spans])]：各自状态里的 share.run（共享盘上同一个 HOME，池内每 PEER_EVERY_POOL=15s、池外每 PEER_EVERY=60s 重读一次，
+        复用 fsig 跳过未变 status.json / returned.json / queues/*.json，几乎零 NFS 开销，#797；STATUS_STALE_S 秒没更新的状态不算，那台 worker 不在）。
+        同时按主机记下各自推演（plan，含在跑的 run 条）里每个任务的预计结束（peer_ends，跳过已 stopped 主机）与还会跑的任务（状态里的 todo，见 list_state；peer_todo）：
+        依赖等别的主机上的任务时查（dep_state、dep_base_ends、forecast）。
         todo 在那台 worker 不在时（状态没更新、又没有 worker stop 留下的 stopped）DEP_STALE_S 内照样算：续租、重启后那些任务还会跑；
         worker stop 过的（含借用归还）不算。另记下与本机在同一物理机上（状态里共享盘的 clientaddr 相同）的别的主机在跑的任务（peer_box，
         读写拥塞嫌疑的事件里列出）：29、29-15158、29-15159 这类同一物理机的几个容器读到的共享盘计数是同一份，按 addr 归到一起、不相加。
         没过期、没 worker stop 过的状态整份留在 peer_st（推演、共享清单与临时指令），这些主机登记的清单记进 peer_regs（registry 认同一条清单归谁）。
         一并读看板写来的 returned.json（主机清单里已归还的，平台上关了机的自用主机也标成归还）进 gone：它们放行、认领着的行由别的主机代收（run_elsewhere、deps.list_state），依赖照旧按 peer_todo。
         有没有更新看状态里那台 worker 自己写的时刻 t，不看文件修改时间：修改时间是共享盘服务器的时钟，比各容器慢 3 分多钟，看上去总超过 STATUS_STALE_S。"""
-        if now - self.peer_t >= _C.PEER_EVERY:
+        interval = _C.PEER_EVERY if every is None else every
+        if now - self.peer_t >= interval:
             self.peer_t, self.peer, self.peer_ends, self.peer_todo, self.peer_box, self.peer_st = now, [], {}, [], [], {}
             self.peer_by = {}
             self.peer_regs = {}
+            ret_cache = getattr(self, "peer_ret_cache", None)
             try:
-                self.gone = set(json.loads(_C.read(self.p.returned, "{}") or "{}").get("hosts") or [])
-            except (ValueError, AttributeError, TypeError):
+                rsig = _C.fsig(self.p.returned)
+            except OSError:
                 self.gone = set()
+                self.peer_ret_cache = (None, set())
+            else:
+                if ret_cache and ret_cache[0] == rsig:
+                    self.gone = set(ret_cache[1])
+                else:
+                    try:
+                        self.gone = set(json.loads(_C.read(self.p.returned, "{}") or "{}").get("hosts") or [])
+                    except (ValueError, AttributeError, TypeError):
+                        self.gone = set()
+                    self.peer_ret_cache = (rsig, set(self.gone))
             if self.local_home():
                 return self.peer
+            fcache = getattr(self, "peer_fcache", None)
+            if fcache is None:
+                fcache = self.peer_fcache = {}
+            rcache = getattr(self, "peer_reg_cache", None)
+            if rcache is None:
+                rcache = self.peer_reg_cache = {}
             addr = ((self.info.get("press") or {}).get("nfs") or {}).get("addr")
+            seen_f = set()
             for f in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "status.json"))):
                 try:
                     if f == self.p.status:
                         continue
-                    st = json.loads(_C.read(f, "{}") or "{}")
+                    seen_f.add(f)
+                    sig = _C.fsig(f)
+                    cached = fcache.get(f)
+                    if cached is not None and cached[0] == sig:
+                        st = cached[1]
+                    else:
+                        st = json.loads(_C.read(f, "{}") or "{}")
+                        if isinstance(st, dict):
+                            fcache[f] = (sig, st)
                     d, age = os.path.dirname(f), now - (st.get("t") or 0)
                     h = os.path.basename(d)
                     stopped = os.path.exists(os.path.join(d, "stopped"))
@@ -2174,14 +2389,23 @@ class SchedMixin:
                     if addr and (((st.get("info") or {}).get("press") or {}).get("nfs") or {}).get("addr") == addr:
                         self.peer_box += [(st.get("host") or h, j.get("project"), j["name"]) for j in st.get("running") or [] if not j.get("hold")]
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                    fcache.pop(f, None)
                     continue
+            for k in [k for k in fcache if k not in seen_f]:
+                fcache.pop(k, None)
             self.peer_regs = {}
             for h in self.peer_st:
-                for o in _Q.registry(os.path.join(_C.HOME, "hosts", h, "queues"), read_env=False)[0]:   # 只认那台自己也会跑的：坏了的登记（缺 project 等）那台跳过，不读 .env
-                    try:
-                        self.peer_regs.setdefault((os.path.normpath(o["root"]), o["jobs"]), []).append((os.stat(o["file"]).st_mtime, h))
-                    except OSError:                   # 刚被删掉的
+                hc = rcache.setdefault(h, {})
+                for _f, reg, _rsig, mtime, _ch in _Q.regs(os.path.join(_C.HOME, "hosts", h, "queues"), cache=hc, with_meta=True):
+                    if isinstance(reg, Exception):
                         continue
+                    try:
+                        o = _Q.load_queue(reg, read_env=False)
+                        self.peer_regs.setdefault((os.path.normpath(o["root"]), o["jobs"]), []).append((mtime, h))
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        continue
+            for h in [h for h in rcache if h not in self.peer_st]:
+                rcache.pop(h, None)
         return self.peer
 
     def cpu_hist_peak(self, j):

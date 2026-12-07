@@ -94,7 +94,7 @@ def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *, ext_unk
     return fallback
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None):
     """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
     缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
@@ -105,7 +105,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     - card_cap：{gpu_uuid: 满载时的在跑非占位 GPU 任务基线数}（#308）：此刻因 UTIL_FULL 等非限流原因吃满的卡按容量动态约束并行清单要卡加行；
       同卡其他车道任务跑完使在跑数低于基线时自动恢复并行度与多卡解禁；None 不启用；
     - cut：(截止时刻, 没估时的放不放)：续租截止、约定归还前跑不完的不放（同 override_hit 的 deadline）；
-    - pol：调度设置（缺省 POLICY）；use：开始时各项目的 GPU 用量（卡·时，不含在跑的），往后按半衰期衰减，再加上推演里跑的；
+    - pol：调度设置（缺省 POLICY）；use：开始时各项目的全量 GPU 用量（卡·时，不含本机在跑的），往后按半衰期衰减，再加上推演里跑的；
+    - cuse / peer_runs / peer_wait（#797，可选）：人层竞争期起点用量（已含历史与 <= now 的本机/别机 c_spans，不含未来段）、别机在跑列表与此刻别机排队项目集合；
+      给了 cuse 时与真放行零分叉：在每个离散事件区间动态判定全池竞争态，仅竞争期记人层账并在决策时刻预记未来段；未给时兼容单层 use 语义；
     - ends、dead：依赖查的各任务预计结束 {(项目, 任务): 时刻} 与跑失败了的（dep_end；forecast 汇的）。写了依赖的任务等依赖都满足才排，
       满足不了的（等的失败了、不知道何时跑完）那条队列停在它这里；占位任务排上后结束取 dep_end（依赖满足它就放行）；
     - gangs：成组的组（Worker.gsim）：成员放得下时先留资源（place），本机的成员都留好了、别的主机上的成员预计都到点（at）就一起开跑，
@@ -119,20 +121,51 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
       等的是同伴）。写成车道的 stuck_dep（plan_lanes），积压推演也按它认等着积压的本机行（shared_backlog，#183、#180）。
     返回 (排上的 [{key, lane（队列 key）, name, project, t0, t1, gpus, after（等到谁跑完才轮到它 [[项目, 任务]]）, gang（成组的组名）}], 排不上的 {队列 key: 原因})。"""
     horizon, pol, use0, ends, gangs = _C.FORECAST_S if horizon is None else horizon, pol or _C.POLICY, use or {}, dict(ends or {}), gangs or {}
+    cuse0 = None if cuse is None else dict(cuse)
+    pruns = list(peer_runs or ())
+    pwait = set(peer_wait or ())
     S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
     out, freed, last, blocked = [], [], {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
     stuck_res = {}          # 队列 key → 最后一次是不是卡在资源上（等时长不明的任务腾资源时据此解释）
     put, since = {q["key"]: set() for q in queues}, {q["key"]: q["since"] for q in queues}   # 各队列已排上的行（下标）、开始等的时刻
-    rows = [(y["project"], y["cards"], y["t0"], y["t1"]) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的）：算用量
+    rows = [(y["project"], y["cards"], y["t0"], y["t1"]) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的）：算项目层全量用量
+    sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     t = now
+    prev_t = [now]
+    prev_contended = [False]
+
+    def cur_active_runs():
+        return [(y["project"], y["cards"]) for y in S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0] + pruns
+
+    def is_contended_at(cur_t, cur_reqs):
+        # 复用 sched.contended_from + wait_gpu_projs 唯一实现，避免与真放行出现第二套竞争判定（#797）
+        wp = _S.wait_gpu_projs(cur_reqs)
+        if cur_t <= now + 1e-6 and pwait:
+            wp |= pwait
+        return _S.contended_from(pol, cur_active_runs(), wp, now=cur_t)
 
     def used():
         d = 0.5 ** ((t - now) / pol["hl"])
         u = {p: v * d for p, v in use0.items()}
-        for p, v in _S.usage(rows, t, pol["hl"]).items():
+        for p, v in _S.usage(rows, t, pol["hl"], default_min=_C.DEFAULT_CHARGE_MIN).items():
             u[p] = u.get(p, 0.0) + v
         return u
+
+    def cused(cur_contended):
+        d = 0.5 ** ((t - now) / pol["hl"])
+        cu = {p: v * d for p, v in cuse0.items()}
+        for p, v in sim_cacc.value(t).items():
+            cu[p] = cu.get(p, 0.0) + v
+        if cur_contended:
+            # 复用唯一 usage_cuse 计算未来段预记（含无估时默认 DEFAULT_CHARGE_MIN 充电）
+            fut = [(y["project"], y["cards"], max(y["t0"], t), y["t1"], [])
+                   for y in S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0 and (y["t1"] is None or y["t1"] > t)]
+            fut += [(row[0], row[1], max(row[2], t), row[3], [])
+                    for row in pruns if len(row) >= 4 and row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
+            if fut:
+                cu = _S.usage_cuse(fut, t, pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
+        return cu
 
     ends_at = []            # 推演里排上的各个的预计结束（launch 依次记）：屏障的预约（smemo）按它判还作不作数
     smemo = {}              # 屏障 (key, 任务) → (预计最早放行时刻, 推它时已排上几个)
@@ -220,7 +253,24 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         if first_tick[0]:
             first_tick[0] = False
         else:
+            if cuse0 is not None and prev_contended[0] and t > prev_t[0]:
+                pt = prev_t[0]
+                for y in S["jobs"]:
+                    if y["hold"] or not y["project"] or y["cards"] <= 0:
+                        continue
+                    e = t if y["t1"] is None else min(t, y["t1"])
+                    if e > pt:
+                        sim_cacc.add(y["project"], y["cards"], pt, e, t)
+                for row in pruns:
+                    p, n, _a, b = row[:4]
+                    if not p or n <= 0:
+                        continue
+                    b_eff = pt + _C.DEFAULT_CHARGE_MIN * 60.0 if b is None else b
+                    e = min(t, b_eff)
+                    if e > pt:
+                        sim_cacc.add(p, n, pt, e, t)
             release_done(t)
+            prev_t[0] = t
         while True:
             busy, reqs = {}, []
             for y in S["jobs"]:
@@ -245,7 +295,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     r = dict(q["jobs"][i], key=_Q.run_key(q, q["jobs"][i]["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=since[k], allowed=q["allowed"],
                              par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
                              **({"cap_new": True} if q.get("cap_new") else {}))
-                    r["charge"] = r["cards"] * (r["dur"] or 0.0) / 60
+                    r["charge"] = _S.charge_hours(r["cards"], r["dur"])
                     d = _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if _DP.dep_keys(r) else None
                     if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）
                         blocked.setdefault(k, r)
@@ -255,8 +305,15 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         if d:                         # 等依赖的时间不算排队（同真放行：依赖满足后才开始等）
                             since[k] = r["since"] = max(r["since"], d)
                         reqs.append(r)
-            last.update({r["lane"]: why for r, why, _ in _S.admit(reqs, focus, pol, used(), t, place_, shadow,
-                                                                  before=lambda r, rest: rest_box.__setitem__(0, rest))})
+            if cuse0 is not None:
+                cur_contended = is_contended_at(t, reqs)
+                rej = _S.admit(reqs, focus, pol, used(), t, place_, shadow,
+                               before=lambda r, rest: rest_box.__setitem__(0, rest),
+                               cuse=cused(cur_contended), contended=cur_contended)
+            else:
+                rej = _S.admit(reqs, focus, pol, used(), t, place_, shadow,
+                               before=lambda r, rest: rest_box.__setitem__(0, rest))
+            last.update({r["lane"]: why for r, why, _ in rej})
             # 成组：这一轮没重新留的（让位给屏障）放掉；本机的成员都留好了、别的主机上的预计都到点（at）了就一起开跑，没到点的到点再看（同 Worker.gang_commit）
             S["gholds"] = {k: h for k, h in S["gholds"].items() if h["seen"] >= t}
             for gk, g in sorted(gangs.items()):
@@ -274,10 +331,14 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 return False
             # 开始时已超时的在跑任务（t1 <= now）或刚放行的 0 时长/已就绪占位任务（t1 <= t）：在当前时刻立刻释放并重排
             if not any(y["t1"] is not None and y["t1"] <= t for y in S["jobs"]):
+                if cuse0 is not None:
+                    prev_contended[0] = is_contended_at(t, [r for r, _, _ in rej])
                 return True
             release_done(t)
 
     ev0 = [y["t1"] for y in S["jobs"] if y["t1"] is not None]
+    if cuse0 is not None:
+        ev0 += [row[3] for row in pruns if len(row) >= 4 and row[3] is not None and now < row[3] < now + horizon]
     hit_end = _P.event_clock(now, tick, ev0, now + horizon)
     never = {y.get("lane") or y["key"]: y for y in S["jobs"] if y["t1"] is None}       # 排上了但不知道何时结束的：它那条队列的后面排不上
     unknown = "、".join(y["name"] for y in never.values() if not y["hold"])
@@ -811,7 +872,10 @@ class ForecastMixin:
         spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
+        peer_wait = self.peer_wait_projs(pol)
+        contended_now = self.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
         key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+                bool(contended_now), tuple(sorted(peer_wait)),
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
                 tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
@@ -926,8 +990,11 @@ class ForecastMixin:
             if k in shq and n:
                 shq[k]["more"] = n
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        peer_runs, hist_use = self.share_base(now, pol)       # 同真放行的份额口径（池成员只算池内，#683）
-        use = _S.usage(peer_runs, now, pol["hl"], hist_use)
+        peer_runs, hist_use, hist_cuse = self.share_parts(now, pol)       # 同真放行的两层份额口径（池成员只算池内，#683/#797）
+        use = _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
+        own_past = [(y["project"], y["cards"], y["t0"], y["t1"], y.get("c_spans") or [])
+                    for y in base["jobs"] if not y["hold"] and y["cards"] > 0]
+        cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(dict(x, project=q["project"])) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}     # 写了依赖的任务（积压只在推演机上排）
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
@@ -947,7 +1014,8 @@ class ForecastMixin:
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
             book = []                             # 这一遍排上的各行的记账行（共享清单的容量快照原样报它们）
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
-                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book)
+                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book,
+                                  cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait)
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits)
@@ -978,7 +1046,8 @@ class ForecastMixin:
             o2 = []
             q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
             if any(k in pars for k in (q["key"] for q in qs)):
-                o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus)
+                o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus,
+                                 cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait)
             lists, views, ends = self.blin
             if any(L["key"] in pars for L in lists):
                 o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead)[0]
