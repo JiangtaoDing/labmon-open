@@ -56,6 +56,7 @@ def _push_colab(
     artifact_dir: str | None = "/content/work/runs/exp1",
     storage: list[dict] | None = None,
     gpus: list[dict] | None = None,
+    cpu_pct: float | None = None,
     started_at: float = T0 - 3600,
     t: float = T0,
     closing: bool = False,
@@ -96,6 +97,8 @@ def _push_colab(
     }
     if cu_rate is not None:
         body["cu_rate"] = cu_rate
+    if cpu_pct is not None:
+        body["cpu_pct"] = cpu_pct
     if released is not None:
         body["released"] = released
     res, _ = EP.push(body, who="alice", who_role="admin", t=t)
@@ -746,6 +749,104 @@ class ColabAlertsTest(unittest.TestCase):
         gi = [a for a in s20["alerts"] if a["key"].startswith("gpu_idle:colab-pp-par:")]
         self.assertEqual(len(gi), 1, f"B 结束不应重置 A 的 20 分钟硬上限：{s20['alerts']}")
         self.assertIn("超过 20 分钟上限", gi[0]["msg"])
+
+    # ---------------- #848：临时实例 gpu_idle 告警附带 CPU 与显存摘要 ----------------
+
+    def test_gpu_idle_res_summary_hang_vs_postprocess_via_real_upstream(self):
+        """#848 真实上游集成：区分「CPU 0% + 显存占满」挂死与「CPU 活跃 + 显存已释放」收尾，且不改阈值与去重键。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        # 1) 挂死场景：CPU 0%，单卡 24 GiB 已用 18.0 GiB（18432 MiB / 24576 MiB）
+        hang_gpus = [{"index": 0, "name": "NVIDIA L4", "util": 0.0, "mem_used": 18432.0, "mem_total": 24576.0}]
+        # 2) 收尾场景：CPU 85%，单卡 40 GiB 已用 200 MiB（<0.5 GiB 且 <3%，视为显存已释放）
+        wrap_gpus = [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 200.0, "mem_total": 40960.0}]
+        for dt in (0, 300, 480):
+            _push_colab(hid="colab-hang", label="Colab Hang", accel="L4", cu_rate=4.8,
+                        gpus=hang_gpus, cpu_pct=0.0, job_id="job_hang", t=T0 + dt)
+            _push_colab(hid="colab-wrap", label="Colab Wrap", accel="A100", cu_rate=11.8,
+                        gpus=wrap_gpus, cpu_pct=85.4, job_id="job_wrap", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-hang", t=T0 + dt)
+        hang_a = [a for a in snap["alerts"] if a["key"].startswith("gpu_idle:colab-hang:")]
+        wrap_a = [a for a in snap["alerts"] if a["key"].startswith("gpu_idle:colab-wrap:")]
+        self.assertEqual(len(hang_a), 1, f"L4 空转 8 分钟应触发 gpu_idle：{snap['alerts']}")
+        self.assertEqual(len(wrap_a), 1, f"A100 空转 8 分钟应触发 gpu_idle：{snap['alerts']}")
+        # 挂死摘要：agent_msg 与 page_msg 均带 CPU 0%、显存 18.0/24 GiB
+        self.assertIn("，CPU 0%、显存 18.0/24 GiB", hang_a[0]["msg"])
+        self.assertIn("，CPU 0%、显存 18.0/24 GiB", hang_a[0]["page"])
+        # 正常收尾摘要：CPU 85%、显存已释放
+        self.assertIn("，CPU 85%、显存已释放", wrap_a[0]["msg"])
+        self.assertIn("，CPU 85%、显存已释放", wrap_a[0]["page"])
+        for a in (hang_a[0], wrap_a[0]):
+            self.assertNotIn("None", a["msg"])
+            self.assertNotIn("NaN", a["msg"])
+            self.assertNotIn("None", a["page"])
+            self.assertNotIn("NaN", a["page"])
+
+    def test_gpu_idle_res_summary_multi_gpu_and_missing_fields(self):
+        """#848 真实上游集成：多卡单卡占满不被平均稀释为已释放、多卡全释放合并展示，缺 cpu_pct 或缺有效显存优雅省略。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        # 多卡部分占满（卡 0 占 38 GiB，卡 1 占 0 GiB，总 38/80 GiB）：绝不可误判为「显存已释放」
+        mgpu_busy = [
+            {"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 38912.0, "mem_total": 40960.0},
+            {"index": 1, "name": "NVIDIA A100", "util": 0.0, "mem_used": 0.0, "mem_total": 40960.0},
+        ]
+        # 多卡均已释放（均 <0.5 GiB）
+        mgpu_free = [
+            {"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 128.0, "mem_total": 40960.0},
+            {"index": 1, "name": "NVIDIA A100", "util": 0.0, "mem_used": 256.0, "mem_total": 40960.0},
+        ]
+        # 无有效总显存（mem_total=0）
+        gpu_notot = [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 0.0, "mem_total": 0.0}]
+        for dt in (0, 300):
+            # 1) 多卡部分占满 + 有 CPU
+            _push_colab(hid="colab-mgpu-busy", label="Colab 2xBusy", accel="2xA100", cu_rate=23.6,
+                        gpus=mgpu_busy, cpu_pct=12.0, job_id="j1", t=T0 + dt)
+            # 2) 多卡均释放 + 缺 cpu_pct
+            _push_colab(hid="colab-mgpu-free", label="Colab 2xFree", accel="2xA100", cu_rate=23.6,
+                        gpus=mgpu_free, cpu_pct=None, job_id="j2", t=T0 + dt)
+            # 3) 仅 CPU、显存 mem_total=0
+            _push_colab(hid="colab-only-cpu", label="Colab OnlyCPU", accel="A100", cu_rate=11.8,
+                        gpus=gpu_notot, cpu_pct=64.0, job_id="j3", t=T0 + dt)
+            # 4) cpu_pct 与有效显存全缺
+            _push_colab(hid="colab-no-res", label="Colab NoRes", accel="A100", cu_rate=11.8,
+                        gpus=gpu_notot, cpu_pct=None, job_id="j4", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-mgpu-busy", t=T0 + dt)
+
+        def _one(hid: str) -> dict:
+            xs = [a for a in snap["alerts"] if a["key"].startswith(f"gpu_idle:{hid}:")]
+            self.assertEqual(len(xs), 1, f"{hid} 应触发 1 条 gpu_idle：{snap['alerts']}")
+            return xs[0]
+
+        a_busy = _one("colab-mgpu-busy")
+        self.assertIn("CPU 12%、显存 38.0/80 GiB", a_busy["msg"])
+        self.assertIn("CPU 12%、显存 38.0/80 GiB", a_busy["page"])
+        self.assertNotIn("显存已释放", a_busy["msg"])
+
+        a_free = _one("colab-mgpu-free")
+        self.assertIn("，显存已释放", a_free["msg"])
+        self.assertIn("，显存已释放（", a_free["page"])
+        self.assertNotIn("CPU", a_free["msg"])
+        self.assertNotIn("CPU", a_free["page"])
+
+        a_cpu = _one("colab-only-cpu")
+        self.assertIn("，CPU 64%", a_cpu["msg"])
+        self.assertIn("，CPU 64%（", a_cpu["page"])
+        self.assertNotIn("显存", a_cpu["msg"])
+        self.assertNotIn("显存", a_cpu["page"])
+
+        a_none = _one("colab-no-res")
+        self.assertNotIn("CPU", a_none["msg"])
+        self.assertNotIn("显存", a_none["msg"])
+        self.assertNotIn("None", a_none["msg"])
+        self.assertNotIn("NaN", a_none["page"])
+        self.assertIn("低于 5%（剩 1 个任务", a_none["page"])
+
+    def test_gpu_idle_res_summary_edge_nan_bool_and_small_vram(self):
+        """#848 单元测试：NaN/inf/bool 等脏值静默跳过，小显存与 3% 边界格式准确。"""
+        self.assertEqual(C._gpu_idle_res_summary({"cpu_pct": float("nan"), "gpus": []}), "")
+        self.assertEqual(C._gpu_idle_res_summary({"cpu_pct": True, "gpus": [{"mem_used": float("inf"), "mem_total": 8192}]}), "")
+        self.assertEqual(C._gpu_idle_res_summary({"cpu_pct": 120.0, "gpus": [{"mem_used": 4096, "mem_total": 8192}]}), "CPU 100%、显存 4.0/8 GiB")
+        # 40 GiB 卡用 1024 MiB（2.5% < 3%）视为已释放
+        self.assertEqual(C._gpu_idle_res_summary({"gpus": [{"mem_used": 1024, "mem_total": 40960}]}), "显存已释放")
 
 
 if __name__ == "__main__":

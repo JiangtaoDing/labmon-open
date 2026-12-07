@@ -14,6 +14,7 @@ import base64
 import gzip
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -1890,12 +1891,15 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
             if postprocess_expired:
                 why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
             if tight_idle:
+                res_s = _gpu_idle_res_summary(hd)
                 rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
                 head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
                         f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                        + (f"，{res_s}" if res_s else "")
                         + (f"（{'；'.join(why)}）" if why else ""))
                 page_why = f"，{'；'.join(why)}" if why else ""
-                page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                page_res = f"，{res_s}" if res_s else ""
+                page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
                             f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
                 agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
                 alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
@@ -1953,6 +1957,34 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                                 f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
 
     alerts.extend(_cpu_fit_alerts(fits))
+
+
+def _gpu_idle_res_summary(hd: dict) -> str:
+    """提炼临时实例 gpu_idle 告警的精简资源现场摘要（仅复用快照既有 cpu_pct 与 gpus 显存，单位 MiB → GiB，#848）。"""
+    parts: list[str] = []
+    cpu_val = hd.get("cpu_pct")
+    if cpu_val is None and isinstance(hd.get("cpu"), dict):
+        cpu_val = hd["cpu"].get("pct")
+    if isinstance(cpu_val, (int, float)) and not isinstance(cpu_val, bool) and math.isfinite(cpu_val):
+        pct = min(100.0, max(0.0, float(cpu_val)))
+        parts.append(f"CPU {pct:.0f}%")
+    valid_gpus: list[tuple[float, float]] = []
+    for g in hd.get("gpus") or ():
+        if not isinstance(g, dict):
+            continue
+        u, tot = g.get("mem_used"), g.get("mem_total")
+        if (isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) and u >= 0
+                and isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(tot) and tot > 0):
+            valid_gpus.append((float(u), float(tot)))
+    if valid_gpus:
+        if all((u / 1024.0) < 0.5 or (u / tot) < 0.03 for u, tot in valid_gpus):
+            parts.append("显存已释放")
+        else:
+            used_gib = sum(u for u, _ in valid_gpus) / 1024.0
+            tot_gib = sum(tot for _, tot in valid_gpus) / 1024.0
+            tot_s = f"{tot_gib:.0f}" if tot_gib >= 10.0 else f"{round(tot_gib, 1):g}"
+            parts.append(f"显存 {used_gib:.1f}/{tot_s} GiB")
+    return "、".join(parts)
 
 
 def _idle_stretch(hs: dict, idle: bool, used: bool, gap: float, t: float) -> int | None:
