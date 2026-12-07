@@ -275,7 +275,6 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("bfor" in d && POP?.sel) { t.checked ? POP.sel.add(d.bfor) : POP.sel.delete(d.bfor); return; }
   if ("owner" in d && POP?.k === "owner") { POP.owner = t.value; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
-  if ("cliSsh" in d) { ACC.cliSsh = t.value; return render(false); }
   if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);

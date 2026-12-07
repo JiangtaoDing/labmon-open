@@ -792,7 +792,9 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   // 步骤 4：首个项目已登记
   const s4Desc = step4Ok
     ? `已登记 ${projN} 个项目。`
-    : `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验（如使用实验室 SSH 服务器，AI 会顺带帮你配好本机 SSH）。`;
+    : prefSsh
+    ? `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验（AI 会顺带用管理员私下发来的固定私钥帮你配好本机 SSH）。`
+    : `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验。`;
   const s4Acts = step4Ok
     ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
     : `<button type="button" class="btn ${step2Ok ? "pri " : ""}mini-btn" data-copy="${esc(step2Ok ? projPrompt : setupPrompt)}">复制给 AI 开始上手</button>${step2Ok ? `<a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>` : ""}`;

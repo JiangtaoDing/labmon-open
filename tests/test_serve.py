@@ -6592,13 +6592,17 @@ class UiVersionHeader559Test(unittest.TestCase):
     """#559：前端版本指纹（12 位短哈希）、已登录响应头 X-Labmon-UI-Version（含 304）与首屏 meta 基准。"""
 
     def _req(self, base: str, path: str, *, method: str = "GET", tok: str | None = None,
-             cookie: str | None = None, headers: dict | None = None):
+             cookie: str | None = None, headers: dict | None = None, body: dict | None = None):
         hd = dict(headers or {})
         if tok:
             hd["Authorization"] = "Bearer " + tok
         if cookie:
             hd["Cookie"] = f"{U.COOKIE}={cookie}"
-        req = urllib.request.Request(base + path, method=method, headers=hd)
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hd.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(base + path, data=data, method=method, headers=hd)
 
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **k):
@@ -6825,7 +6829,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                 self.assertIn("pool_holds", snap["hosts"][0]["status"])
 
     def test_onboard_guide_dual_urls_and_users_summary(self):
-        """#822/#861 真实上游集成断言：serve.board_urls、/api/me 双入口与按权限严格过滤的 ssh_hosts（防串缓存/未登录 401/配置态与快照态分类等价）、以及 /api/users 删旧 ssh_hosts 后保留 board/pools/root_prefixes。"""
+        """#822/#861/#865 真实上游集成断言：serve.board_urls、管理员二选一 ssh_setup 开关路由与门禁、/api/me 双入口与受 ssh_setup 门禁且按权限严格过滤的 ssh_hosts（防串缓存/未登录 401/配置态与快照态分类等价）、以及 /api/users 返回 ssh_setup 与只读 has_lab_ssh。"""
         from labmon import fleetboot as FB
         from labmon import overview as OV
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
@@ -6906,7 +6910,40 @@ class UiVersionHeader559Test(unittest.TestCase):
                 for secret_tok in ("srv-p1", "192.0.2.11", "srv-pub", "ssh_hosts"):
                     self.assertNotIn(secret_tok, unauth_txt)
 
-                # 3. /api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），验证 board_urls、has_ca 与权限严格隔离的 ssh_hosts
+                # 2b. 默认 ssh_setup=False 时，即使用户有权使用实验室 SSH 主机，/api/me 仍返回 ssh_setup=False 且 ssh_hosts=[]
+                for sid in (boss_sid, amy_sid, bob_sid):
+                    st0, _, b0 = self._req(lan_base, "/api/me", cookie=sid)
+                    self.assertEqual(st0, 200)
+                    m0 = json.loads(b0)
+                    self.assertFalse(m0["ssh_setup"])
+                    self.assertEqual(m0["ssh_hosts"], [])
+
+                # 2c. POST /api/users/ssh-setup 与 POST /api/users/add 的 ssh_setup 权限门禁与校验
+                # 普通用户 403；只读令牌 403；公网管理员（即便开启 public_ops）404；非布尔 400；内网管理员 200
+                st_forb_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=amy_sid)
+                self.assertEqual(st_forb_ss, 403)
+                ro_tok, _ = U.token_add("boss", "ro", ["read"])
+                st_ro_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, tok=ro_tok)
+                self.assertEqual(st_ro_ss, 403)
+                U.set_public_ops("boss", True, "boss")
+                st_pub_ss, _, _ = self._req(pub_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": True}, cookie=boss_sid)
+                self.assertEqual(st_pub_ss, 404)
+                st_bad_ss, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": "yes"}, cookie=boss_sid)
+                self.assertEqual(st_bad_ss, 400)
+                for target_u in ("boss", "amy", "bob"):
+                    st_ok_ss, _, bd_ok_ss = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": target_u, "enabled": True}, cookie=boss_sid)
+                    self.assertEqual(st_ok_ss, 200)
+                    self.assertIn("要（需配固定私钥）", json.loads(bd_ok_ss)["msg"])
+
+                # POST /api/users/add 支持可选 ssh_setup（默认 False、True 生效、非布尔 400）
+                FB.set_person("DAVE", create=True, roster_only=True)
+                st_bad_add, _, _ = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": "yes"}, cookie=boss_sid)
+                self.assertEqual(st_bad_add, 400)
+                st_add, _, bd_add = self._req(lan_base, "/api/users/add", method="POST", body={"name": "dave", "person": "DAVE", "admin": False, "ssh_setup": True}, cookie=boss_sid)
+                self.assertEqual(st_add, 200)
+                self.assertTrue(json.loads(bd_add).get("code"))
+
+                # 3. 开启 ssh_setup 后，/api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），验证 board_urls、has_ca、ssh_setup=True 与权限严格隔离的 ssh_hosts
                 for first_sid, second_sid in ((boss_sid, amy_sid), (amy_sid, boss_sid)):
                     s1, _, b1 = self._req(lan_base, "/api/me", cookie=first_sid)
                     s2, _, b2 = self._req(lan_base, "/api/me", cookie=second_sid)
@@ -6916,6 +6953,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                     self.assertTrue(by_name["boss"]["admin"])
                     self.assertFalse(by_name["amy"]["admin"])
                     for m in (m1, m2):
+                        self.assertTrue(m["ssh_setup"])
                         self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "public_exact": False})
                         self.assertTrue(m["has_ca"])
                         self.assertNotIn(str(ca_path), json.dumps(m))
@@ -6938,12 +6976,23 @@ class UiVersionHeader559Test(unittest.TestCase):
                     for bad_id in ("srv-other", "srv-priv", "srv-shared-priv", "srv-agent", "srv-ret", "srv-borrow", "srv-local", "srv-loop"):
                         self.assertNotIn(bad_id, amy_rows, f"普通用户 amy ssh_hosts 绝不可包含 {bad_id}")
 
-                # 无实验室 SSH 权限的普通用户 bob（即使被共享了个人机 srv-shared-priv）返回空列表
+                # 无实验室 SSH 权限的普通用户 bob（即便 ssh_setup=True 且被共享了个人机 srv-shared-priv）返回 ssh_setup=True 与空列表
                 st_bob, _, bd_bob = self._req(lan_base, "/api/me", cookie=bob_sid)
                 self.assertEqual(st_bob, 200)
-                self.assertEqual(json.loads(bd_bob)["ssh_hosts"], [])
+                bob_me = json.loads(bd_bob)
+                self.assertTrue(bob_me["ssh_setup"])
+                self.assertEqual(bob_me["ssh_hosts"], [])
 
-                # 4. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）与展开后的 root_prefixes，且旧 ssh_hosts 已同提交删净
+                # 关闭 amy 的 ssh_setup 后，/api/me 立刻恢复 ssh_setup=False 与 ssh_hosts=[]
+                st_off, _, _ = self._req(lan_base, "/api/users/ssh-setup", method="POST", body={"name": "amy", "enabled": False}, cookie=boss_sid)
+                self.assertEqual(st_off, 200)
+                st_amy_off, _, bd_amy_off = self._req(lan_base, "/api/me", cookie=amy_sid)
+                self.assertEqual(st_amy_off, 200)
+                amy_off = json.loads(bd_amy_off)
+                self.assertFalse(amy_off["ssh_setup"])
+                self.assertEqual(amy_off["ssh_hosts"], [])
+
+                # 4. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）、ssh_setup、只读 has_lab_ssh 与 root_prefixes，且旧 ssh_hosts 已同提交删净
                 st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
                 self.assertEqual(st_u, 200)
                 data = json.loads(bd_u)
@@ -6951,11 +7000,16 @@ class UiVersionHeader559Test(unittest.TestCase):
                 self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
                 self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
                 self.assertNotIn("ssh_hosts", data, "#861 管理员端移除 SSH 下拉后 /api/users 不应保留死字段 ssh_hosts")
-                amy_row = next(u for u in data["users"] if u["name"] == "amy")
-                boss_row = next(u for u in data["users"] if u["name"] == "boss")
-                self.assertEqual(boss_row["root_prefixes"], [])
+                by_u = {u["name"]: u for u in data["users"]}
+                self.assertEqual((by_u["boss"]["ssh_setup"], by_u["boss"]["has_lab_ssh"]), (True, True))
+                self.assertEqual((by_u["amy"]["ssh_setup"], by_u["amy"]["has_lab_ssh"]), (False, True))
+                self.assertEqual((by_u["bob"]["ssh_setup"], by_u["bob"]["has_lab_ssh"]), (True, False))
+                self.assertEqual((by_u["dave"]["ssh_setup"], by_u["dave"]["has_lab_ssh"]), (True, False))
+                for u_item in data["users"]:
+                    self.assertNotIn("ssh_hosts", u_item, "/api/users 列表项只给布尔 has_lab_ssh，绝不暴露主机明细")
+                self.assertEqual(by_u["boss"]["root_prefixes"], [])
                 self.assertEqual(
-                    [(r["target"], r["prefix"]) for r in amy_row["root_prefixes"]],
+                    [(r["target"], r["prefix"]) for r in by_u["amy"]["root_prefixes"]],
                     [("pool:gpu", "/data/share/amy"), ("srv-pub", "/opt/work/u/amy")],
                 )
 

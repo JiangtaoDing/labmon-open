@@ -802,13 +802,14 @@ def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_ma
 
 def me(who: Ident, entry: str) -> dict:
     """GET /api/me 与页面上的 ME（看板服务发页面时填进去）：谁、角色、实际作用域、从哪个入口来、能不能做平台操作（ops）与项目的写操作（write）；
-    浏览器会话另给自己的会话与令牌（「我的账号」页），并附权限过滤后的活跃实验室 SSH 入口 ssh_hosts（#861）。"""
+    浏览器会话另给自己的会话与令牌（「我的账号」页），并按管理员开关 ssh_setup 下发权限过滤后的活跃实验室 SSH 入口 ssh_hosts（#861、#865）。"""
     d = _read()
     u = d["users"].get(who.name) or {}
+    ssh_setup = u.get("ssh_setup") is True
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
            "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
-           "avatar_v": u.get("avatar_v")}
+           "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup}
     if who.role != "admin":                           # 普通用户：自己的项目与能用的主机（#167；页面上按项目判能不能改，canWrite(pid)）
         acc = access(who)
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)
@@ -833,9 +834,12 @@ def me(who: Ident, entry: str) -> dict:
         out["pools"] = []
         out["pool_info"] = []
         out["pool_member"] = who.role == "admin"
-    try:
-        out["ssh_hosts"] = accessible_ssh_hosts(who, pool_map=pm)
-    except ConfigError:
+    if ssh_setup:
+        try:
+            out["ssh_hosts"] = accessible_ssh_hosts(who, pool_map=pm)
+        except ConfigError:
+            out["ssh_hosts"] = []
+    else:
         out["ssh_hosts"] = []
     if out["account"]:
         out["sessions"] = sorted(({**_sess_view(k, r), "this": k == who.key} for k, r in d["sessions"].items() if r.get("user") == who.name),
@@ -897,10 +901,12 @@ def revoke(user: str, by: str, ids: list | None = None, kinds: tuple = ("session
 
 
 # ---------- 管理员：加人、改角色、重置口令、删人、列表 ----------
-def add(name: str, role: str, by: str, t: float | None = None, *, person: str) -> str:
-    """给已登记的组内人员开通账号，返回一次性设置码。"""
+def add(name: str, role: str, by: str, t: float | None = None, *, person: str, ssh_setup: bool = False) -> str:
+    """给已登记的组内人员开通账号，返回一次性设置码。ssh_setup=False 表示本机 SSH 已配好（默认），True 表示尚未配好、需管理员私下发固定私钥协助配通。"""
     if not isinstance(person, str) or not person:
         raise Denied(400, "请先登记组内人员，再开通账号")
+    if not isinstance(ssh_setup, bool):
+        raise Denied(400, "请选择是否需要配本机 SSH")
     t = time.time() if t is None else t
     name = (name or "").strip()
     if not NAME_RE.fullmatch(name):
@@ -917,9 +923,9 @@ def add(name: str, role: str, by: str, t: float | None = None, *, person: str) -
         except ConfigError as e:
             raise Denied(409, str(e)) from e
         code, st = _new_code(t)
-        d["users"][name] = {"role": role, "pw": None, "setup": st, "t": round(t), "by": by, "fleet_person": person}
+        d["users"][name] = {"role": role, "pw": None, "setup": st, "t": round(t), "by": by, "fleet_person": person, "ssh_setup": ssh_setup}
     _wake_member_hosts(name)
-    _log(f"{by} 加了账号 {name}（{ROLES[role]}），关联组内人员 {person}，设置码 24 小时内有效")
+    _log(f"{by} 加了账号 {name}（{ROLES[role]}），关联组内人员 {person}，配本机 SSH：{'要（需配固定私钥）' if ssh_setup else '不要（已配好）'}，设置码 24 小时内有效")
     return code
 
 
@@ -1138,6 +1144,20 @@ def set_public_ops(name: str, enabled: bool, by: str) -> str:
     return msg
 
 
+def set_ssh_setup(name: str, enabled: bool, by: str) -> str:
+    """按账号设置「配本机 SSH」管理员二选一开关（#865）：False 表示本机 SSH 已配好（省略配 SSH 步骤），True 表示需私下发固定私钥协助配通。"""
+    if not isinstance(enabled, bool):
+        raise Denied(400, "请选择要或不要")
+    with _edit() as d:
+        k = _key(d["users"], name)
+        if not k:
+            raise Denied(404, "账号不存在")
+        d["users"][k]["ssh_setup"] = enabled
+    msg = f"{by} 把 {k} 的配本机 SSH 设为「{'要（需配固定私钥）' if enabled else '不要（已配好）'}」"
+    _log(msg)
+    return msg
+
+
 def set_role(name: str, role: str, by: str) -> str:
     """改角色（设为或撤销管理员）：最后一个管理员撤不掉。撤掉后它的会话与令牌下一次请求就只剩普通用户的权限。"""
     if role not in ROLES:
@@ -1299,7 +1319,10 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                             "prefix": pref,
                             "require_child": bool(req_child),
                         })
-        out.append({"name": k, "role": u.get("role"), "public_ops": u.get("public_ops") is True, "t": u.get("t"), "by": u.get("by"), "pw": bool(u.get("pw")),
+        out.append({"name": k, "role": u.get("role"), "public_ops": u.get("public_ops") is True,
+                    "ssh_setup": u.get("ssh_setup") is True,
+                    "has_lab_ssh": bool(accessible_ssh_hosts(u_ident, hosts=hs, pool_map=pm)),
+                    "t": u.get("t"), "by": u.get("by"), "pw": bool(u.get("pw")),
                     "avatar_v": u.get("avatar_v"),
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
                     "seen": max([x["seen"] or 0 for x in ss + ts] or [0]) or None,

@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, cliSsh: undefined, tokOpen: false,
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
              colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
@@ -21,7 +21,6 @@ function accLeave(r) {
   if (!directory) { delete ACC.at.users; }
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
-    ACC.cliSsh = undefined;
     ACC.tokOpen = false;
     ACC.colabSubEdit = false;
     ACC.colabSubDraft = null;
@@ -173,7 +172,7 @@ async function accAct(act, d = {}) {
   }
   if (act === "revokego" && popIs("acc-revoke", d.id) && POP.name === n)
     return accPost(n ? "users/revoke" : "revoke", n ? {name: n, id: d.id} : {id: d.id}, d.where, n ? "users" : "me");
-  if (["role", "publicops", "reset", "urv", "rm"].includes(act)) { popToggle("acc-" + act, n); ACC.err = null; return render(false); }
+  if (["role", "publicops", "sshsetup", "reset", "urv", "rm"].includes(act)) { popToggle("acc-" + act, n); ACC.err = null; return render(false); }
   if (act === "hosts") {
     const u = ACC.users?.users?.find(u => u.name === n && u.role !== "admin");
     if (!u) return;
@@ -350,15 +349,16 @@ async function accAct(act, d = {}) {
       j => { ACC.show = {page: "me", k: "tok", name: j.name, v: j.token, until: j.until}; ACC.msg = null; });
   }
   if (act === "onboard" && POP?.k === "acc-onboard") {
-    const name = v("acun").trim(), person = POP.id;
+    const name = v("acun").trim(), person = POP.id, sshSetup = POP.draft?.ss === "1";
     if (!name || !person) { ACC.err = {k: "pop", m: "要填登录名并确认组内人员"}; return render(false); }
-    return accPost("users/add", {name, admin: POP.draft?.ur === "admin", person}, act, "users",
-      j => { ACC.show = {k: "code", where: act, name, subject: person, v: j.code}; ACC.msg = null; });
+    return accPost("users/add", {name, admin: POP.draft?.ur === "admin", person, ssh_setup: sshSetup}, act, "users",
+      j => { ACC.show = {k: "code", where: act, name, subject: person, ssh_setup: sshSetup, v: j.code}; ACC.msg = null; });
   }
   const U = ACC.users?.users?.find(u => u.name === n);
   if (act === "publicopsgo") return accPost("users/public-ops", {name: n, enabled: !U?.public_ops}, "list", "users");
+  if (act === "sshsetupgo") return accPost("users/ssh-setup", {name: n, enabled: !U?.ssh_setup}, "list", "users");
   if (act === "rolego") return accPost("users/role", {name: n, admin: U?.role !== "admin"}, "list", "users");
-  if (act === "resetgo") return accPost("users/reset", {name: n}, "list", "users", j => { ACC.show = {page: "users", k: "code", where: "list", name: n, v: j.code}; ACC.msg = null; });
+  if (act === "resetgo") return accPost("users/reset", {name: n}, "list", "users", j => { ACC.show = {page: "users", k: "code", where: "list", name: n, ssh_setup: !!U?.ssh_setup, v: j.code}; ACC.msg = null; });
   if (act === "urvgo") return accPost("users/revoke", {name: n}, "list", "users");
   if (act === "rmgo") return accPost("users/remove", {name: n}, "list", "users", closeDrw);
   // #479：在人员与账号管理中保留被隔离项目的管理员后台管理入口（移交、恢复归档、永久删除归档）
@@ -400,8 +400,9 @@ function parseSshTarget(ssh, port = 22, id = "") {
   const hostKeySpec = p === 22 ? host : `[${host}]:${p}`;
   return {user, host, port: p, alias, keyFile, hostKeySpec, raw};
 }
-// 汇总当前登录用户有权使用的活跃实验室 SSH 入口（仅消费后端 /api/me 权限过滤后的 ssh_hosts，结合快照在线状态按「所属算力池 > 可用主机 > 在线优先」排序，#861）
+// 汇总当前登录用户有权使用的活跃实验室 SSH 入口（受管理员开关 ssh_setup 门禁，仅消费后端 /api/me 权限过滤后的 ssh_hosts，结合快照在线状态按「所属算力池 > 可用主机 > 在线优先」排序，#861、#865）
 function mySshHosts(M) {
+  if (!M?.ssh_setup) return {list: [], defaultId: "", preferred: null};
   const src = Array.isArray(M?.ssh_hosts) ? M.ssh_hosts : [];
   const snapById = new Map((D.hosts || []).map(h => [String(h.id), h]));
   const byId = new Map();
@@ -431,22 +432,14 @@ function mySshHosts(M) {
   );
   return {list, defaultId: list.length ? list[0].id : "", preferred: list.length ? list[0] : null};
 }
-function clientSelectedSsh(M) {
-  const {list, defaultId} = mySshHosts(M);
-  if (!list.length) return {list, selectedId: "", selected: null};
-  const picked = ACC.cliSsh === undefined ? defaultId : ACC.cliSsh;
-  if (!picked) return {list, selectedId: "", selected: null};
-  const found = list.find(c => c.id === picked) || (ACC.cliSsh === undefined ? list[0] : null);
-  return {list, selectedId: found ? found.id : "", selected: found};
-}
-// 跨平台手动配置本机 SSH 命令片段（#861，「我的 → 账号与安装」手动安装区默认折叠兜底，复用唯一 parseSshTarget）
+// 跨平台手动配置本机 SSH 命令片段（#861、#865，「我的 → 账号与安装」手动安装区默认折叠兜底，仅当管理员开启 ssh_setup 且有实验室 SSH 主机时渲染，复用唯一 parseSshTarget）
 function manualSshSetupText(sshHost, os = "unix") {
   const info = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   if (!info) return "";
   const userLine = info.user ? [`  User ${info.user}`] : [];
   if (os === "win") {
     return [
-      "# 1. 创建 .ssh 目录并设置私钥权限（原生 Windows PowerShell；管理员另发私钥可存至下述路径，若复用 ~/.ssh/ 下已有私钥请保留原路径并修改下方 IdentityFile，勿移动原密钥）",
+      "# 1. 创建 .ssh 目录并设置固定私钥权限（原生 Windows PowerShell；管理员私下发的固定私钥可存至下述路径，若已在 ~/.ssh/ 下请保留原路径并修改下方 IdentityFile，勿移动原密钥）",
       'New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null',
       `icacls "$env:USERPROFILE\\.ssh\\${info.keyFile}" /inheritance:r /grant:r "$($env:USERNAME):(R)"`,
       "",
@@ -465,7 +458,7 @@ function manualSshSetupText(sshHost, os = "unix") {
     ].join("\n");
   }
   return [
-    `# 1. 创建 ~/.ssh 目录并设置私钥权限（macOS / Linux；管理员另发私钥可存为 ~/.ssh/${info.keyFile}，若复用 ~/.ssh/ 下已有私钥请保留原路径并修改下方 IdentityFile，勿移动原密钥）`,
+    `# 1. 创建 ~/.ssh 目录并设置固定私钥权限（macOS / Linux；管理员私下发的固定私钥可存为 ~/.ssh/${info.keyFile}，若已在 ~/.ssh/ 下请保留原路径并修改下方 IdentityFile，勿移动原密钥）`,
     "mkdir -p ~/.ssh && chmod 700 ~/.ssh",
     `chmod 600 ~/.ssh/${info.keyFile}`,
     "",
@@ -562,21 +555,31 @@ function setupGuideText(name, base, opts = {}) {
     lines.push("已开通算力与目录围栏：", ...resLines);
   }
 
-  lines.push(
-    "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会顺带帮你装好 labmon、配置本机 SSH 并接入项目（不用 AI 也可在该页手动安装）。",
-    `3. 安全提醒：${ONBOARD.never}若管理员私下另发了私钥，请先存到本机再仅把文件路径告诉 AI，绝不粘贴私钥内容。`,
-  );
+  const needSsh = !!(u?.ssh_setup);
+  if (needSsh) {
+    lines.push(
+      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会顺带帮你装好 labmon、配置本机 SSH 并接入项目（不用 AI 也可在该页手动安装与配 SSH）。",
+      `3. 安全提醒：${ONBOARD.never}请将管理员私下发的固定 SSH 私钥文件存到本机，给 AI 上手时仅告知文件路径，绝不粘贴私钥内容。`,
+    );
+  } else {
+    lines.push(
+      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会帮你装好 labmon 并接入项目（不用 AI 也可在该页手动安装）。",
+      `3. 安全提醒：${ONBOARD.never}`,
+    );
+  }
   return lines.join("\n");
 }
-// 只显示这一次的令牌原文、设置码：复制、知道了；设置码面板附精简「复制接入指引」（#822、#861）
+// 只显示这一次的令牌原文、设置码：复制、知道了；设置码面板附精简「复制接入指引」（#822、#861、#865）
 function accShow(k, where, name) {
   const S = ACC.show;
   if (S?.k !== k || (where && S.where !== where) || (name && S.name !== name)) return "";
   const tok = k === "tok";
   let guideBtn = "";
+  let needSsh = false;
   if (!tok) {
     const L = ACC.users;
-    const u = L?.users?.find(x => x.name === S.name) || {name: S.name, fleet_person: S.subject || null};
+    const u = L?.users?.find(x => x.name === S.name) || {name: S.name, fleet_person: S.subject || null, ssh_setup: !!S.ssh_setup};
+    needSsh = !!u.ssh_setup;
     const guide = setupGuideText(S.name, undefined, {user: u, listing: L, board: L?.board});
     guideBtn = `<button class="btn mini-btn" data-copy="${esc(guide)}">复制接入指引</button>`;
   }
@@ -584,7 +587,7 @@ function accShow(k, where, name) {
       <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `一次性激活码（<b>不是登录口令</b>），24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，提醒先在登录页「用设置码激活」设个人口令（接入指引不含设置码与私钥）。如给实验室服务器，记得把这人的 SSH 公钥加到目标机，或私下另发私钥。`}</div></div>`;
+      : `一次性激活码（<b>不是登录口令</b>），24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，提醒先在登录页「用设置码激活」设个人口令（接入指引不含设置码与私钥）。${needSsh ? "<b>记得私下把固定 SSH 私钥文件发给这人。</b>" : ""}`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
@@ -1074,7 +1077,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   const sshNote = sshInfo
     ? `上传代码优先使用上面已验通的 SSH 入口/别名（如 \`${sshInfo.alias}\` 或我本机已有可用别名；私钥留在本机，绝不读取或粘贴私钥内容）。`
-    : "需要上传代码用的 SSH 地址时问我（私钥留在本机，绝不读取或粘贴私钥内容）。";
+    : "上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）。";
   const scopeNote = extraBits.length ? `（${extraBits.join("；")}）` : "";
   const steps = [
     "安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + caBrowserExtra + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
@@ -1085,8 +1088,8 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     steps.push(
       `配置本机 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，推荐别名 \`${sshInfo.alias}\`）：`
       + `先检查别名 \`${sshInfo.alias}\` 或本机现有 SSH 配置是否已能免密连通该主机，若已可用则直接沿用该已验通的别名/连接方式并跳过私钥配置（不要假设 \`${sshInfo.alias}\` 必然存在）；`
-      + "未配置时只向我询问本机私钥文件的保存路径（红线：绝不要要求我粘贴私钥内容，也绝不要用工具读取或打印私钥文件内容）；"
-      + `确认路径后保留已有私钥原路径（若私钥已在 \`~/.ssh/\` 下如 \`~/.ssh/id_ed25519\` 切勿移动或重命名以免破坏其他连接；仅当其位于下载/临时目录且为本主机专用私钥时才可移入 \`~/.ssh/${sshInfo.keyFile}\`），`
+      + "未配置时只向我询问管理员私下发来的固定 SSH 私钥文件在本机的保存路径（红线：绝不要生成新密钥，绝不要要求我粘贴私钥内容，也绝不要用工具读取或打印私钥文件内容）；"
+      + `确认路径后保留已有私钥原路径（若私钥已在 \`~/.ssh/\` 下切勿移动或重命名以免破坏其他连接；仅当其位于下载/临时目录且为专用固定私钥时才可移入 \`~/.ssh/${sshInfo.keyFile}\`），`
       + "按当前操作系统确保目录与该私钥文件仅本人可读（macOS / Linux：`mkdir -p ~/.ssh && chmod 700 ~/.ssh && chmod 600 <私钥路径>`；原生 Windows PowerShell：`New-Item -ItemType Directory -Force \"$env:USERPROFILE\\.ssh\" | Out-Null` 后 `icacls \"<私钥路径>\" /inheritance:r /grant:r \"$($env:USERNAME):(R)\"`），"
       + `写入 \`~/.ssh/config\`（Host \`${sshInfo.alias}\`、HostName \`${sshInfo.host}\`、Port ${sshInfo.port}${userClause}、IdentityFile 指向上述确认的私钥路径、IdentitiesOnly yes、ServerAliveInterval 60；macOS / Linux 加 \`ControlMaster auto\` / \`ControlPath ~/.ssh/cm-%r@%h:%p\` / \`ControlPersist 15m\`，原生 Windows 严禁写 \`ControlMaster\` 类选项），`
       + `最后执行 \`ssh ${sshInfo.alias} "echo ok"\` 验通（若遇 \`REMOTE HOST IDENTIFICATION HAS CHANGED\` 先跑 \`ssh-keygen -R "${sshInfo.hostKeySpec}"\` 清旧指纹再试）。`,
@@ -1135,22 +1138,16 @@ function clientSec(M) {
   const defaultCa = showCa ? (os === "win" ? "~\\Downloads\\labmon-ca.crt" : "~/Downloads/labmon-ca.crt") : "";
   const cmd = clientInstallCmd(primaryUrl, os, {publicUrl, caFile: defaultCa});
   const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
-  const {list: sshList, selectedId: sshSelId, selected: sshSel} = clientSelectedSsh(M);
-  const prompt = aiOnboardPrompt(urls.primary, M.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl, sshHost: sshSel});
-  const sshRowHtml = sshList.length
-    ? `<div class="cli-ssh-row"><label class="sm mut cli-ssh-lbl" for="cli-ssh-sel">附带配本机 SSH</label>`
-      + `<select id="cli-ssh-sel" class="ain sm-sel cli-ssh-sel" data-cli-ssh aria-label="AI 提示词附带的实验室 SSH 入口">`
-      + sshList.map(c => `<option value="${esc(c.id)}"${c.id === sshSelId ? " selected" : ""}>${esc(c.label)}（${esc(c.ssh)}:${c.port} · ${esc(c.tag)}）</option>`).join("")
-      + `<option value=""${!sshSelId ? " selected" : ""}>已有 SSH / 无需配置</option></select></div>`
-    : "";
-  const sshInfo = sshSel ? parseSshTarget(sshSel.ssh, sshSel.port, sshSel.id) : null;
-  const manualSshText = sshSel ? manualSshSetupText(sshSel, os) : "";
+  const prefSsh = mySshHosts(M).preferred;
+  const prompt = aiOnboardPrompt(urls.primary, M.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl, sshHost: prefSsh});
+  const sshInfo = prefSsh ? parseSshTarget(prefSsh.ssh, prefSsh.port, prefSsh.id) : null;
+  const manualSshText = prefSsh ? manualSshSetupText(prefSsh, os) : "";
   const manualSshFold = manualSshText
     ? `<details class="dfold account-ai-preview">
         <summary class="sm mut">手动配置 SSH 命令（不用 AI 时展开）</summary>
         <div class="cli-extra">
           <div class="row wrap" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
-            <span class="sm mut">目标：<b>${esc(sshSel.label)}</b>（<code>${esc(sshInfo.raw)}:${sshInfo.port}</code>，别名 <code>${esc(sshInfo.alias)}</code>）</span>
+            <span class="sm mut">目标：<b>${esc(prefSsh.label)}</b>（<code>${esc(sshInfo.raw)}:${sshInfo.port}</code>，别名 <code>${esc(sshInfo.alias)}</code>）</span>
             <button type="button" class="btn mini-btn" data-copy="${esc(manualSshText)}">复制 SSH 配置命令</button>
           </div>
           <pre class="account-ai-pre">${esc(manualSshText)}</pre>
@@ -1176,8 +1173,7 @@ function clientSec(M) {
       </div>`;
   const body = `<div class="account-install">
     <div class="cli-block">
-      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${sshSel ? "、配本机 SSH " : ""}与上手</span></div>
-      ${sshRowHtml}
+      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配本机 SSH " : ""}与上手</span></div>
       ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: "预览发给 AI 的上手指令（不含口令、令牌或私钥）", previewOpen: false, showNever: true})}
     </div>
     <div class="cli-block">
@@ -2301,6 +2297,15 @@ function accountSections(u, L) {
     (adm ? `<b>把 ${n} 改成普通用户</b>：这人的会话与令牌从下一次请求起按项目和主机授权，看不到组内服务器、平台操作与账号。${self ? `<div class="pop-w">这是你自己：改完你就不能再管账号了。</div>` : ""}`
       : `<b>把 ${n} 设为管理员</b>：此账号可以管理所有项目和账号。<div class="sm mut">续租、开关机、换人和借卡可从内网操作，也可按账号开启公网平台操作。</div>`) + err, accGo("rolego", u.name, adm ? "改成普通用户" : "设为管理员"));
   const publicops = adm ? popConfirm(b("publicops", "mini-btn", u.public_ops ? "关闭" : "开启", ME.entry !== "lan", ME.entry !== "lan" ? "从内网入口修改此设置" : ""), pk("publicops"), `<b>${u.public_ops ? "关闭" : "开启"} ${n} 的公网平台操作</b><p>包括续租、开关机、换人、借还和保活管理。</p>${err}`, accGo("publicopsgo", u.name, "确认")) : "";
+  const sshSetup = popConfirm(
+    b("sshsetup", "mini-btn", u.ssh_setup ? "改为不要" : "改为要", ME.entry !== "lan", ME.entry !== "lan" ? "从内网入口修改此设置" : ""),
+    pk("sshsetup"),
+    (u.ssh_setup
+      ? `<b>将 ${n} 的「配本机 SSH」设为不要（已配好）</b><p>表示这人本机 SSH 已经配好：看板 AI 提示词与手动安装区将省略配 SSH 步骤，上传代码沿用本机已配好的 SSH 连接。</p>`
+      : `<b>为 ${n} 开启「配本机 SSH」</b><p>表示这人尚未配好本机 SSH：记得私下把固定 SSH 私钥文件发给这人；这人登录后，看板 AI 提示词与手动安装区会自动附带实验室 SSH 配置步骤。</p>`) + err,
+    accGo("sshsetupgo", u.name, "确认"));
+  const sshSetupHint = u.ssh_setup && !u.has_lab_ssh
+    ? `<div class="sm mut" style="flex-basis:100%">暂无已分配的实验室 SSH 主机，分配主机或加入共有池后生效</div>` : "";
   const reset = self ? "" : popConfirm(b("reset", "", "重置口令"), pk("reset"),
     `<b>重置 ${n} 的口令</b>：原口令立即失效，这人已登录的浏览器都要重新登录，${u.tokens.length ? `${u.tokens.length} 个令牌一并吊销（命令行与实验会话要重新 labmon login）` : "令牌也一并吊销"}。给一个新的设置码（24 小时有效），交给这人在登录页设新口令。${err}`, accGo("resetgo", u.name, "重置"));
   const rv = popConfirm(b("urv", "", "吊销全部会话与令牌", !nk, nk ? "" : "没有会话与令牌"), pk("urv"),
@@ -2340,6 +2345,7 @@ function accountSections(u, L) {
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
+    + permissionRow("配本机 SSH", u.ssh_setup ? "要（需配固定私钥）" : "不要（已配好）", sshSetup + sshSetupHint)
     + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>',
       `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>`)
     + permissionRow("直接归属项目", projects)
@@ -2349,7 +2355,7 @@ function accountSections(u, L) {
   const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
   const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board});
-  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">精简版新人激活指引：自动附看板双入口（直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及登录后一键复制给 AI 上手（含自动配本机 SSH）的引导；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
+  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">精简版新人激活指引：自动附看板双入口（直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及登录后一键复制给 AI 上手（${u.ssh_setup ? "含固定私钥配本机 SSH" : "本机 SSH 已配好，省略配 SSH 步骤"}）的引导；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
     <div class="row wrap" style="margin-top:8px"><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button></div>
     <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`);
   return `${dSec("访问权限", access + created)}
@@ -2368,6 +2374,10 @@ function onboardPop(n) {
     <div class="field"><span>账号角色</span><div class="seg form-seg" id="acur" role="radiogroup" aria-label="账号角色">
       <button type="button" role="radio" aria-checked="${draft.ur !== "admin"}" class="${draft.ur !== "admin" ? "on" : ""}" data-pop-seg="ur" data-val="user">普通用户</button>
       <button type="button" role="radio" aria-checked="${draft.ur === "admin"}" class="${draft.ur === "admin" ? "on" : ""}" data-pop-seg="ur" data-val="admin">管理员</button>
+    </div></div>
+    <div class="field"><span>配本机 SSH</span><div class="seg form-seg" id="acss" role="radiogroup" aria-label="配本机 SSH">
+      <button type="button" role="radio" aria-checked="${draft.ss !== "1"}" class="${draft.ss !== "1" ? "on" : ""}" data-pop-seg="ss" data-val="0">不要（已配好）</button>
+      <button type="button" role="radio" aria-checked="${draft.ss === "1"}" class="${draft.ss === "1" ? "on" : ""}" data-pop-seg="ss" data-val="1">要（需配固定私钥）</button>
     </div></div>
     ${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>开通账号</button>${popX}</div></form>` : "", null, true);
 }

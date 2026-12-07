@@ -355,6 +355,80 @@ class ScopeTest(UsersBase):
         with self.assertRaises(U.Denied):
             U.set_public_ops("boss", "yes", "other")
 
+    def test_ssh_setup_default_toggle_and_legacy_records(self):
+        """#865：ssh_setup 缺省与历史缺失记录默认 False，支持开通指定与管理员切换，非布尔拒绝，变更入 config 审计，且不随降级清除。"""
+        Path(self.tmp.name, "hosts.toml").write_text(
+            '[[hosts]]\nid = "srv-lab"\nlabel = "实验室机"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        boss_sid = self.admin()
+        self.admin("other")
+        # 1. 缺省 False：开通后 users.json 落盘 False，/api/me 返回 ssh_setup=False 且 ssh_hosts=[]
+        code_amy = fixtures.add_account("amy", "user", "boss", t=T0)
+        amy_sid, _ = U.setup("amy", code_amy, "amy password", "lan", t=T0)
+        amy_who = U.check(hdr(cookie=amy_sid), "read", t=T0)
+        me0 = U.me(amy_who, "lan")
+        self.assertFalse(me0["ssh_setup"])
+        self.assertEqual(me0["ssh_hosts"], [])
+
+        # 2. 历史账号 users.json 中没有 ssh_setup 键时，同样默认解析为 False（无需迁移）
+        raw = json.loads(U.path().read_text(encoding="utf-8"))
+        raw["users"]["amy"].pop("ssh_setup", None)
+        U.path().write_text(json.dumps(raw), encoding="utf-8")
+        me_legacy = U.me(amy_who, "lan")
+        self.assertFalse(me_legacy["ssh_setup"])
+        self.assertEqual(me_legacy["ssh_hosts"], [])
+
+        # 3. 开通时显式传 ssh_setup=True；非布尔值拒绝 400
+        from labmon import fleetboot as FB
+        FB.set_person("CAROL", create=True, roster_only=True)
+        with self.assertRaises(U.Denied) as bad_add:
+            U.add("carol", "user", "boss", t=T0, person="CAROL", ssh_setup="yes")  # type: ignore[arg-type]
+        self.assertEqual(bad_add.exception.code, 400)
+        code_carol = U.add("carol", "user", "boss", t=T0, person="CAROL", ssh_setup=True)
+        carol_sid, _ = U.setup("carol", code_carol, "carol password", "lan", t=T0)
+        carol_me = U.me(U.check(hdr(cookie=carol_sid), "read", t=T0), "lan")
+        self.assertTrue(carol_me["ssh_setup"])
+        self.assertEqual(carol_me["ssh_hosts"], [])  # carol 无实验室 SSH 主机
+
+        # 4. set_ssh_setup 切换普通用户与管理员（管理员降级不清除），非布尔 400，不存在 404，变更入 config 审计
+        U.set_ssh_setup("amy", True, "boss")
+        me_on = U.me(amy_who, "lan")
+        self.assertTrue(me_on["ssh_setup"])
+        self.assertEqual([h["id"] for h in me_on["ssh_hosts"]], ["srv-lab"])
+
+        U.set_ssh_setup("boss", True, "other")
+        boss_who = U.check(hdr(cookie=boss_sid), "read", t=T0)
+        self.assertTrue(U.me(boss_who, "lan")["ssh_setup"])
+        self.assertEqual([h["id"] for h in U.me(boss_who, "lan")["ssh_hosts"]], ["srv-lab"])
+        U.set_role("boss", "user", "other")
+        self.assertTrue(U.me(U.check(hdr(cookie=boss_sid), "read", t=T0), "lan")["ssh_setup"])
+        U.set_role("boss", "admin", "other")
+
+        U.set_ssh_setup("amy", False, "boss")
+        me_off = U.me(amy_who, "lan")
+        self.assertFalse(me_off["ssh_setup"])
+        self.assertEqual(me_off["ssh_hosts"], [])
+
+        for bad_v in ("yes", 1, None):
+            with self.assertRaises(U.Denied) as e:
+                U.set_ssh_setup("amy", bad_v, "boss")  # type: ignore[arg-type]
+            self.assertEqual(e.exception.code, 400)
+        with self.assertRaises(U.Denied) as e404:
+            U.set_ssh_setup("nobody", True, "boss")
+        self.assertEqual(e404.exception.code, 404)
+
+        # 5. listing() 真实上游集成：ssh_setup 与只读 has_lab_ssh 准确
+        rows = {u["name"]: u for u in U.listing(t=T0)["users"]}
+        self.assertEqual((rows["boss"]["ssh_setup"], rows["boss"]["has_lab_ssh"]), (True, True))
+        self.assertEqual((rows["amy"]["ssh_setup"], rows["amy"]["has_lab_ssh"]), (False, True))
+        self.assertEqual((rows["carol"]["ssh_setup"], rows["carol"]["has_lab_ssh"]), (True, False))
+
+        # 6. 审计日志记入「配置改动」分类
+        msgs = [r.get("msg") or "" for r in records(cat="config", limit=50)]
+        self.assertTrue(any("把 amy 的配本机 SSH 设为「要（需配固定私钥）」" in m for m in msgs))
+        self.assertTrue(any("把 amy 的配本机 SSH 设为「不要（已配好）」" in m for m in msgs))
+
     def test_token_scopes_and_role(self):
         sid = self.admin()
         ro, _ = U.token_add("boss", "只读", ["read"], t=T0)

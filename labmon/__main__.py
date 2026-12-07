@@ -430,6 +430,7 @@ def cmd_user(argv: list[str]) -> int:
     p.add_argument("name")
     p.add_argument("--admin", action="store_true", help="管理员（还没有管理员时第一个账号必须是）")
     p.add_argument("--person", required=True, help="已登记的组内人员")
+    p.add_argument("--ssh-setup", action="store_true", help="尚未配好本机 SSH，需要管理员私下发固定私钥并协助配通（缺省为不要，即已配好）")
     p = sub.add_parser("person", help="在本机先登记组内人员，服务器设置可稍后填写")
     p.add_argument("name")
     p = sub.add_parser("bind", help="给未关联的存量账号补关联已登记的组内人员")
@@ -441,6 +442,9 @@ def cmd_user(argv: list[str]) -> int:
     p = sub.add_parser("remove", help="删账号：连同它的会话与令牌（最后一个管理员删不掉）")
     p.add_argument("name")
     p = sub.add_parser("public-ops", help="设置管理员公网平台操作")
+    p.add_argument("name")
+    p.add_argument("mode", choices=("on", "off"))
+    p = sub.add_parser("ssh-setup", help="设置账号是否需要配本机 SSH（on=要/需配固定私钥，off=不要/已配好）")
     p.add_argument("name")
     p.add_argument("mode", choices=("on", "off"))
     sub.add_parser("list", help="列出账号")
@@ -459,13 +463,15 @@ def cmd_user(argv: list[str]) -> int:
         elif a.act == "bind":
             print(f"[labmon] {U.bind_person(a.name, a.person, '本机命令行')}")
         elif a.act in ("add", "reset"):
-            code = U.add(a.name, "admin" if a.admin else "user", "本机命令行", person=a.person) if a.act == "add" else U.reset(a.name, "本机命令行", self_ok=True, keep_tokens=a.keep_tokens)
+            code = U.add(a.name, "admin" if a.admin else "user", "本机命令行", person=a.person, ssh_setup=bool(a.ssh_setup)) if a.act == "add" else U.reset(a.name, "本机命令行", self_ok=True, keep_tokens=a.keep_tokens)
             print(f"[labmon] {'加了' if a.act == 'add' else '重置了'} {a.name}。设置码 {code}（一次性激活码，不是登录口令，24 小时内有效，用一次作废）：\n"
                   f"  打开看板 http://127.0.0.1:{PORT}/login?setup&name={quote(a.name, safe='')}（登录页「用设置码激活」），填登录名、设置码与新口令（至少 {U.PW_MIN} 个字符）")
         elif a.act == "remove":
             print(f"[labmon] {U.remove(a.name, '本机命令行')}")
         elif a.act == "public-ops":
             print(U.set_public_ops(a.name, a.mode == "on", "本机命令行"))
+        elif a.act == "ssh-setup":
+            print(U.set_ssh_setup(a.name, a.mode == "on", "本机命令行"))
         elif a.act == "list":
             L = U.listing()
             for u in L["users"]:

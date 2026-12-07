@@ -21,7 +21,8 @@
     POST /api/login {"name", "password"}、/api/setup {"name", "code", "password"}（用设置码设口令）、/api/logout：成功种、清会话 Cookie
     GET  /api/me            我是谁：名字、角色、作用域、入口、能不能做平台操作（ops）与写操作（write）；浏览器会话另有自己的会话与令牌
     POST /api/password {"old", "new"}、/api/tokens/add {"name", "scopes"}（回原文，只这一次）、/api/revoke {"id"}（自己的会话或令牌）：只认浏览器会话
-    GET  /api/users、POST /api/users/add {"name", "person", "admin"}（person 是已登记的组内人员；回设置码）、role {"name", "admin"}、
+    GET  /api/users、POST /api/users/add {"name", "person", "admin", "ssh_setup"?}（person 是已登记的组内人员；回设置码）、role {"name", "admin"}、
+                            ssh-setup {"name", "enabled"}、public-ops {"name", "enabled"}、
                             reset {"name"}（回设置码；这人的会话与令牌一并失效，#18）、revoke {"name", "id"?}、remove {"name"}：管理员，只在内网入口（#17）
 
 部署（#164，deploy.py；管理员的 deploy 作用域）：
@@ -2594,12 +2595,15 @@ class Handler(BaseHTTPRequestHandler):
             if act == "users/add":
                 role = "admin" if body.get("admin") else "user"
                 person = body.get("person")
-                code = U.add(s("name"), role, who.name, person=person)
+                ssh_setup = body.get("ssh_setup", False)
+                code = U.add(s("name"), role, who.name, person=person, ssh_setup=ssh_setup)
                 self.board.overview.wake.set()
                 return self._json(200, {"code": code,
                                         "msg": f"加了 {s('name')}：把设置码交给这人，24 小时内在登录页「用设置码激活」设口令"})
             if act == "users/public-ops":
                 return self._json(200, {"msg": U.set_public_ops(s("name"), body.get("enabled"), who.name)})
+            if act == "users/ssh-setup":
+                return self._json(200, {"msg": U.set_ssh_setup(s("name"), body.get("enabled"), who.name)})
             if act == "users/role":
                 return self._json(200, {"msg": U.set_role(s("name"), "admin" if body.get("admin") else "user", who.name)})
             if act == "users/reset":
@@ -3809,7 +3813,7 @@ ROUTES = [
     _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
     _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
-    _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),
+    _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts|ssh-setup)", "admin", admin=True, lan=True),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
