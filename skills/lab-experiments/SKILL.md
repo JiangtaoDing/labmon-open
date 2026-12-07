@@ -14,7 +14,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 ## 红线
 
-- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue`（或 Colab 的 `labmon colab launch worker`）排队、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。只有秒级短命令（单测、lint、快速调试）可直接本地跑。排队异常用 `labmon report` 上报，不绕开。
+- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue`（或 Colab 的 `labmon colab launch worker`）排队、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。只有秒级短命令（单测、lint、快速调试）可直接本地跑。排队/调度/告警异常不私自绕开；若遇工具缺陷或被迫手动绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
 - **不逃 CPU 记账**：耗核任务不写 `cpus=0`（只给几乎不占核的监督/等待脚本）。代码按 `$LABMON_CPUS` 限制线程与多进程数，带 GPU 主机自动预留保底核，纯 CPU 任务自动封顶、降优先级。
 - **不 SSH kill 任务、不碰 GPU 空载保活**：中止卡死或跑偏的在跑任务只用 `labmon queue kill`；绝不自行 `ka.sh start/stop` 或 kill **GPU 空载保活**进程，由 worker 与看板管。
 - **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败一律走 `labmon queue new / par / add / rm / retry`，不 SSH 改 `.txt` / `.env`，不手删 `.failed`（[lists.md「命令」](lists.md#命令)；`queue move` 与手动 `worker add` 归入进阶/附录）。
@@ -95,7 +95,9 @@ labmon notify send "一句话说明阻塞原因与需要用户做的事" [--proj
 
 ## 主动提报 labmon 问题与改进建议
 
-遇到调度/推演/告警/命令异常（`--kind bug`）或使用摩擦/文档缺漏（`--kind friction` / `--kind idea`），**发现即直接提报，不等请示**：
+遇到调度/推演/告警/命令异常（`--kind bug`）或使用摩擦/文档缺漏（`--kind friction` / `--kind idea`），**发现即直接提报，不等请示**。
+**能绕过去不等于不用报**：先按规范处置让实验继续跑，一旦靠手动补偿或变通绕过，当次务必顺手补报。
+尤其留心 3 类易漏报隐性摩擦：① 告警误报或默认阈值失配；② 参数/子命令缺口致被迫手动拼装绕行；③ 文档/`--help` 与实测不一致：
 ```bash
 labmon report "一句话现象或建议" --kind bug --host "主机 id" --at "11-13 14:30" --evidence "实际与预期、影响、脱敏日志片段"
 ```
