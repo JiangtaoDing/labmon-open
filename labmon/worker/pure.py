@@ -6,6 +6,7 @@
 import hashlib
 import heapq
 import json
+import math
 import os
 import posixpath
 import re
@@ -535,6 +536,53 @@ def backlog_host(cands, hyst):
     if keep is not None and (best is None or (keep in have and have[keep] <= have[best] + hyst)):
         return keep
     return best if best is not None else min(cands)
+
+
+def pool_hold_key(q, name):
+    """共享清单单条任务的跨主机规范预约键 [list_pk, name]（#798）：按清单规整路径键 + 任务名认，不受各机 qslug 差异影响。"""
+    if not isinstance(q, dict) or not q.get("root") or not q.get("jobs") or not name:
+        return None
+    return [path_key(list_path(q["root"], q["jobs"])), str(name)]
+
+
+def pool_hold_pick(cands, cur_holders=(), hyst=120, bucket=60):
+    """共有算力池/域共享清单单点预约排空（#798，参考 Slurm 单节点排空预约 + 回填）的唯一确定性选举纯函数（Python 3.8）。
+
+    - cands：{host_id: (kind, val)}，只含健康且硬件/外部条件/截止均可承接该任务的候选主机：
+      - (0, wait_s)：已知预计等待秒数（wait_s >= 0.0，0 表示此刻立即可满足）；
+      - (1, unk_n)：硬件与外部条件满足、仅被 unk_n 个未知时长（t1 is None）在跑任务挡住。
+    - 排序规则：已知等待档 (0) 严格优于未知时长档 (1)；已知档按 bucket 秒向上分桶（0 保持 0），同桶按 host_id 字典序确定性 tie-break；
+      未知档按 (unk_n, host_id) 确定性 tie-break。
+    - 现任防抖：从仍在 cands 中的 cur_holders 取最优现任 keep（并发初态双现任时 1 轮收敛到单台）：
+      - 若 best 已立即可放行（(0, 0)）而 keep 仍在等待（val > 0 或未知档），不滞回、立即切给 best；
+      - 否则若同为已知档且 keep 真实等待 <= best 真实等待 + hyst，或同为未知档，保持 keep 不换；
+      - 原机掉线/满盘/闸门/被挡退出 cands 后自动落到剩余最快候选。
+    无候选返回 None。"""
+    if not cands:
+        return None
+    b_s = max(1, int(bucket or 60))
+
+    def _score(h):
+        kind, val = cands[h]
+        if kind == 0:
+            w = float(val)
+            b = 0 if w <= 0.0 else int(math.ceil(w / b_s)) * b_s
+            return (0, b, h)
+        return (1, int(val), h)
+
+    best = min(cands, key=_score)
+    active_cur = [h for h in (cur_holders or ()) if h in cands]
+    if active_cur:
+        keep = min(active_cur, key=_score)
+        k_kind, k_val = cands[keep]
+        b_kind, b_val = cands[best]
+        if b_kind == 0 and float(b_val) <= 0.0 and (k_kind != 0 or float(k_val) > 0.0):
+            return best
+        if k_kind == 0 and b_kind == 0 and float(k_val) <= float(b_val) + float(hyst or 0):
+            return keep
+        if k_kind == 1 and b_kind == 1:
+            return keep
+    return best
 
 
 def same_list(q, root, jobs):

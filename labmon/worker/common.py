@@ -224,6 +224,8 @@ DOMAIN_CAP = "dom1"      # 认得域的共享清单（hosts/domain/shared，认�
 DEPS_BOARD_CAP = "deps1" # 认得看板中转跨主机依赖快照 deps_board.json（#690 X1 / #731）
 CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, DEPS_BOARD_CAP)   # worker 状态的 caps：这版 worker 会的协议，add 到共享清单入口前核对
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581，按池选一台）：现任在本池各条里最早能接一行的时刻（shared_lists[].next）比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
+POOL_HOLD_BUCKET_S = 60  # 共有算力池多机单点预约排空（#798）：跨机预计等待秒数按 60 秒向上分桶（0 保持 0），消除 15s 同步差引起的微差乒乓
+POOL_HOLD_HYST_S = 120   # 共有算力池多机单点预约排空滞回缓冲（秒，#798）：现任仍在候选中且预计等待不比最快候补晚超 2 分钟（且最快候补未立即可用）时不换机
 SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 
 

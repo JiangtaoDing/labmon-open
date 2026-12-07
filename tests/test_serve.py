@@ -6691,3 +6691,44 @@ class UiVersionHeader559Test(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_pool_holds_stripped_in_both_view_orders(self):
+        """#798：status.pool_holds 属内部预约协调字段，管理员与普通用户双序视图均经 VIEW_INTERNAL 剥离、零外泄且不污染共享 snap。"""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "LABMON_STATE": td + "/state",
+            "LABMON_HOSTS": td + "/hosts.toml",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            d = Path(td)
+            (d / "hosts.toml").write_text(
+                '[[hosts]]\nid = "h1"\nlabel = "机 1"\nssh = "h1"\nusers = ["alice"]\n\n'
+                '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice"]\nexclusive = false\n',
+                encoding="utf-8",
+            )
+            tok_admin = make_token("boss", role="admin", scopes=("admin", "read"))
+            tok_alice = make_token("alice", role="user", scopes=("read",))
+            PJ.put_config("pa", 'id = "pa"\ntitle = "A"\n[[hosts]]\nid = "h1"\n', {}, owner="alice")
+            id_admin = U.check({"Authorization": "Bearer " + tok_admin}, "read")
+            id_alice = U.check({"Authorization": "Bearer " + tok_alice}, "read")
+            snap = {
+                "generated": 1700000000,
+                "hosts": [{
+                    "id": "h1", "label": "机 1", "worker_up": True,
+                    "status": {
+                        "t": 1700000000, "host": "h1",
+                        "pool_holds": [["/root/data1/secret_proj/jobs/q.txt", "bench_host"]],
+                        "running": [], "waiting": [], "queues": [], "todo": [], "plan": {"lanes": []},
+                    },
+                }],
+                "projects": [], "notices": [], "colors": {},
+            }
+            # 双序验证：先管理员后普通用户 + 先普通用户后管理员
+            for first, second in ((id_admin, id_alice), (id_alice, id_admin)):
+                v1 = U.view(first, snap, lite=True)
+                v2 = U.view(second, snap, lite=True)
+                for v in (v1, v2):
+                    st = v["hosts"][0]["status"]
+                    self.assertNotIn("pool_holds", st)
+                # 绝不原地修改共享 snap
+                self.assertIn("pool_holds", snap["hosts"][0]["status"])

@@ -591,8 +591,11 @@ WHY = {
     "gang_hold": ("成组 %(gang)s：已留好资源，等一起开跑",
                   "成组 %(gang)s：资源已留好，等同组的一起开跑（预计 %(at)s）；这之前跑得完的任务照样用这份资源"),
     "gang_unk": ("成组 %(gang)s：同组有成员不知道何时能放行", "成组 %(gang)s：放得下，但同组有成员说不出何时能放行，先不留资源"),
+    "pool_hold_other": ("由主机 %(host)s 预约排空", "由主机 %(host)s 预约排空%(eta)s，本机不陪等、照常运行其他任务"),
     "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(held)s%(ka)s%(owner)s%(note)s"),
 }
+
+SKIP = object()    # 共享清单多机并发认领撞车时的静默跳过哨兵（admit 不充电、不写入 waiting、不设屏障，直接继续看下一行，#798）
 
 
 def why_text(code, brief, **kw):
@@ -749,6 +752,9 @@ def _place(x, S, t, pre=None):
             S["holds"].pop(x["key"], None)
             return None, w("xhost_theirs", who=S["who"], names="、".join(theirs[:3])), False
         if ours:
+            if x.get("no_hold"):
+                S["holds"].pop(x["key"], None)
+                return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
             S["holds"][x["key"]] = {"cards": ["*"], "until": hold_until(S, None, t)}
             return None, w("xhost_wait", names="、".join(ours)), True
         S["holds"].pop(x["key"], None)
@@ -794,6 +800,8 @@ def _place(x, S, t, pre=None):
 
     if x["excl"] == "gpu" and x["ngpu"] > 0:
         if not mine:
+            if x.get("no_hold"):
+                S["holds"].pop(x["key"], None)
             return None, w("xgpu_none"), True
         free = card_free(S)                                  # MB
         occ = {c["uuid"]: _C.intruders("gpu", [c["uuid"]], all_jobs, S["gp"], None, unacct=unacct_info) for c in mine}
@@ -810,6 +818,9 @@ def _place(x, S, t, pre=None):
             S["holds"].pop(x["key"], None)
             theirs = sorted({n for c in mine for n in occ[c["uuid"]][1]})
             return None, (w("xgpu_theirs", who=S["who"], names="、".join(theirs[:3])) if theirs else w("xgpu_nofit", vram=x["vram"], kept=kept)), False
+        if x.get("no_hold"):
+            S["holds"].pop(x["key"], None)
+            return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
         if len(keep) < x["ngpu"]:             # 留下上面任务最少、最快能腾空的卡
             keep = [c["uuid"] for c in sorted(cand, key=lambda c: (len(occ[c["uuid"]][0]), c["keep"]))[:x["ngpu"]]]
         S["holds"][x["key"]] = {"cards": keep, "until": hold_until(S, keep, t)}
@@ -898,7 +909,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
     sv = starve_s(pol)
-    starving = lambda r: now - r["since"] >= sv and not hold(r)
+    starving = lambda r: now - r["since"] >= sv and not hold(r) and not r.get("no_hold")
     keys = None                                    # 各请求的 (没等满防饿死门槛, fair_key)：只在用量变了（放行、成组留下）时重算（#598），不每挑一个全算一遍
     while left:
         if keys is None:
@@ -930,6 +941,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if before is not None:
             before(r, left)
         res = place(r)
+        if res is SKIP:
+            continue
         if res is None or r.get("code") == "gang_hold":
             ch = r.get("charge") or 0.0
             use[r["project"]] = use.get(r["project"], 0.0) + ch
@@ -938,9 +951,14 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             keys = None
         if res is None:
             continue
-        if res[1] and now - r["since"] >= pol["cap"] and not barrier:
+        why, is_res = res
+        if r.get("no_hold"):
+            pos["hold_host"] = r["no_hold"]
+            if is_res and r.get("code") != "pool_hold_other":
+                why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
+        if is_res and now - r["since"] >= pol["cap"] and not barrier and not r.get("no_hold"):
             barrier, pos["barrier"], bpos = r, True, pos
-        out.append((r, res[0], pos))
+        out.append((r, why, pos))
     return out
 
 

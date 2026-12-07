@@ -369,11 +369,12 @@ def dur_on(r, S, cs):
 ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
 
 
-def shared_room(S, done, now, cut=None, wait=None):
+def shared_room(S, done, now, cut=None, wait=None, nrun=None):
     """这台给算力池共享清单积压推演的容量快照（#671 PR2；写进状态 shared_room）：准入核心 place 要读的快照字段原样报，
     本机 plan 的记账行逐行报、不合并，积压推演机拼回快照（_RoomHost）后交给 place 判，和本机 simulate 在同一时刻看到的是同一份。
     只从本机这一轮的推演里取，不另推。S 是 sim_snapshot 换过的快照（推演口径：卡的上限已扣 labmon 之外的与给对方留的），
     done 是本机 plan 的记账行（快照 jobs 的形状：开始时在跑的加 simulate 的 book；不含积压），一行不少；
+    nrun（#798，可选）：done 中前 nrun 行为此刻真正在跑的任务（不含私有队列未来 book 行），输出 nrun 为其中实际写入 jobs 的行数（供单点预约排空精确取在跑任务）；
     wait {(项目, 任务): [[项目, 任务]…]}：本机 plan 里直接或隔几层 after= 积压的行在等哪几条积压（ForecastMixin.shared_backlog 算）：
     - cards [[卡序号, 显存上限 MB, 空闲 MB, 标记]]：标记 m 是 MPS 卡，o 不放（owner：停不了的保活或对方持续超出预留，k 另标是停不了的保活），
       u 外部占卡暂停放行（unacct），x 有外部活跃占卡（unacct_info：允许共用卡时不暂停放行，整机独占照样当对方在用）；
@@ -385,8 +386,8 @@ def shared_room(S, done, now, cut=None, wait=None):
     owner, unacct, busy = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ())
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else ""))
-    jobs = []
-    for y in done:
+    jobs, kept_run = [], 0
+    for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
         if (y.get("t1") is not None and y["t1"] <= now) or (y.get("hold") and not any(vr) and not y.get("ram") and not y.get("cpu")):
@@ -394,9 +395,11 @@ def shared_room(S, done, now, cut=None, wait=None):
         jobs.append([y.get("t0"), y.get("t1"), y["name"], [idx[u] for u in g], vr, y.get("ram") or 0.0, y.get("cpu") or 0.0,
                      _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0,
                      (wait or {}).get((y.get("project"), y["name"])) or []])
+        if nrun is None or pos_i < nrun:
+            kept_run += 1
     return {"cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
-            "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
+            "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run, **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
 
 def room_key(v):
@@ -424,6 +427,7 @@ class _RoomHost:
                   "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方", "kept": False,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
         self.own, self.waiters = [], {}      # waiters {(项目, 积压任务): (在等它的本机行下标…)}
+        self.nrun = v.get("nrun") if isinstance(v.get("nrun"), int) and not isinstance(v.get("nrun"), bool) and v.get("nrun") >= 0 else None
         for n, r in enumerate(v.get("jobs") or ()):
             y = dict(zip(ROOM_JOB, r))
             gs = ["c%d" % i for i in y["gpus"]]
@@ -475,6 +479,154 @@ class _RoomHost:
     def until(self, t):
         """t 之后这台第一次腾出资源的时刻（没有为无穷）：放不下的行到那时再试。"""
         return min((u for u in self.times() + [y["t1"] for y in self.jobs if y["t1"] is not None] if u > t), default=float("inf"))
+
+
+def host_can_hold(st, pid, project, list_pk=None, name=None):
+    """共有算力池/域单点预约排空（#798）的候选主机资格唯一判定：
+    主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
+    内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target），
+    且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
+    if not isinstance(st, dict) or not st.get("shared_room"):
+        return False
+    if not _P.consumes(st, pid, project) or _C.SHARED_CAP not in (st.get("caps") or ()):
+        return False
+    if (st.get("disk_gate") or {}).get("on") or (st.get("gate") or {}).get("on"):
+        return False
+    if (st.get("guest") or {}).get("block"):
+        return False
+    for o in st.get("overrides") or ():
+        if not isinstance(o, dict):
+            continue
+        k = o.get("kind")
+        if k == "drain":
+            return False
+        if k == "pause" and o.get("target") == project:
+            return False
+        if k == "guest":
+            ps = [x for x in (o.get("target") or "").split(",") if x]
+            if ps and project not in ps:
+                return False
+    if list_pk:
+        for sl in st.get("shared_lists") or ():
+            if isinstance(sl, dict) and sl.get("pool") == pid and _P.path_key(_P.list_path(sl.get("root"), sl.get("jobs"))) == list_pk:
+                if sl.get("drain") or (not sl.get("take") and not sl.get("empty")):
+                    return False
+                break
+        for w in st.get("waiting") or ():
+            if not isinstance(w, dict) or w.get("kind", "queue") != "queue":
+                continue
+            if not (w.get("root") and w.get("queue")):
+                continue
+            if _P.path_key(_P.list_path(w.get("root"), w.get("queue"))) != list_pk:
+                continue
+            wn = w.get("name")
+            if wn is None:
+                return False
+            if name is not None and wn == name and (w.get("miss") or w.get("held") or w.get("dep") or w.get("elsewhere")):
+                return False
+    return True
+
+
+def room_run_snap(st, t_ref):
+    """将 peer 状态 st 还原为仅含此刻在跑任务与外部实况的 place 快照（#798）：
+    复用 _RoomHost(shared_room)，按 nrun（旧版 worker 缺 nrun 时按 t0 <= t_ref + 1）剔除私有队列未来 plan 行，
+    并补入 st.gpu_procs（外部进程与停不了的保活）、st.room.other_cpu 与 st.external，使 intruders 判定与真放行 100% 等价。"""
+    view = st.get("shared_room")
+    if not isinstance(view, dict):
+        return None
+    H = _RoomHost(view)
+    if H.nrun is not None:
+        raw_jobs = H.own[:H.nrun]
+    else:
+        raw_jobs = [y for y in H.own if y["t0"] is None or y["t0"] <= t_ref + 1.0]
+    jobs = [y for y in raw_jobs if y["t1"] is None or y["t1"] > t_ref]
+    uid_to_c = {}
+    for g in (st.get("info") or {}).get("gpus") or ():
+        if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
+            uid_to_c[g["uuid"]] = "c%d" % g["i"]
+    ka_stuck = bool((st.get("keepalive") or {}).get("stuck"))
+    gp = []
+    for g in st.get("gpu_procs") or ():
+        if not isinstance(g, dict):
+            continue
+        ow = g.get("owner")
+        if ow == "other" or (ka_stuck and ow == "keepalive"):
+            gp.append(dict(g, uuid=uid_to_c.get(g.get("uuid"), g.get("uuid")), _j=None))
+    ext = []
+    for e in st.get("external") or ():
+        if not isinstance(e, dict):
+            continue
+        ext.append(dict(e, gpus=[uid_to_c.get(u, u) for u in (e.get("gpus") or ())], hold=bool(e.get("hold"))))
+    other_cpu = (st.get("room") or {}).get("other_cpu")
+    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True)
+
+
+def host_ready_wait(S_run, x, t_ref):
+    """计算一台主机在仅含此刻在跑任务的快照 S_run 下，自其自身时钟参考时刻 t_ref 起预计最早何时能满足任务 x（#798）：
+    完全复用唯一准入核心 sched._place，仅遍历当前在跑任务的已知结束事件点（至多 J+1 步）。
+    返回：
+    - (0, wait_s)：已知预计等待秒数（wait_s >= 0.0，0.0 表示此刻立即可放行）；
+    - (1, unk_n)：硬件、外部条件与已知任务截止约束（cut）均满足、仅被 unk_n 个未知时长（t1 is None）在跑任务挡住；
+    - None：本机硬件放不下（nofit_*）、外部进程占着（*_theirs / ext_gpu）、无卡、超推演视界或腾空前已过截止（cut）。"""
+    if not S_run:
+        return None
+    x_probe = dict(x, allowed=None, no_hold=None, hold_eta=None)
+    cur_jobs = [y for y in (S_run.get("jobs") or ()) if y["t1"] is None or y["t1"] > t_ref]
+    S0 = dict(S_run, jobs=list(cur_jobs), holds={}, gholds={}, brief=True)
+    cs, _, res = _S.place(x_probe, S0, t_ref)
+    if cs is not None:
+        return (0, 0.0)
+    if not res and S0.get("code") != "tag":
+        return None
+    unk = [y for y in cur_jobs if y["t1"] is None and not y.get("hold") and not _C.idle_job(y)]
+    if x_probe.get("excl") == "host":
+        active = [y for y in cur_jobs if not y.get("hold") and not _C.idle_job(y)]
+        if active:
+            t_known = max((y["t1"] for y in active if y["t1"] is not None), default=t_ref)
+            if t_known < t_ref:
+                t_known = t_ref
+            if t_known - t_ref > _C.FORECAST_S:
+                return None
+            if not unk:
+                rem = [y for y in cur_jobs if y["t1"] is None or y["t1"] > t_known]
+                Si = dict(S_run, jobs=rem, holds={}, gholds={}, brief=True)
+                cs, _, _ = _S.place(x_probe, Si, t_known)
+                if cs is not None:
+                    return (0, float(t_known - t_ref))
+                if Si.get("code") == "cut" or not rem:
+                    return None
+            else:
+                # 未知与已知混跑：保留已知活跃任务最早腾空时刻 t_known 校验截止与外部约束，避免过截止主机误入未知档
+                rem_k = [y for y in cur_jobs if y["t1"] is not None and y["t1"] > t_known]
+                Se = dict(S_run, jobs=rem_k, holds={}, gholds={}, brief=True)
+                cs, _, _ = _S.place(x_probe, Se, t_known)
+                if cs is not None:
+                    return (1, len(unk))
+                if Se.get("code") == "cut" or not rem_k:
+                    return None
+    times = sorted({y["t1"] for y in cur_jobs if y["t1"] is not None and y["t1"] > t_ref})
+    for ev_t in times:
+        if ev_t - t_ref > _C.FORECAST_S:
+            break
+        rem = [y for y in cur_jobs if y["t1"] is None or y["t1"] > ev_t]
+        Si = dict(S_run, jobs=rem, holds={}, gholds={}, brief=True)
+        cs, _, _ = _S.place(x_probe, Si, ev_t)
+        if cs is not None:
+            return (0, float(ev_t - t_ref))
+        if Si.get("code") == "cut":
+            break
+    if unk:
+        # 乐观假设未知时长任务先结束，但保留全部已知在跑任务及其最早腾空时刻与截止约束（cut）
+        known_only = [y for y in cur_jobs if y["t1"] is not None]
+        for ev_t in [t_ref] + [u for u in times if u - t_ref <= _C.FORECAST_S]:
+            rem_k = [y for y in known_only if y["t1"] > ev_t]
+            Se = dict(S_run, jobs=rem_k, holds={}, gholds={}, brief=True)
+            cs, _, _ = _S.place(x_probe, Se, ev_t)
+            if cs is not None:
+                return (1, len(unk))
+            if Se.get("code") == "cut":
+                break
+    return None
 
 
 SPEC_ID = ("name", "deps", "deps_any", "durk")   # job_spec 里不进 spec_key 的：身份、依赖（积压推演另判）与开跑后才用的时长函数（dur_on）
@@ -715,7 +867,7 @@ class ForecastMixin:
                     wait[k] |= more
                     grow = True
         wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
-        self.shv = view = shared_room(S, base["jobs"] + list(book), now, cut, wait)
+        self.shv = view = shared_room(S, base["jobs"] + list(book), now, cut, wait, nrun=len(base["jobs"]))
         views = dict({h: self.peer_st[h].get("shared_room") for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         lists = []
         for k, x in shl.items():

@@ -424,43 +424,53 @@ def holds(q, name, pid, host, attempt):
     return any(is_claim(l.split(), name, pid, host, attempt) for l in lines)
 
 
-def claim(q, name, host, t0):
-    """共享清单认领一行（清单锁内，锁不上抛 OSError）：锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：
-    `labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），
-    全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；都满足就把 attempt 加一、写下启动中的一行（PID 0）。
-    返回 (attempt, None)；不能领时 (None, 原因)，下一轮按新的清单与 current 重来。"""
+def claim_try(q, name, host, t0):
+    """共享清单认领一行（清单锁内，锁不上抛 OSError，唯一实现；claim 委托它）：
+    锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：`labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），
+    核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；
+    都满足就把 attempt 加一、写下启动中的一行（PID 0）。
+    返回 (attempt, 原因, raced)：
+    - 成功：(att, None, False)；
+    - 正常多机并发撞车（刚被他机领走、刚标完、全池刚跑满 par、行已移出清单）：(None, 原因, True)，真放行静默跳过继续看下一行、不写 waiting 或发瞬态事件（#798）；
+    - 真实故障（清单读不到、attempts.json 读不了或写坏了）：(None, 原因, False)，照常报等待供排查。"""
     st = q["state"]
     with list_lock(q, required=True):
         text = _C.read(q["jobs_path"], None)
         if text is None:
-            return None, "清单读不到，这轮不认领 %s" % name
+            return None, "清单读不到，这轮不认领 %s" % name, False
         if name not in {n for n, _ in parse_jobs(text)}:
-            return None, "%s 已不在清单里" % name
+            return None, "%s 已不在清单里" % name, True
         par = list_par(text)
         os.makedirs(st, exist_ok=True)
         lines = _cur_lines(st)
         who = next((l.split() for l in lines if l.split()[0] == name), None)
         if who:
-            return None, "%s 刚被主机 %s 领走" % (name, who[4] if len(who) > 4 else "?")
+            return None, "%s 刚被主机 %s 领走" % (name, who[4] if len(who) > 4 else "?"), True
         if marked(set(os.listdir(st)), name):
-            return None, "%s 刚标完" % name
+            return None, "%s 刚标完" % name, True
         if len(lines) >= par:
-            return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par)
+            return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par), True
         af = os.path.join(st, ATTEMPTS)
         try:                                      # 计数读不了或写坏了：这一轮不认领，不从 1 重数、不覆盖（attempt 隔离靠它单调）
             seen = json.loads(_C.read(af, "{}", strict=True) or "{}")
         except OSError as e:
-            return None, "认领次数 %s 读不了（%s），这轮不认领 %s" % (ATTEMPTS, e, name)
+            return None, "认领次数 %s 读不了（%s），这轮不认领 %s" % (ATTEMPTS, e, name), False
         except ValueError:
             seen = None
         n = seen.get(name) if isinstance(seen, dict) else None
         if not isinstance(seen, dict) or not (n is None or (isinstance(n, int) and not isinstance(n, bool) and n > 0)):
-            return None, "认领次数 %s 写坏了，不认领 %s（不重数，免得和旧的一次认领撞号）：项目方核对后修好或删掉坏的那一项" % (ATTEMPTS, name)
+            return None, "认领次数 %s 写坏了，不认领 %s（不重数，免得和旧的一次认领撞号）：项目方核对后修好或删掉坏的那一项" % (ATTEMPTS, name), False
         att = (n or 0) + 1
         seen[name] = att
         _C.write(af, json.dumps(seen, ensure_ascii=False))
         _put_cur(st, lines + [cur_line(name, 0, t0, host, att)])
-        return att, None
+        return att, None, False
+
+
+def claim(q, name, host, t0):
+    """共享清单认领一行（兼容两元组入口，委托 claim_try）：返回 (attempt, 原因)。"""
+    att, why, _raced = claim_try(q, name, host, t0)
+    return att, why
 
 
 def confirm_claim(q, name, host, attempt, pid):

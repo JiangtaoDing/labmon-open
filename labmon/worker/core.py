@@ -48,6 +48,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.noted = {}       # 请求 key → 上次写进 worker.log 的等待原因（只在变化时记）
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
+        self.pool_holds = []  # 本机当前承接预约排空（excl_hold 或 barrier）的共享任务规范键 [[list_pk, name], ...]（#798）
         self.wsince = {}      # 请求 key → (在等的任务, 开始等的时刻, 上一轮是不是被临时指令挡着)
         self.prev_since = {}  # 重启接管时上一个 worker 状态里清单行开始等的时刻 {(root, 清单, 任务): 时刻}（load_prev；prep 第一次见时沿用，#586）
         self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：这一轮 sample 认过归属的 GPU 进程（带任务引用）
@@ -647,9 +648,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             att = None
             if q.get("shared"):                      # 共享清单（#581）：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
                 try:
-                    att, why = _Q.claim(q, job["name"], self.host, _C.time.time())
+                    att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time())
                 except OSError as e:
                     return "清单锁不上或状态读不了（%s），这次不放" % e, False
+                if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件（#798）
+                    self.excl_hold.pop(job["key"], None)
+                    return _S.SKIP
                 if why:
                     return why, False
             else:
@@ -1194,6 +1198,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.prev_since = {(w.get("root"), w.get("queue"), w["name"]): float(w["since"]) for w in old.get("waiting") or []
                                    if w.get("kind", "queue") == "queue" and w.get("name") and isinstance(w.get("since"), (int, float))
                                    and not w.get("held") and not w.get("dep")}
+                ph_old = old.get("pool_holds")
+                if isinstance(ph_old, list):
+                    self.pool_holds = [[str(x[0]), str(x[1])] for x in ph_old if isinstance(x, list) and len(x) == 2 and x[0] and x[1]]
             # 要卡时停着的保活：重启那段里被拉起，接管后第一轮照样记“保活被拉起”（#124）；停久了那段里怎样说不准，不沿用
             self.ka_off, self.ka_stop_t = (True, old["ka_stop"]) if fresh and old.get("ka_stop") else (False, 0.0)
             ks = (old.get("keepalive") or {}).get("stuck") if fresh else None   # 停不了的保活：接着算，不重复记事件（#102）
@@ -1823,7 +1830,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """真放行：按快照 S 调准入核心 place；能放就放（launch）并返回 None，否则返回 (等待原因, 是否卡在资源上)。
         核心之外只有真放行要做的：缺本地文件（miss）、在看资源前拷本地依赖与内存闸门（pre），以及并行清单加行的门槛（par_gate，#147：只缩小能用的卡、不加就写原因）。原因代码（快照的 code）记进 r["code"]，
         note_waits 据此算一直因 CPU 被挡了多久。"""
-        x = dict(self.as_job(r), miss=self.missing(r))
+        x = dict(self.as_job(r), miss=self.missing(r),
+                 **({"no_hold": r["no_hold"], "hold_eta": r.get("hold_eta") or ""} if r.get("no_hold") else {}))
         r["miss"] = x["miss"] is not None            # 缺本地文件又补不了：等待项带着它（状态里的 miss），看板按字段认，不按文字
         ok, gate = self.par_gate(r, _C.time.time())      # 并行清单加行（已有行在跑）：只放在没吃满的卡上，限流、刚加过时不加（#147）
         if ok is not None:
@@ -1870,6 +1878,72 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             x["allowed"] = [i for i in ok if x["allowed"] is None or i in x["allowed"]]
         return x
 
+    def assign_pool_holds(self, admit_reqs, limits, now, pol):
+        """共有算力池/域多机单点预约排空（#798，参考 Slurm 单节点排空预约 + 回填）：
+        对可能触发 excl_hold 或 barrier 的共享清单请求，基于本机实时在跑快照与全池健康 peer 的 shared_room
+        做确定性选举（pure.pool_hold_pick + host_ready_wait）：仅全池预计最早能满足它的 1 台主机承接预约排空，
+        其余 M-1 台标记 r["no_hold"] = holder（不留卡、不成屏障、不闪停保活，但若此刻直接放得下仍照常抢跑）。
+        被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
+        cands_reqs = [r for r in admit_reqs
+                      if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and not r.get("stall")
+                      and (r.get("excl") in ("gpu", "host") or now - r["since"] >= pol["cap"] or r["key"] in self.excl_hold)]
+        if not cands_reqs:
+            return
+        me_ok = not (self.disk_gate or {}).get("on") and not self.gate
+        S_me = None
+        if me_ok:
+            base = self.snapshot(limits)
+            S_me = _FC.sim_snapshot(base, self.cutoff())
+            ka_stuck = bool(self.ka_stuck())
+            S_me["ext"] = list(self.ext.values())
+            S_me["gp"] = [g for g in self.gp if g.get("owner") == "other" or (ka_stuck and g.get("owner") == "keepalive")]
+            S_me["cpu"] = self.other["cpu"] if self.cpu_n >= 2 else None
+        peer_snaps = {}
+        peer_holds_map = {}
+        wait_cache = {}
+        my_holds = {(x[0], x[1]) for x in (getattr(self, "pool_holds", None) or ()) if isinstance(x, (list, tuple)) and len(x) == 2}
+        for r in cands_reqs:
+            q = r["q"]
+            pid, proj = q["shared"], q["project"]
+            pk_pair = _P.pool_hold_key(q, r["name"])
+            list_pk = pk_pair[0] if pk_pair else None
+            peers_ok = [h for h, st in sorted((self.peer_st or {}).items()) if _FC.host_can_hold(st, pid, proj, list_pk, r["name"])]
+            if not peers_ok:
+                continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
+            x = self.as_job(r)
+            sk = _FC.spec_key({k: v for k, v in x.items() if k not in ("key", "project", "allowed")})
+            cands = {}
+            if me_ok and S_me is not None:
+                ck = (self.host, sk)
+                if ck not in wait_cache:
+                    wait_cache[ck] = _FC.host_ready_wait(S_me, x, now)
+                w_me = wait_cache[ck]
+                if w_me is not None:
+                    cands[self.host] = w_me
+            cur_holders = []
+            if pk_pair and (pk_pair[0], pk_pair[1]) in my_holds:
+                cur_holders.append(self.host)
+            for h in peers_ok:
+                st = self.peer_st[h]
+                if h not in peer_snaps:
+                    t_h = float(st.get("t") or now)
+                    peer_snaps[h] = (t_h, _FC.room_run_snap(st, t_h))
+                    peer_holds_map[h] = {(p[0], p[1]) for p in (st.get("pool_holds") or ()) if isinstance(p, (list, tuple)) and len(p) == 2}
+                t_h, S_h = peer_snaps[h]
+                ck = (h, sk)
+                if ck not in wait_cache:
+                    wait_cache[ck] = _FC.host_ready_wait(S_h, x, t_h)
+                w_h = wait_cache[ck]
+                if w_h is not None:
+                    cands[h] = w_h
+                if pk_pair and (pk_pair[0], pk_pair[1]) in peer_holds_map[h]:
+                    cur_holders.append(h)
+            holder = _P.pool_hold_pick(cands, cur_holders, _C.POOL_HOLD_HYST_S, _C.POOL_HOLD_BUCKET_S)
+            if holder is not None and holder != self.host:
+                r["no_hold"] = holder
+                hk, hv = cands[holder]
+                r["hold_eta"] = "（预计约 %d 分钟后腾空）" % max(1, round(hv / 60)) if hk == 0 and hv > 0 else ""
+
     def tick(self, queues, first):
         """一轮：收尾跑完的、读指令与设置 → 收集各队列队首与单元申请 → 采样、补全请求 → 保活与 GPU 现状 → 按 admit 放行 → 推演 → 记等待 → 扫本地与共享盘 → 写状态。"""
         lap = _C.Laps()                           # 各阶段耗时：整轮超过 TICK_SLOW_S 记一行（#599）
@@ -1897,6 +1971,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.prep(r, now, limits)
         lap("依赖与预处理")
         admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
+        self.assign_pool_holds(admit_reqs, limits, now, pol)
         contended = self.is_contended(now, pol, admit_reqs)
         self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
@@ -1913,14 +1988,23 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
             return self.place(r, S)
 
-        for r, why, pos in _S.admit(admit_reqs, focus, pol, use, now,
-                                    place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
-                                    before=lambda r, rest: rest_box.__setitem__(0, rest),
-                                    cuse=cuse, contended=contended):
+        admit_out = _S.admit(admit_reqs, focus, pol, use, now,
+                             place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
+                             before=lambda r, rest: rest_box.__setitem__(0, rest),
+                             cuse=cuse, contended=contended)
+        pool_holds = []
+        seen_ph = set()
+        for r, why, pos in admit_out:
             waiting.append(dict(r, why=why, pos=pos))
             if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
                 u = self.shadow(r, now, pol, focus, limits)
                 pos["until"] = u and round(u)
+            if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
+                pk_pair = _P.pool_hold_key(r["q"], r["name"])
+                if pk_pair and (pk_pair[0], pk_pair[1]) not in seen_ph:
+                    seen_ph.add((pk_pair[0], pk_pair[1]))
+                    pool_holds.append(pk_pair)
+        self.pool_holds = sorted(pool_holds)
         self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
         self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
         lap("准入")
@@ -2227,12 +2311,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         留卡记的腾空时刻一过连回填都放不进）。返回 (各卡空闲, GPU 进程)。"""
         now = _C.time.time() if now is None else now
         need_gpu = (any(j.get("ngpu", 1) > 0 or j.get("excl") for j in self.running.values())
-                    or any((r["ngpu"] > 0 or r["excl"]) and not r["held"] and not r.get("dep") and not r["stall"] and self.gang_soon(r, now) for r in reqs))
+                    or any((r["ngpu"] > 0 or r["excl"]) and not r["held"] and not r.get("dep") and not r["stall"]
+                           and not r.get("no_hold") and self.gang_soon(r, now) for r in reqs))
         self.keepalive(need_gpu)                  # 先停保活再看显存，否则保活占的显存会让任务以为没卡
         gpus = _M.query_gpus(mps_vram_gb=self._mps_vram_gb) if any(r["ngpu"] > 0 for r in reqs) else []
         apps = self.gpu_now() if any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
-        excl = {r["key"] for r in live if r["excl"]}
+        excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold")}
         self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl}
         names = {r["key"]: r["name"] for r in live if r.get("gang")}
         self.gang_hold = {k: h for k, h in self.gang_hold.items() if names.get(k) == h["name"]}
@@ -2245,7 +2330,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         中间换了原因、换了任务就重新计时。"""
         for w in waiting:                         # 原因里的数字（已等几分钟、剩几 GiB）每轮都变，按去掉数字后的类别去重
             # 因 CPU 被挡的算一类：可放核数随 labmon 之外的占用抖动，原因会在“按记账只剩”“labmon 之外占着”、带不带“封顶为”之间来回换
-            cat = "cpu" if w.get("code") in _C.CPU_CODES else re.sub(r"[\d.]+", "#", w["why"])
+            cat = ("cpu" if w.get("code") in _C.CPU_CODES
+                   else ("pool_hold:" + str((w.get("pos") or {}).get("hold_host") or "")) if w.get("code") == "pool_hold_other"
+                   else re.sub(r"[\d.]+", "#", w["why"]))
             if self.noted.get(w["key"]) != cat:
                 q = w.get("q") or {}
                 bad = (w.get("dep") or [None])[0] not in (None, "wait")          # 依赖等不来（失败、找不到、成环）：另记一类，记录页标红
@@ -2416,6 +2503,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 这台给积压推演机的容量快照（forecast.shared_room，#671 PR2）：place 要读的快照字段与本机 plan 还没跑完的各行记账，逐行原样报；
             # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null
             "shared_room": self.shv,
+            **({"pool_holds": self.pool_holds} if getattr(self, "pool_holds", None) else {}),   # 本机当前承接预约排空的共享任务规范键 [[list_pk, name]]（#798，视图层 VIEW_INTERNAL 剥离）
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（登记进共享清单入口前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，登记进池与迁移同样核对
             "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问

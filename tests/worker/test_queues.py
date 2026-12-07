@@ -1434,10 +1434,15 @@ class SharedScaleTest(UnitBase):
         res = self.bench() if os.environ.get("LABMON_BENCH") else self.measure()
         hist = len(self.ws[0].hist)
         self.assertGreaterEqual(hist, self.HIST)
+        pool_bar_hosts = set()
         for r, (w, st, took, sims, names, heap, _) in enumerate(res):
             wt = st["waiting"]
             if not w.host.startswith("b"):
-                self.assertTrue(any((x.get("pos") or {}).get("barrier") for x in wt), w.host)   # 场景里真有屏障
+                has_bar = any((x.get("pos") or {}).get("barrier") for x in wt)
+                has_other = any((x.get("pos") or {}).get("hold_host") for x in wt)
+                if has_bar:
+                    pool_bar_hosts.add(w.host)
+                self.assertTrue(has_bar or has_other, w.host)   # 单点预约排空（#798）：预约机持屏障，其余机标注 hold_host 不陪等
                 self.assertEqual(len(st["shared_lists"]), self.LISTS)
                 # 在等的都是真请求（有排位或依赖）：别处认领着行、本机领不到的清单不再算一条等待（#635），以前它们凑出了 10 条以上
                 self.assertGreaterEqual(len(wt), 3)
@@ -1448,6 +1453,7 @@ class SharedScaleTest(UnitBase):
                 # 积压推演机另给每条积压行按开跑时的同卡任务数取一次时长（dur_on → dur_k，同 simulate，#671 PR2）：每行常数次，不随历史长
                 fc = any(x["fc"] for x in st["shared_lists"])
                 self.assertLess(names, hist // 2 + (25 * self.LISTS * self.ROWS if fc else 0), (w.host, names, hist, fc))
+        self.assertTrue(pool_bar_hosts)                         # 场景里全池确实由单点预约主机持有屏障
         self.check_hints(res)
         # 积压不进各台的 simulate（#671 PR2）：改前积压推演机把百余行积压放进自己的推演（屏障在每一步预约），别的成员再另推一遍（probes），
         # 同机同输入每台每轮平均 simulate 一百多到三百多次；改后只推本机在跑的与自己的车道，积压由事件堆推，平均约 3 次
