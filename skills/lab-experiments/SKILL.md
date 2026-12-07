@@ -23,11 +23,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 - **一个项目只一个会话挂 `labmon wait`**，不经管道过滤输出（不写 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。
 - **优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`**，不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`），不轮询 SSH，多文件传输打包 tar（经 Drive 中转打单包）。
 - **平台、租期、借卡、权重与优先由用户定**：会话不碰平台、不自行借卡、不改 `[sched]`。重启即容器重置：标了 `worker = "auto"` 的由看板自动拉起，否则 `labmon worker start <主机>`。
-- **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Drive/rclone 授权等，对话里说的同时发 `labmon notify send`（「主动通知用户」）。
+- **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Drive/rclone 授权等，对话里说的同时发 `labmon notify send`（「主动通知用户」）；首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送。
 
 ## 首次使用与接入项目
 
-先查 `command -v labmon` 与 `labmon host list`（未配置退 2，未登录退 3），缺命令请用户从看板「我的账号 → 命令行」运行安装脚本（Python ≥ 3.11），连不上核对 `client.toml` 与证书，未登录请用户 `labmon login`。
+先查 `command -v labmon`（Windows PowerShell 用 `Get-Command labmon`）与 `labmon host list`（未配置退 2，未登录退 3），缺命令请用户从看板「我的 → 账号与安装」运行安装脚本（Python ≥ 3.11），连不上核对 `client.toml` 与证书，未登录请用户 `labmon login`。
 
 **第 0 步：一次问清。** 先跑 `labmon host list` 与 `labmon project init <算力>`（不带项目名时只列出共享资源），在**一条消息**里向用户确认：
 1. 看板标题与 id（推荐标题为项目名，id 为小写短名）；
@@ -39,8 +39,20 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 **接入步骤**：
 1. `labmon project init <主机|pool[:<id>]> <项目>` 建规范目录并列出可共用的 `envs/datasets/weights`。
-2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`）：最少只填 `title`、`id` 与 `[[markers]]`（北京时间），不写 `out_dir`。**普通用户与纯算力池用户不写 `[[hosts]]`、`[[queues]]`**（写了 `project push` 会 403；车道由 `worker add` / `queue new` 自动生成）。
+2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`）：普通用户 5 行最小模板如下，不写 `out_dir`、**不写 `[[hosts]]`、`[[queues]]`**（写了 `project push` 会 403；车道由 `queue new` 自动生成）：
+   ```toml
+   id = "my-proj"
+   title = "项目名称"
+   [[markers]]
+   label = "阶段截止"
+   date = "2026-12-20 20:00"   # 北京时间
+   ```
 3. `labmon check -c monitor.toml` 校验，`labmon project push -c monitor.toml` 登记。配置以看板登记版为准，`labmon wait` 每轮自动双向同步（遇 `sync_conflict:` 先 `labmon project pull` 合并）。
+4. 建首条队列并跑 10 秒 `gpus=0` 冒烟验证（`project init` 规范目录已存在且无歧义时可省略 `--root`）：
+   ```bash
+   labmon queue new <pool[:<id>]|主机> jobs.txt --root <项目目录> --project <id>
+   labmon queue add <pool[:<id>]|主机> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
+   ```
 
 **已接入老项目体检**：接手时清理已登记进 worker 的 `[[queues]]`、过时主机检查、旧 **GPU 空载保活**段与已归还 `[[hosts]]`；清理项目 `AGENTS.md` 中的旧脚本与轮询说法；确认缓存走 `$LABMON_CACHE`、截止为北京时间、任务打真实 `PROGRESS k/N`，再用 `labmon check` 核验。
 
@@ -56,7 +68,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
    - **依赖与成组**：前后关系写 `after=` / `afterany=`（所有运行 worker 的主机含独立 SSH / Agent 与 Colab `launch worker` 均经看板中转支持跨主机 `after=`/`afterany=`，推模式临时实例可作上游）；多机 DDP 写 `gang=组名:人数`。
    - **默认共享清单自动认领**：同共享盘多机默认交给共享清单（`labmon queue new pool[:<id>] …` 或 `domain`）自动认领，同机/池内并发调 `labmon queue par <算力> <清单> <N>`（不拆清单）；加车道前先 `labmon worker fit <算力> <目录> <清单> --list --project <id>`。
    - 先训练后 CPU 汇总的一条命令不必为腾显存拆行（用卡进程退出满 3 分钟且同类不回卡时 worker 自动让出显存）。
-3. **建队列与开跑**：代码同步后（打包 tar，不直跑），用 `labmon queue new <pool[:<id>]|domain|主机> <清单> --project <id>` 受控新建并自动完成登记；增删行、调并发、重跑失败一律走 `labmon queue add / rm / par / retry`（`queue move` 插队重排/旧清单迁移与手动 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
+3. **建队列与开跑**：代码同步后（打包 tar，不直跑），用 `labmon queue new <pool[:<id>]|domain|主机> <清单> --root <目录> --project <id>`（规范目录已由 `project init` 建好且无歧义时可省略 `--root`）受控新建并自动完成登记；增删行、调并发、重跑失败一律走 `labmon queue add / rm / par / retry`（`queue move` 插队重排/旧清单迁移与手动 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml`（等指定任务加 `--job <名>`）。退出码 1 时**先重挂 wait 再逐条按 [alerts.md](alerts.md) 闭环处置**；退出码 0/4 结束；退出码 5 自主执行 `labmon update`（源码安装退 3 属正常，在源码仓 git 更新）。
 5. **查状态、停与收尾**：
    - 综合状态与推演 ETA：`labmon status [项目]`（位置参数；不拿 `est_min` 自己外推）；单机/池详情：`labmon worker status <主机|pool[:<id>]>`；磁盘：`labmon disk [--me]`；清理自管缓存：`labmon worker clean <主机|pool[:<id>]> [--project <id>] [--yes]`；事件历史：`labmon records [--host <主机>]`。
@@ -87,7 +99,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 ## 主动通知用户
 
-只在**必须由用户亲自操作或拍板、不然推进不下去**时（登录、验证码、授权、降级确认、扩可用算力、借卡、续租、删大文件、关键路径全阻），发一条短消息：
+只在**必须由用户亲自操作或拍板、不然推进不下去**时（登录、验证码、授权、降级确认、扩可用算力、借卡、续租、删大文件、关键路径全阻），发一条短消息（首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送）：
 ```bash
 labmon notify send "一句话说明阻塞原因与需要用户做的事" [--project <id>] [--title "简短标题"]
 ```

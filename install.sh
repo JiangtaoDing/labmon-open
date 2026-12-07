@@ -96,7 +96,7 @@ if [ -z "$PY" ]; then
 fi
 
 if ! command -v git >/dev/null 2>&1; then
-  echo "[labmon] 未检测到 git。请先安装 git，或在看板「我的账号 → 命令行 → 无 GitHub / 离线环境备用」下载离线安装脚本。" >&2
+  echo "[labmon] 未检测到 git。请先安装 git，或在看板「我的 → 账号与安装 → 无 GitHub / 离线环境备用」下载离线安装脚本。" >&2
   exit 1
 fi
 

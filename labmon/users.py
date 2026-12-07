@@ -708,12 +708,23 @@ def me(who: Ident, entry: str) -> dict:
         acc = access(who)
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)
     from .pool import member, user_pools             # pool 在顶层 import 本模块
+    from . import queuectl as QCTL
     try:
-        my_pools = [p["host_id"] for p in user_pools(who).values() if p.get("hosts")]
+        u_pools = user_pools(who)
+        my_pools = [p["host_id"] for p in u_pools.values() if p.get("hosts")]
         out["pools"] = my_pools
+        out["pool_info"] = [
+            {
+                "host_id": p["host_id"],
+                "label": p.get("label") or p["id"],
+                "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
+            }
+            for p in u_pools.values()
+        ]
         out["pool_member"] = member(who) if who.role == "admin" else bool(my_pools)
     except ConfigError:
         out["pools"] = []
+        out["pool_info"] = []
         out["pool_member"] = who.role == "admin"
     if out["account"]:
         out["sessions"] = sorted(({**_sess_view(k, r), "this": k == who.key} for k, r in d["sessions"].items() if r.get("user") == who.name),

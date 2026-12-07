@@ -651,6 +651,17 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rk-need ul { margin: 0; padding-left: 16px; }
 .onboard-list { margin: 4px 0 8px; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; line-height: 1.55; }
 .onboard-single > p { margin: 0 0 6px; line-height: 1.55; }
+.ob-list { display: flex; flex-direction: column; gap: 8px; }
+.ob-step { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--soft); }
+.ob-step.done { border-color: color-mix(in srgb, var(--ok) 32%, var(--line)); background: color-mix(in srgb, var(--ok) 6%, var(--card)); }
+.ob-mark { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 12.5px; font-weight: 700; border: 1px solid var(--line); background: var(--card); color: var(--muted); margin-top: 1px; }
+.ob-step.done .ob-mark { border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); background: var(--ok); color: #fff; }
+.ob-body { flex: 1 1 220px; min-width: 0; }
+.ob-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; }
+.ob-desc { margin-top: 3px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+.ob-desc code { font-size: 12px; }
+.ob-acts { flex: 0 1 auto; gap: 6px; align-items: center; margin-left: auto; }
+.ob-never { margin: 8px 0 0; }
 .ai-box { display: flex; flex-direction: column; gap: 8px; }
 .ai-desc, .ai-never { margin: 0; line-height: 1.5; }
 .ai-acts { gap: 8px; align-items: center; }
@@ -1434,6 +1445,10 @@ body.more-open { overflow: hidden; }
 .account-ai-pre { margin: 8px 0 0; padding: 10px 12px; background: var(--soft); border-radius: 6px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow-y: auto; }
 .account-target { flex: 1 1 170px; min-width: 0; }
 .account-content .account-push { align-items: center; gap: 8px 12px; }
+.sess-nudge { margin-top: 10px; padding: 10px 12px; border-radius: 9px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--card)); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.sess-nudge.hi { border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); background: color-mix(in srgb, var(--ok) 10%, var(--card)); }
+.sess-nudge-txt { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; line-height: 1.5; }
+.sess-nudge-acts { gap: 6px; align-items: center; }
 .sess-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; border-radius: 8px; background: var(--soft); font-size: 13px; margin-bottom: 10px; overflow-wrap: anywhere; }
 .sess-warn { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); overflow-wrap: anywhere; }
 .aform.sess-form { grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: stretch; }

@@ -1625,6 +1625,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap) if env_from else None
 
     eff_root = root.strip() if isinstance(root, str) and root.strip() else None
+    auto_inferred = False
+    inferred_root: str | None = None
     if not eff_root and src_reg:
         eff_root = src_reg["root"]
     if not eff_root:
@@ -1647,31 +1649,37 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                     cand_roots.add(WP.norm_path(str(q["root"])))
         if len(cand_roots) == 1:
             eff_root = next(iter(cand_roots))
+        elif cand_roots:
+            hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）"
+            raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
         else:
-            if cand_roots:
-                hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）"
+            u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
+            sample_root: str | None = None
+            if u_pref:
+                base = u_pref.rstrip("/")
+                pbase = base if base.endswith("/projects") else f"{base}/projects"
+                sample_root = f"{pbase}/{project}"
+            elif not want_pool and hc and hc.get("data_root"):
+                sample_root = f"{str(hc['data_root']).rstrip('/')}/projects/{project}"
+            elif eff_pool:
+                act_map = {str(h["id"]): h for h in CF.active_hosts()}
+                drs = {
+                    str(act_map[ph]["data_root"]).rstrip("/")
+                    for ph in (eff_pool.get("active_hosts") or [])
+                    if ph in act_map and act_map[ph].get("data_root")
+                }
+                if len(drs) == 1:
+                    sample_root = f"{next(iter(drs))}/projects/{project}"
+            if sample_root and WP.is_abs_path(sample_root):
+                eff_root = sample_root
+                auto_inferred = True
+                inferred_root = sample_root
             else:
-                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
-                if u_pref:
-                    base = u_pref.rstrip("/")
-                    pbase = base if base.endswith("/projects") else f"{base}/projects"
-                    sample_root = f"{pbase}/{project}"
-                else:
-                    dr = None
-                    if not want_pool and hc and hc.get("data_root"):
-                        dr = str(hc["data_root"])
-                    elif eff_pool:
-                        act_map = {str(h["id"]): h for h in CF.active_hosts()}
-                        for ph in eff_pool.get("active_hosts") or []:
-                            if ph in act_map and act_map[ph].get("data_root"):
-                                dr = str(act_map[ph]["data_root"])
-                                break
-                    sample_root = f"{dr.rstrip('/')}/projects/{project}" if dr else None
                 hint = (
                     f"（例如 --root {sample_root}；尚未建目录可先运行：labmon project init {target_hid} {project}）"
                     if sample_root else f"（尚未建目录可先运行：labmon project init {target_hid} {project}）"
                 )
-            raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
+                raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
     check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
@@ -1722,7 +1730,15 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
-    new_res = _run_remote(target_hid, target_home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
+    try:
+        new_res = _run_remote(target_hid, target_home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
+    except QueueError as e:
+        if auto_inferred and e.code == 404:
+            raise QueueError(
+                400,
+                f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target_hid} {project}）",
+            ) from e
+        raise
     if isinstance(new_res, dict):
         if new_res.get("queue_state"):
             state_rel = str(new_res["queue_state"])

@@ -501,7 +501,7 @@ def install_update(expected: str | None = None, auto: bool = False, *, force_ski
 def update(*, force_skill: bool = False) -> int:
     """从看板取更新包。只在新版本安装成功后切换命令，并在结尾显式打印各客户端 skill 入口体检结果。"""
     if not dist.installed():
-        print("[labmon] 请先在看板的「我的账号 → 命令行」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
+        print("[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
     with suppress_stale_hint():
         try:

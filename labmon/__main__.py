@@ -221,6 +221,8 @@ def cmd_host(argv: list[str]) -> int:
         if table_rows:
             for ln in _render_host_table(table_rows):
                 print(ln)
+        elif not a.project:
+            print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
         groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
         for h in hosts_list:
             if h.get("home_with") and not h.get("returned"):

@@ -454,15 +454,46 @@ exclusive = true
             QCTL.parse_queue_target("pool:a100")
         self.assertIn("pool:<id>:<清单文件名>", str(ve.exception))
 
-        # 5d. new_queue 未传 --root 且无已有登记目录时，提示示例 --root 与 project init 命令
+        # 5d. new_queue 未传 --root 且无已有登记目录时：
+        #     - 规范目录尚未初始化（远端 404）时转 400 并提示示例 --root 与 project init 命令；
+        #     - 规范目录已存在且无歧义时自动推导 --root 直接创建并登记（#825）。
+        #     同时校验真实上游 users.me() 附带 pool_info（含展开后的 user_root 围栏摘要）。
         PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
+        me_alice = U.me(self.alice, "lan")
+        pinfo = {x["host_id"]: x for x in (me_alice.get("pool_info") or [])}
+        self.assertIn("pool:a100", pinfo)
+        self.assertEqual(pinfo["pool:a100"]["user_root"], f"{self.shared / 'alice_work'}")
+
+        from labmon.worker import ops as WOPS
+        import json as _json
+
+        def _local_op_ssh(h, cmd, stdin=""):
+            req = _json.loads(stdin)
+            res = WOPS.run_op(req["op"], req["spec"])
+            return (0, _json.dumps(res, ensure_ascii=False))
+
         with mock.patch.object(LS, "primary", return_value=True):
             with self.assertRaises(QCTL.QueueError) as qe:
-                QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt", snap={"regs": []})
+                QCTL.new_queue(self.alice, "pa", "pool:a100", "q1.txt", snap={"regs": []}, ssh_fn=_local_op_ssh)
         self.assertEqual(qe.exception.code, 400)
         self.assertIn(f"--root {self.shared / 'alice_work'}/projects/pa", qe.exception.msg)
         self.assertIn("labmon project init pool:a100 pa", qe.exception.msg)
+
+        # 规范目录由 project init 建好后，省略 --root 自动推导成功
+        pa_dir = self.shared / "alice_work" / "projects" / "pa"
+        pa_dir.mkdir(parents=True, exist_ok=True)
+        w_calls = []
+        with mock.patch.object(LS, "primary", return_value=True):
+            r_auto = QCTL.new_queue(
+                self.alice, "pa", "pool:a100", "q1.txt", snap={"regs": []},
+                ssh_fn=_local_op_ssh,
+                worker_fn=lambda *a, **k: w_calls.append(a) or {"rc": 0, "out": "added\n", "err": ""},
+            )
+        self.assertEqual(r_auto["root"], str(pa_dir))
+        self.assertTrue((pa_dir / "q1.txt").is_file())
+        self.assertTrue((pa_dir / "q1.env").is_file())
+        self.assertEqual(len(w_calls), 1)
 
         # 5e. api.worker fit 仅在 rc == 255 时回退下一台，遇业务错（rc == 2）立即返回
         alice_root = f"{self.shared / 'alice_work'}/projects/pa"

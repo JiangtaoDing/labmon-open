@@ -703,41 +703,111 @@ function homeStatusStrip() {
   const pill = homeSessionPill();
   return pill ? `<div class="home-sbar">${pill}</div>` : "";
 }
-function home(opts = {}) {
+// 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825）
+function homeOnboardState() {
   const myPoolList = D.pool?.pools || [];
   const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
   const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
   const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
   const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
+  const show = !!(LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)));
+  return {show, noHost, poolAllReturned};
+}
+const showHomeOnboard = () => homeOnboardState().show;
+// 首页新用户实时 4 步上手进度清单（#825）：复用 /api/me（ME）与当前快照（D），不加额外后端请求
+function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
+  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const setupPrompt = aiOnboardPrompt(_boardBaseUrl(), M?.entry);
+  const projPrompt = aiOnboardPrompt(_boardBaseUrl(), M?.entry, {kind: "project"});
+  const step1Ok = !noHost && !(!myHosts().length && poolAllReturned);
+  const tokN = Array.isArray(M?.tokens) ? M.tokens.length : 0;
+  const step2Ok = tokN > 0;
+  const pushCfg = M?.push || {};
+  const step3Ok = !!pushCfg.set;
+  const projN = Math.max((D.projects || []).length, (M?.own || []).length);
+  const step4Ok = projN > 0;
+  const doneN = [step1Ok, step2Ok, step3Ok, step4Ok].filter(Boolean).length;
+
+  // 步骤 1：算力已分配（含已分共有池与目录围栏摘要）
+  const poolInfos = Array.isArray(M?.pool_info) && M.pool_info.length
+    ? M.pool_info
+    : (D.pool?.pools || []).map(p => ({host_id: p.host_id || (p.id === "pool" ? "pool" : `pool:${p.id}`), label: p.label || p.id, user_root: null}));
+  let s1Desc = "";
+  let s1Acts = "";
+  if (step1Ok) {
+    const bits = [];
+    const mh = myHosts();
+    if (mh.length) bits.push(`可用主机 ${mh.length} 台`);
+    if (poolInfos.length) {
+      bits.push("已分配共有池：" + poolInfos.map(p => {
+        const nm = p.label && p.label !== p.host_id ? `${esc(p.label)}（<code>${esc(p.host_id)}</code>）` : `<code>${esc(p.host_id)}</code>`;
+        return p.user_root ? `${nm}，目录围栏 <code>${esc(p.user_root)}</code>` : nm;
+      }).join("；"));
+    }
+    s1Desc = bits.join(" · ") || "已分配可用算力。";
+    s1Acts = `<a class="btn mini-btn" href="#/hosts">查看算力</a>`;
+  } else {
+    s1Desc = !myHosts().length && poolAllReturned
+      ? `你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。`
+      : optOutN
+      ? `你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/hosts/scm">平台服务器</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。`
+      : fleetN
+      ? `你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/hosts/scm">平台服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。`
+      : `你的账号还没有能用的主机：请管理员${esc(ONBOARD.hosts)}。`;
+    s1Acts = [
+      poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",
+      fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a>` : "",
+      M?.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "",
+    ].filter(Boolean).join(" ");
+  }
+
+  // 步骤 2：命令行已登录
+  const s2Desc = step2Ok
+    ? `已有 ${tokN} 个有效命令行令牌，可在终端直接运行 <code>labmon</code> 命令。`
+    : `在「我的 → 账号与安装」复制给 AI 的上手指令（或手动安装），并在终端运行 <code>labmon login</code> 完成登录。`;
+  const s2Acts = step2Ok
+    ? `<a class="btn mini-btn" href="#/me/security">查看令牌</a>`
+    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(setupPrompt)}">复制给 AI 开始上手</button><a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>`;
+
+  // 步骤 3：手机推送已配置
+  const sessOff = step3Ok && sessModeOf(pushCfg) === "off";
+  const s3Desc = step3Ok
+    ? (sessOff
+      ? `已配通（${esc(pushCfg.target || "推送通道")}）；下方「实验会话主动推送」仍为关闭，建议顺手开启以便接收 AI 阻塞提醒。`
+      : `已配通（${esc(pushCfg.target || "推送通道")}），实验异常与阻塞会及时推送到手机。`)
+    : `可选推荐：配置 Bark（iOS）或 ntfy（安卓 / 多端），实验出错或需你确认时第一时间提醒。`;
+  const s3Acts = `<a class="btn ${sessOff ? "pri " : ""}mini-btn" href="#/me/push">设置手机推送</a>`;
+
+  // 步骤 4：首个项目已登记
+  const s4Desc = step4Ok
+    ? `已登记 ${projN} 个项目。`
+    : `复制给 AI 的上手指令，按 skill 初始化目录、登记 <code>monitor.toml</code> 并跑通第一条实验（如使用实验室 SSH 服务器，再按 AI 提示确认 SSH 登录）。`;
+  const s4Acts = step4Ok
+    ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
+    : `<button type="button" class="btn ${step2Ok ? "pri " : ""}mini-btn" data-copy="${esc(step2Ok ? projPrompt : setupPrompt)}">复制给 AI 开始上手</button>${step2Ok ? `<a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>` : ""}`;
+
+  const steps = [
+    {n: 1, ok: step1Ok, title: "算力已分配", desc: s1Desc, acts: s1Acts},
+    {n: 2, ok: step2Ok, title: "命令行已登录", desc: s2Desc, acts: s2Acts},
+    {n: 3, ok: step3Ok, title: "手机推送已配置", desc: s3Desc, acts: s3Acts},
+    {n: 4, ok: step4Ok, title: "首个项目已登记", desc: s4Desc, acts: s4Acts},
+  ];
+  const rowsHtml = steps.map(s => `<div class="ob-step${s.ok ? " done" : ""}">
+    <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
+    <div class="ob-body">
+      <div class="ob-title"><b>${esc(s.title)}</b><span class="badge ${s.ok ? "b-ok" : "b-mute"}">${s.ok ? "已完成" : "待完成"}</span></div>
+      <div class="ob-desc sm">${s.desc}</div>
+    </div>
+    ${s.acts ? `<div class="ob-acts row wrap">${s.acts}</div>` : ""}
+  </div>`).join("");
+  return dSec("开始使用", `<div class="ob-list">${rowsHtml}</div><p class="sm mut ob-never">${esc(ONBOARD.never)}</p>`,
+    `<span class="badge ${doneN === 4 ? "b-ok" : "b-mute"}">进度 ${doneN} / 4</span>`);
+}
+function home(opts = {}) {
+  const {show: showOb, noHost, poolAllReturned} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
-  const noHostMsg = !myHosts().length && poolAllReturned
-    ? `<p>你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。</p>`
-    : !noHost ? "" : optOutN
-    ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/hosts/scm">平台服务器</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
-    : fleetN
-    ? `<p>你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/hosts/scm">平台服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
-    : `<p>你的账号还没有能用的主机：请管理员${esc(ONBOARD.hosts)}。</p>`;
-  const noHostActs = (!noHost && !(!myHosts().length && poolAllReturned)) || !LIVE || !ME || ME.admin ? "" : [
-    poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",
-    fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a>` : "",
-    ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "",
-  ].filter(Boolean).join(" ");
-  const setupPrompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry);
-  const noProjHtml = D.projects.length ? "" : `<div class="onboard-single">
-    <p>名下还没有项目。把下方指令发给 AI 助手，即可完成安装、登录并跑起第一个实验（如使用实验室 SSH 服务器，再按 AI 提示确认 SSH 登录）：</p>
-    ${onboardList(ONBOARD.ai, "ol")}
-    <p class="sm mut">${esc(ONBOARD.never)}</p>
-    <div class="row wrap" style="gap:8px;margin-top:8px">
-      <button type="button" class="btn pri mini-btn" data-copy="${esc(setupPrompt)}">复制给 AI 开始上手</button>
-      <a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>
-      <a class="btn mini-btn" href="#/me/push">设置手机推送</a>
-    </div>
-  </div>`;
-  const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)) ? dSec("开始使用", `
-    ${noHostMsg}
-    ${noHostActs ? `<div class="row wrap" style="gap:8px;margin:6px 0">${noHostActs}</div>` : ""}
-    ${noProjHtml}`) : "";
+  const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) : "";
   if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return intro;
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
   const poolErr = D.pool?.error || "";

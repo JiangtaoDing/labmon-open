@@ -1042,6 +1042,64 @@ module.exports = function register(ctx) {
     has(homeH, "不用 AI，手动安装", "空首页引导应直达我的账号手动安装");
     has(homeH, "复制给 AI 的上手指令", "空首页引导应可一键复制给 AI 的上手指令");
     has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
+    // #825：4 步实时进度清单（含共有池与目录围栏摘要）
+    const pMe = {
+      ...uMe, own: [], tokens: [],
+      pools: ["pool:a100"],
+      pool_info: [{host_id: "pool:a100", label: "A100 公共池", user_root: "/data/alice"}],
+      push: {set: true, target: "Bark · ****1234", session: {projects: []}},
+    };
+    const PU = accCtx(emptySnap, pMe, "#/");
+    const ph = page(PU, "#/");
+    clean(ph, "#825 4-step checklist");
+    has(ph, "进度 2 / 4", "算力+推送已完成应显示 2 / 4");
+    has(ph, "A100 公共池", "应展示已分配共有池名称");
+    has(ph, "/data/alice", "应展示目录围栏路径摘要");
+    has(ph, "实验会话主动推送」仍为关闭", "推送已通但会话推送关闭时应提示开启");
+    // #825 Codex P2 回归：pool_info.label 必须经 esc() 转义，防止 XSS 注入
+    const xssMe = {...pMe, pool_info: [{host_id: "pool:xss", label: '<img src=x onerror=alert(1)>', user_root: "/data/alice"}]};
+    const xssH = page(accCtx(emptySnap, xssMe, "#/"), "#/");
+    clean(xssH, "#825 pool label xss");
+    ok(!xssH.includes("<img src=x"), "首页算力池名称不应原样注入未转义 HTML 标签");
+    has(xssH, "&lt;img src=x onerror=alert(1)&gt;", "首页算力池名称应以纯文本转义显示");
+    // #825 Codex P2 回归：停留在首页引导页时，mePushRefreshIfDue 定期刷新 /api/me，实时更新命令行登录状态
+    const nowMs = 1796000000000;
+    const pMeLoggedIn = {...pMe, tokens: [{id: "tok1", name: "命令行", scopes: ["project"], t: 1796000000}]};
+    run(PU, `ACC.load.me = false; ACC.at.me = ${nowMs - 10000}; OB_CALLS = 0; fetch = u => { OB_CALLS++; return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify(pMeLoggedIn)})}); };`);
+    ok(run(PU, `mePushRefreshIfDue(${nowMs})`) === false && run(PU, "OB_CALLS") === 0, "未满 30 秒不应重复拉 /api/me");
+    ok(run(PU, `mePushRefreshIfDue(${nowMs + 31000})`) === true && run(PU, "OB_CALLS") === 1, "停在首页引导页满 30 秒应自动刷新 /api/me");
+  });
+
+  ta("auth", "#825 推送配通后若实验会话主动推送为 off，提供一键开启全部本人项目引导", async () => {
+    const pushState = {
+      set: true, kind: "bark", target: "Bark · ****1234", server: "https://api.day.app", encrypted: false,
+      mute: [], cats: [{id: "project_alert", label: "项目异常与告警", desc: "项目告警"}],
+      session: {projects: [], windows: [], cn_holidays: true, tz: "Asia/Shanghai"},
+      session_status: {allowed: false, code: "disabled", reason: "默认关闭"},
+      session_quota: {used: 0, limit: 30},
+    };
+    const M = {...OWNER_ME, push: pushState};
+    const C = accCtx(OVU, M, "#/me/push");
+    run(C, "ACC.at.me = 1; ACC.me = " + JSON.stringify(M));
+    const h0 = page(C, "#/me/push");
+    clean(h0, "#825 push nudge off");
+    has(h0, "顺手开启「实验会话主动推送」", "推送已通且会话推送关闭时应展示引导条");
+    has(h0, "一键开启全部本人项目（非工作时间）", "应有一键开启非工作时间按钮");
+    run(C, `SF = []; fetch = (u, o) => {
+      if (u === "api/push") {
+        const b = JSON.parse(o.body || "{}");
+        SF.push(b);
+        const np = {...ACC.me.push, session: b.session, session_status: {allowed: true, code: "ok", reason: "允许"}};
+        return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true, msg: "已保存", push: np})});
+      }
+      return Promise.resolve({ok: true, status: 200, json: async () => ACC.me});
+    };`);
+    await run(C, `sessAct("quick-all", {preset: "offwork"})`);
+    const sent = run(C, "SF");
+    ok(sent.length === 1 && JSON.stringify(sent[0].session?.projects) === JSON.stringify(["*"]), "一键开启应直接保存 projects=['*']");
+    ok((sent[0].session?.windows || []).length > 0 && sent[0].session?.cn_holidays === true, "非工作时间预设应带时段与节假日");
+    const h1 = el(C, "view").innerHTML;
+    ok(!h1.includes("顺手开启「实验会话主动推送」"), "开启后引导条应收起");
   });
 
   /* ---------- 实验会话主动推送 GUI（#370） ---------- */

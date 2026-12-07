@@ -743,12 +743,19 @@ const SESS_PRESETS = {
   },
 };
 const SESS_MAX_WIN = 8;
-const ME_PUSH_POLL_MS = 60000;
+const ME_PUSH_POLL_MS = 60000, ME_ONBOARD_POLL_MS = 30000;
 function mePushRefreshIfDue(nowMs = Date.now()) {
   if (!LIVE || !ME?.account || ACC.busy || ACC.load.me || POP) return false;
   const r = route();
-  if (r.kind !== "me" || r.tab !== "push") return false;
+  const onPush = r.kind === "me" && r.tab === "push";
+  const onOnboard = r.kind === "home" && typeof showHomeOnboard === "function" && showHomeOnboard();
+  if (!onPush && !onOnboard) return false;
   const last = ACC.at.me || 0;
+  if (onOnboard) {
+    if (last && nowMs - last < ME_ONBOARD_POLL_MS) return false;
+    accLoad("me");
+    return true;
+  }
   const nw = (ACC.me || ME)?.push?.session_status?.next_window;
   const crossed = typeof nw === "number" && Number.isFinite(nw) && nowMs / 1000 >= nw && last / 1000 < nw;
   if (!crossed && nowMs - last < ME_PUSH_POLL_MS) return false;
@@ -765,10 +772,14 @@ function sessNorm(raw) {
     windows: cloneWins(s.windows),
   };
 }
+const sessModeOf = p => {
+  const ps = p?.session?.projects;
+  return !Array.isArray(ps) || !ps.length ? "off" : ps.includes("*") ? "all" : "pick";
+};
 function sessEnsure(M) {
   const norm = sessNorm((M.push || {}).session), src = JSON.stringify(norm);
   if (ACC.sess && ACC.sess.src === src) return ACC.sess;
-  const ps = norm.projects, mode = !ps.length ? "off" : ps.includes("*") ? "all" : "pick";
+  const ps = norm.projects, mode = sessModeOf({session: norm});
   ACC.sess = {src, mode, projects: new Set(mode === "pick" ? ps : []), tz: norm.tz, cn_holidays: norm.cn_holidays, windows: cloneWins(norm.windows)};
   return ACC.sess;
 }
@@ -835,6 +846,15 @@ function sessAct(act, ds = {}) {
   if (act === "rm-win") {
     d.windows.splice(+ds.idx, 1);
     return render(false);
+  }
+  if (act === "quick-all") {
+    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
+    const pk = ds.preset === "always" ? "always" : "offwork";
+    const pr = SESS_PRESETS[pk];
+    d.mode = "all";
+    d.cn_holidays = pr.cn_holidays;
+    d.windows = cloneWins(pr.windows);
+    return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
   }
   if (act === "save") {
     if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
@@ -1033,8 +1053,15 @@ function pushSec(M) {
     <div class="rg-tos">${cats.map(c =>
       `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!mutedSet.has(c.id) ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div>
   </div>` : `<div class="sm mut" style="margin-top:6px">配置推送通道后，可在此直接开关各类推送通知。</div>`;
+  const sessOffNudge = P.set && sessModeOf(P) === "off"
+    ? `<div class="sess-nudge${ACC.msg?.k === "push" ? " hi" : ""}" role="status">
+        <div class="sess-nudge-txt"><b>顺手开启「实验会话主动推送」？</b><span class="sm mut">下方开关当前为关闭，AI 遇阻塞或需你确认时不会发手机提醒。</span></div>
+        <div class="row wrap sess-nudge-acts">
+          <button type="button" class="btn pri mini-btn" data-sess="quick-all" data-preset="offwork" ${ACC.busy ? "disabled" : ""}>一键开启全部本人项目（非工作时间）</button>
+          <button type="button" class="btn mini-btn" data-sess="quick-all" data-preset="always" ${ACC.busy ? "disabled" : ""}>全天开启</button>
+        </div></div>` : "";
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
-    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
+    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}${sessOffNudge}`, helpTip("acc_push"));
 }
 function recentPushSec(M) {
   const f = {cat: "notify", to: M.name};
@@ -1137,7 +1164,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   ].join("\n");
 }
 
-// 统一 AI 提示词展示外壳（#690 U3b、#754）：接入主机抽屉、首页引导、新建项目抽屉与「我的账号 → 命令行」共用
+// 统一 AI 提示词展示外壳（#690 U3b、#754）：接入主机抽屉、首页引导、新建项目抽屉与「我的 → 账号与安装」共用
 function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLabel = "预览提示词（不含口令、令牌或私钥）",
   desc = "", scenes = null, activeScene = "", sceneAttr = "", sceneLabel = "接入场景",
   subScenes = null, activeSubScene = "", subSceneAttr = "", subSceneLabel = "",

@@ -15,6 +15,10 @@
 
 首选官方 `google-colab-cli`（`colab` 命令）搭配 `labmon colab launch worker`（临时出站 Agent 模式运行统一 `labmon/worker/`）；浏览器 Notebook 只作兜底（[附录 B](#附录-b浏览器-notebook-兜底接入)）：
 
+0. **首次接入一次问清与准备**：
+   - 未经用户同意绝不静默安装本机软件、写系统定时任务或触碰 OAuth 凭据。首次接入 Colab 时，在**一条消息**里一次问清用户，**默认推荐顺带配齐** `google-colab-cli`、`rclone`（用于 Drive 免弹窗高速同步）与空闲 15 分钟定时 `labmon colab sync`（按当前系统配置定时刷新余额，见附录 A）。
+   - 获用户一次性同意后，由实验会话按当前操作系统自动完成安装与定时任务配置，仅把浏览器 OAuth 登录/授权环节留给用户本人完成。
+
 1. **查 CU / Drive 额度与抢卡**：
    - 运行 `labmon colab sync`（本机调 `colab usage`，配了 rclone 时顺带同步 Drive 额度），再看 `labmon status` 的「Colab 额度」段规划。
    - 目标规格无货时，可在本机起单个独立后台 Python 探测进程，固定每 30 秒先查 `colab usage`（`Active assignments = 0` 才试）再带超时跑 `colab new`；无货静默，分配成功打印 `ALLOCATED` 立即退出。用户取消或会话结束前必须终止该进程。
@@ -69,9 +73,9 @@
 - **rclone 免交互注入（0 弹窗）**：本机 `rclone authorize "drive"` 拿到 token 存 `chmod 600` 文件；实例只在内存环境变量注入 `RCLONE_CONFIG_GDRIVE_TYPE=drive`、`RCLONE_CONFIG_GDRIVE_SCOPE=drive`、`RCLONE_CONFIG_GDRIVE_TOKEN='...'`（可选 `RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID` 缩权；S3 对象存储同理用 `RCLONE_CONFIG_STORE_*`）。始终「热盘训练 + `rclone copy` 阶段/结束回传」，不对 `rclone mount` 做随机 I/O。
 - **原子回写 checkpoint**：写 `.tmp` 后 `os.replace(tmp, path)` 同挂载点原子替换，避免断连留下半截坏文件。
 
-## 附录 A：本机定时自动刷新 CU 摘要（可选）
+## 附录 A：本机定时自动刷新 CU 摘要（首次接入默认推荐，须经用户同意）
 
-实例在跑时 `keepalive` / `relay` 已每 15 分钟顺带同步，无需另配。仅当用户希望空闲时也定期刷新余额时，经同意配置每 15 分钟运行 `labmon colab sync` 的系统定时任务（macOS `launchd` 的 `PATH` 须含 `/usr/sbin:/sbin` 以便感知系统代理，可传 `--colab-bin`；Linux `cron` 设代理环境变量；Windows 用 `schtasks`）。
+实例在跑时 `keepalive` / `relay` 已每 15 分钟顺带同步；若用户同意开启空闲 15 分钟定时 `labmon colab sync`（首次接入一次问清默认推荐项），由实验会话按系统自动配齐：macOS `launchd` 的 `PATH` 须含 `/usr/sbin:/sbin` 以便感知系统代理（可传 `--colab-bin`）；Linux `cron` 设代理环境变量；Windows 用 `schtasks`。
 
 ## 附录 B：浏览器 Notebook 兜底接入
 

@@ -434,6 +434,29 @@ worker_home = "/data/labmon/labmon"
         self.assertIn("续租中", srv_line)
         self.assertNotIn("离线", srv_line)
 
+    def test_host_list_empty_friendly_hint_for_normal_user(self):
+        """#825：普通用户无任何可用主机/池且未传 -p 时，labmon host list 打印友好中文提示并返回 0。"""
+        r_empty = {"hosts": [], "pools": [], "ephemeral_hosts": [], "missing": None}
+        buf = io.StringIO()
+        with mock.patch.object(CLI, "_call", return_value=r_empty), contextlib.redirect_stdout(buf):
+            rc = CLI.cmd_host(["list"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("当前账号暂无可用主机或共有算力池", out)
+        self.assertIn("联系管理员", out)
+
+        # 传了 -p 且为空时不重复打印无算力空态提示（保留项目范围摘要）
+        r_proj_empty = {
+            "hosts": [], "pools": [], "ephemeral_hosts": [], "missing": None,
+            "compute_scope": {"restricted": True, "borrowed_hosts": [], "stale": []},
+        }
+        buf2 = io.StringIO()
+        with mock.patch.object(CLI, "_call", return_value=r_proj_empty), contextlib.redirect_stdout(buf2):
+            rc2 = CLI.cmd_host(["list", "-p", "proj-b"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("项目 proj-b 可用算力范围", buf2.getvalue())
+        self.assertNotIn("当前账号暂无可用主机或共有算力池", buf2.getvalue())
+
 
 class SkillRewriteConsistencyTest(unittest.TestCase):
     """校验 skills/lab-experiments/ 通盘换血后的一致性与 S6 称呼统一。"""
@@ -460,10 +483,22 @@ class SkillRewriteConsistencyTest(unittest.TestCase):
             "纯 CPU",
             "GPU 空载保活",
             "会话/连接保活",
+            "我的 → 账号与安装",
+            "Get-Command labmon",
+            "gpus=0",
+            "首次接入尚未建立并登记 `monitor.toml` 前免发",
         ):
             self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
-        # 不再保留旧的四类主机大段分叉标题
+        # 不再保留旧的四类主机大段分叉标题与旧菜单名
         self.assertNotIn("## 四类主机与独立主机规范", skill)
+        self.assertNotIn("我的账号 → 命令行", skill)
+        # #825 Codex P1 回归：SKILL.md 内嵌的普通用户最小 monitor.toml 模板必须能通过真实 config.load() 校验
+        m_toml = re.search(r"```toml\s*\n(.*?)\n\s*```", skill, flags=re.S)
+        self.assertIsNotNone(m_toml, "SKILL.md 缺少最小 monitor.toml 模板代码块")
+        tmpl = "\n".join(ln.lstrip() for ln in m_toml.group(1).splitlines()) + "\n"
+        cfg = CF.load(Path("/tmp/skill_min_monitor.toml"), text=tmpl)
+        self.assertEqual(cfg["id"], "my-proj")
+        self.assertEqual(len(cfg["markers"]), 1)
 
     def test_lists_three_column_storage_table(self):
         lists = (ROOT / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
@@ -485,8 +520,12 @@ class SkillRewriteConsistencyTest(unittest.TestCase):
             self.assertNotIn(old_key, alerts, f"alerts.md 仍残留已删旧告警键：{old_key}")
 
     def test_colab_trimmed_and_s6_keepalive_terms_clean(self):
-        colab_lines = (ROOT / "skills" / "lab-experiments" / "colab.md").read_text(encoding="utf-8").splitlines()
+        colab_text = (ROOT / "skills" / "lab-experiments" / "colab.md").read_text(encoding="utf-8")
+        colab_lines = colab_text.splitlines()
         self.assertLess(len(colab_lines), 130, f"colab.md 应大幅精简，当前 {len(colab_lines)} 行")
+        # #821：首次接入 Colab 一次问清并默认推荐配齐 rclone 与空闲 15 分钟定时 labmon colab sync
+        for tok in ("一次问清", "rclone", "15 分钟定时", "labmon colab sync"):
+            self.assertIn(tok, colab_text, f"colab.md 缺少 #821 关键内容：{tok}")
         # S6：检查 skills/lab-experiments/ 全文“保活”前均有限定词（GPU 空载保活 / 会话/连接保活 / 两种保活 / 仅作短 exec 保活动词说明时紧跟会话/连接保活段落）
         for p in sorted((ROOT / "skills" / "lab-experiments").glob("*.md")):
             txt = p.read_text(encoding="utf-8")

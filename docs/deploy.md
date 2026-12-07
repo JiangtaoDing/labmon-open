@@ -168,7 +168,7 @@ openssl pkcs12 -export -inkey dev.key -in dev.crt -certfile ca.crt -out dev.p12
 
 dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` 指定的位置，确保看板服务用户可读。相对路径以运行用户的主机清单目录为准。安装下载接口每次请求都读取该项，只补这项及其文件无需重启。CA 私钥仍只留在签发机器上。当 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论组员从内网还是公网下载 `labmon-install.sh`，都会自动把内网入口（带 `ca`）排前、公网入口（不钉内网自签 CA）排后写入 `client.toml`（新组员接入与 AI 一键上手见 [onboarding.md](onboarding.md)）。
 
-核对时从生产内网「我的账号 → 命令行」重新下载安装脚本，在干净的用户目录运行。确认生成的 `client.toml` 已填 `ca`，对应文件与现有 CA 公钥一致，再用这次安装的命令运行 `labmon login` 和 `labmon host list`。可以先用未登录的 `labmon host list` 验证能收到看板的登录提示，随后使用获授权的验收账号验证成功。浏览器信任与命令行信任分别核对。
+核对时从生产内网「我的 → 账号与安装」重新下载安装脚本，在干净的用户目录运行。确认生成的 `client.toml` 已填 `ca`，对应文件与现有 CA 公钥一致，再用这次安装的命令运行 `labmon login` 和 `labmon host list`。可以先用未登录的 `labmon host list` 验证能收到看板的登录提示，随后使用获授权的验收账号验证成功。浏览器信任与命令行信任分别核对。
 
 ### 给新用户签客户端证书
 
