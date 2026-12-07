@@ -1064,6 +1064,9 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual(usage_rows[0]["s"], round(start_ts_1))
 
         # 2) 同 VM 在上一个任务正常 closing=True 后立刻重跑同名短任务（新进程不同 pid/starttime）：自然换新 instance_id，不撞 closing / 10s 幂等窗口
+        # SQLite usage 按 (host, round(start_ts), name, root, queue) 整秒去重；跨过上一轮整秒桶（仍远在 10s 窗口内）避免亚秒碰撞合并
+        while time.time() < round(start_ts_1) + 0.6:
+            time.sleep(0.02)
         proc_rerun = _spawn("import time; time.sleep(0.5)")
         self.addCleanup(_reap, proc_rerun)
         rc_rerun = self._relay(_runner_with_boot(boot_a, starttime_fallback=1002),
