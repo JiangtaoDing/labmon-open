@@ -1197,17 +1197,18 @@ class Handler(BaseHTTPRequestHandler):
         *,
         cache: str = "private, no-cache",
         extra: dict | None = None,
+        etag: bool = True,
     ):
         """发送预计算好的 (raw_or_none, gz_or_none, etag_raw, etag_gz)：
         命中 If-None-Match 零解压/零压缩/零哈希秒回 304；gzip 客户端 200 零解压直发 gz；非 gzip 客户端 200 按需解压（#518/#530）。"""
         _, gz, etag_raw, etag_gz = packed
         use_gz = gz is not None and _compressible(ctype) and _accepts_gzip(self.headers.get("Accept-Encoding"))
-        tag = etag_gz if (use_gz and etag_gz) else etag_raw
-        if use_gz or (self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag)):
+        tag = (etag_gz if (use_gz and etag_gz) else etag_raw) if etag else None
+        if use_gz or (etag and self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag)):
             raw_body = b""
         else:
             raw_body = _packed_raw(packed)
-        return self._send(200, raw_body, ctype, extra=extra, cache=cache, etag=True, gz_body=gz, etag_val=tag)
+        return self._send(200, raw_body, ctype, extra=extra, cache=cache, etag=etag, gz_body=gz, etag_val=tag)
 
     def _json(self, code: int, obj, *, cache: str = "no-store", etag: bool = False):
         return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
@@ -1890,10 +1891,16 @@ class Handler(BaseHTTPRequestHandler):
         me_sig = (who.name, who.role, self.entry, hashlib.sha256(me_json.encode("utf-8")).hexdigest())
         return me_json, me_sig
 
+    def _is_ui_bust(self) -> bool:
+        """前端版本更新强制刷新（#823）：带 _ui 查询参数时强制 200 + no-store，跳过 304 与代理/浏览器缓存。"""
+        q = urlsplit(self.path).query
+        return bool(q) and "_ui" in parse_qs(q, keep_blank_values=True)
+
     def _page(self, html: str | bytes, who: U.Ident):
-        """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮），下发 private, no-cache + ETag（#460）。"""
+        """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮），下发 private, no-cache + ETag（#460）；带 _ui 时强制 no-store（#823）。"""
         html = html.decode() if isinstance(html, bytes) else html
-        return self._send(200, C.fill(html, "ME", self._me(who)), cache="private, no-cache", etag=True)
+        bust = self._is_ui_bust()
+        return self._send(200, C.fill(html, "ME", self._me(who)), cache="no-store" if bust else "private, no-cache", etag=not bust)
 
     def _login_page(self):
         """登录页：已登录的直接回 next；还没有任何账号时页面上写怎么在本机建第一个管理员。"""
@@ -2170,7 +2177,8 @@ class Handler(BaseHTTPRequestHandler):
                 html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
                 hpacked = _pack_response(html.encode("utf-8"))
                 _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-            return self._send_packed(hpacked, "text/html; charset=utf-8", cache="private, no-cache")
+            bust = self._is_ui_bust()
+            return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
         if path == "/records.json":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
@@ -2245,7 +2253,8 @@ class Handler(BaseHTTPRequestHandler):
                     html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
                     hpacked = _pack_response(html.encode("utf-8"))
                     _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-                return self._send_packed(hpacked, "text/html; charset=utf-8", cache="private, no-cache")
+                bust = self._is_ui_bust()
+                return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
             if (f := proj.out / "index.html").exists():
                 return self._page(f.read_bytes(), who)
             return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")

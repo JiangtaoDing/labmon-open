@@ -57,12 +57,19 @@ const ADMIN_ME = {name: "boss", fleet_person: "ME", role: "admin", role_name: "�
 // me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样
 // fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
 // path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
-function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/"} = {}) {
+function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = ""} = {}) {
   const ctx = {
     document: mkDoc(), console, Date, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
-    location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search: "", href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + hash,
+    location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search, href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + search + hash,
                reload() {}, replace(u) { this.href = u; }},
-    history: {state: null, replaceState(state, _, href) { if (href?.startsWith("#")) ctx.location.hash = href; }, pushState() {}, go() {}, back() {}},
+    history: {state: null, replaceState(state, _, href) {
+      if (typeof href !== "string") return;
+      if (href.startsWith("#")) { ctx.location.hash = href; return; }
+      try {
+        const u = new URL(href, ctx.location.href);
+        ctx.location.pathname = u.pathname; ctx.location.search = u.search; ctx.location.hash = u.hash; ctx.location.href = u.href;
+      } catch (e) {}
+    }, pushState() {}, go() {}, back() {}},
     localStorage: mkStorage(), sessionStorage: mkStorage(),
     matchMedia: () => ({matches: false, addEventListener() {}}), getSelection: () => ({isCollapsed: true, anchorNode: null}),
     getComputedStyle: () => ({overflowY: "auto"}),          // 缺省按宽屏：#main 自己滚（pageScroller）

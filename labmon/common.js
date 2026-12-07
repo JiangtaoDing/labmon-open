@@ -369,13 +369,13 @@ const mkStore = (prefix, sto = localStorage) => ({
   del(k) { try { sto.removeItem(prefix + k); } catch (e) {} },
 });
 
-/* ---------- 前端版本指纹与安全自动刷新（#559，工作台、项目页、单机视图共用唯一实现）：
+/* ---------- 前端版本指纹与安全自动刷新（#559、#823，工作台、项目页、单机视图共用唯一实现）：
    - 服务端在已登录响应（含 304）统一附带 X-Labmon-UI-Version（12 位短哈希），HTML 壳通过 <meta name="labmon-ui-version"> 锁定首屏基准；
    - 轮询或任意同源 2xx/304 响应发现版本变更时：
      * 嵌在工作台同源 iframe 里的项目页优先交给 window.top.uiVerSeen(ver) 统一协调；
-     * 页面空闲（无打开弹窗/抽屉/表单浮层、焦点不在 INPUT/TEXTAREA/SELECT/contentEditable、未拖动排序/时间线、无在途写操作）直接 location.reload()；
+     * 页面空闲（无打开弹窗/抽屉/表单浮层、焦点不在 INPUT/TEXTAREA/SELECT/contentEditable、未拖动排序/时间线、无在途写操作）经带 _ui 缓存破坏参数的 location.replace 刷新；
      * 用户正在操作时不打断，记录待刷新状态并在页面顶部显示温和提示条（含「立即刷新」按钮），待弹窗关闭或失焦后自动刷新；
-   - 经 mkStore("labmon:", sessionStorage) 记目标版本防反代/缓存异常引起死循环；升级成功后自动清除；
+   - 经 mkStore("labmon:", sessionStorage) 记目标版本防反代/缓存异常引起死循环；升级成功后自动清除，并由 uiReloadCleanUrl() 静默移除地址栏中的 _ui 参数；
    - pageshow（event.persisted）bfcache 恢复时主动经 api() 发轻量 HEAD 探测核对版本，避免返回旧版。 ---------- */
 const UI_VER_RE = /^[0-9a-f]{12}$/i;
 const UI_STO = mkStore("labmon:", sessionStorage);
@@ -385,10 +385,20 @@ let UI_VER = (() => {
     return UI_VER_RE.test(v) ? v : null;
   } catch (e) { return null; }
 })();
-let UI_PENDING = null, UI_LOOP_STOP = false, UI_BAR = null, UI_CHK_T = 0, UI_POLL_T = 0;
+let UI_PENDING = null, UI_LOOP_STOP = false, UI_BAR = null, UI_BAR_MSG = null, UI_BAR_BTN = null, UI_BAR_TXT = "", UI_RELOADING = false, UI_CHK_T = 0, UI_POLL_T = 0;
 const uiReloadStored = () => UI_STO.get("ui-reload", null);
 const uiReloadStore = v => UI_STO.set("ui-reload", v || null);
 if (UI_VER && uiReloadStored() === UI_VER) uiReloadStore(null);
+function uiReloadCleanUrl() {
+  try {
+    if (!location.search || !/(?:^|[?&])_ui(?:=|&|$)/.test(location.search)) return;
+    const u = new URL(location.href);
+    if (!u.searchParams.has("_ui")) return;
+    u.searchParams.delete("_ui");
+    history.replaceState?.(history.state, "", u.pathname + u.search + u.hash);
+  } catch (e) {}
+}
+if (LIVE) uiReloadCleanUrl();
 
 function uiElVisible(el) {
   return !!el && !el.hidden && !el.closest?.('[hidden],[aria-hidden="true"]');
@@ -425,34 +435,68 @@ function uiReloadBar() {
     if (UI_BAR) { UI_BAR.hidden = true; UI_BAR.style.display = "none"; }
     return;
   }
+  const msg = UI_LOOP_STOP
+    ? "页面已更新到新版本，请点击立即刷新以加载最新界面"
+    : "页面已更新到新版本，关闭弹窗或结束编辑后将自动刷新";
   if (!UI_BAR) {
     UI_BAR = document.createElement("div");
     UI_BAR.id = "ui-reload-bar";
     UI_BAR.className = "ui-reload-bar";
     UI_BAR.setAttribute("role", "status");
     UI_BAR.setAttribute("aria-live", "polite");
+    UI_BAR.innerHTML = `<span class="uir-msg">${msg}</span><button type="button" class="btn uir-btn" data-ui-reload="now">立即刷新</button>`;
+    UI_BAR_MSG = UI_BAR.querySelector?.(".uir-msg") || null;
+    UI_BAR_BTN = UI_BAR.querySelector?.("[data-ui-reload]") || null;
+    UI_BAR_TXT = msg;
+    UI_BAR.addEventListener("click", e => {
+      if (!e.target?.closest?.("[data-ui-reload]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      uiReloadDo(true);
+    });
     document.body.appendChild(UI_BAR);
+  } else if (UI_BAR_TXT !== msg) {
+    UI_BAR_TXT = msg;
+    if (UI_BAR_MSG) UI_BAR_MSG.textContent = msg;
+    else UI_BAR.innerHTML = `<span class="uir-msg">${msg}</span><button type="button" class="btn uir-btn" data-ui-reload="now">立即刷新</button>`;
   }
-  const msg = UI_LOOP_STOP
-    ? "页面已更新到新版本，请点击立即刷新以加载最新界面"
-    : "页面已更新到新版本，关闭弹窗或结束编辑后将自动刷新";
-  UI_BAR.innerHTML = `<span class="uir-msg">${msg}</span><button type="button" class="btn uir-btn" data-ui-reload="now">立即刷新</button>`;
+  if (UI_BAR_BTN && !UI_RELOADING) {
+    UI_BAR_BTN.disabled = false;
+    UI_BAR_BTN.textContent = "立即刷新";
+  }
   UI_BAR.hidden = false;
   UI_BAR.style.display = "flex";
 }
+function uiReloadGo(target, manual = false) {
+  try {
+    if (typeof location.replace === "function" && location.href && location.protocol.startsWith("http")) {
+      const u = new URL(location.href);
+      u.searchParams.set("_ui", manual ? `${target}-${Date.now().toString(36)}` : target);
+      location.replace(u.href);
+      return;
+    }
+  } catch (e) {}
+  location.reload();
+}
 function uiReloadDo(manual = false) {
   const target = UI_PENDING;
-  if (!target) return false;
+  if (!target || UI_RELOADING) return false;
   if (!manual && uiReloadStored() === target) {
     UI_LOOP_STOP = true;
     uiReloadBar();
     return false;
   }
-  if (manual) uiReloadStore(null);
-  else uiReloadStore(target);
+  UI_RELOADING = true;
+  if (manual) {
+    uiReloadStore(null);
+    if (UI_BAR_BTN) {
+      UI_BAR_BTN.disabled = true;
+      UI_BAR_BTN.textContent = "正在刷新…";
+    }
+  } else uiReloadStore(target);
   if (UI_POLL_T) { clearInterval(UI_POLL_T); UI_POLL_T = 0; }
   if (UI_CHK_T) { clearTimeout(UI_CHK_T); UI_CHK_T = 0; }
-  location.reload();
+  uiReloadGo(target, manual);
   return true;
 }
 function uiReloadTry() {
@@ -522,7 +566,7 @@ if (LIVE && ME) {
     fetch = async (...a) => { const r = await fetch0(...a); if (r.status === 401) toLogin(); else checkUiVersion(r); return r; };      // eslint-disable-line no-global-assign
   }
   document.addEventListener("click", e => {
-    if (e.target?.closest?.("[data-ui-reload]")) { e.preventDefault(); uiReloadDo(true); return; }
+    if (e.target?.closest?.("[data-ui-reload]")) { e.preventDefault(); e.stopPropagation(); uiReloadDo(true); return; }
     if (UI_PENDING) uiReloadSchedule();
   });
   for (const ev of ["focusout", "keydown", "pointerup"]) document.addEventListener(ev, () => { if (UI_PENDING) uiReloadSchedule(); });

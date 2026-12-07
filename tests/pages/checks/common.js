@@ -601,60 +601,101 @@ module.exports = function register(ctx) {
     ok(reads === 0, "顶栏内容未变化时不应重复读 offsetHeight 触发强制回流：" + reads);
   });
 
-  ta("common", "#559 前端版本指纹自动刷新：空闲刷新、操作中提示并延后刷新、防死循环与 pageshow bfcache 核对", async () => {
+  ta("common", "#559/#823 前端版本指纹自动刷新：绕缓存导航、防重绘吞点击、防死循环与 pageshow bfcache 核对", async () => {
     const mkResp = (status, ver, body = {}) => ({
       ok: status >= 200 && status < 300,
       status,
       headers: {get: k => k.toLowerCase() === "x-labmon-ui-version" ? ver : null},
       json: async () => body,
     });
+    const hookNav = C => {
+      const rec = {replaces: [], reloads: 0};
+      C.location.replace = u => { rec.replaces.push(u); C.location.href = u; };
+      C.location.reload = () => { rec.reloads++; };
+      return rec;
+    };
 
-    // 1. 页面空闲时，304 响应头版本变化立即触发 location.reload() 并写入 sessionStorage 防循环标记
-    let ver = "111111111111", reloads = 0;
+    // 1. 页面空闲时，304 响应头版本变化立即经 location.replace 带 _ui=<target> 绕缓存刷新（保留 query 与 hash），并写入 sessionStorage 防循环标记
+    let ver = "111111111111";
     const O = mkCtx(ovSrc, OV, {
-      hash: "#/", filename: "overview.js",
+      hash: "#/host/srv-a", search: "?foo=1", filename: "overview.js",
       fetch: () => Promise.resolve(mkResp(304, ver)),
     });
-    O.location.reload = () => { reloads++; };
+    const n1 = hookNav(O);
     await run(O, 'etagFetch("overview.json")');
-    ok(reloads === 0 && run(O, "UI_VER") === "111111111111", "首次响应建立版本基准，不误刷");
+    ok(n1.replaces.length === 0 && n1.reloads === 0 && run(O, "UI_VER") === "111111111111", "首次响应建立版本基准，不误刷");
     ver = "222222222222";
     await run(O, 'etagFetch("overview.json")');
-    ok(reloads === 1, "页面空闲且 304 响应头版本变化应立即 location.reload()：" + reloads);
+    ok(n1.replaces.length === 1, "页面空闲且 304 响应头版本变化应立即触发绕缓存刷新：" + JSON.stringify(n1));
+    const u1 = new URL(n1.replaces[0]);
+    ok(u1.searchParams.get("_ui") === "222222222222" && u1.searchParams.get("foo") === "1" && u1.hash === "#/host/srv-a",
+      "自动刷新 URL 应带 _ui=<target> 并保留原 query 与 hash：" + n1.replaces[0]);
     ok(run(O, "uiReloadStored()") === "222222222222", "自动刷新前应写入 sessionStorage 目标版本");
 
-    // 2. sessionStorage 防死循环：刷新回来仍是旧版且目标版本相同，不再自动 reload，显示手动提示条；点「立即刷新」强制刷新并清标记
-    let reloads2 = 0;
+    // 2. sessionStorage 防死循环：刷新回来仍是旧版且目标版本相同，不再自动刷新，显示手动提示条；重复调用 uiReloadBar 不重建按钮 DOM；点「立即刷新」强制带时间戳绕缓存刷新并清标记
     const O2 = mkCtx(ovSrc, OV, {
-      hash: "#/", filename: "overview.js",
+      hash: "#/hosts/scm", filename: "overview.js",
       fetch: () => Promise.resolve(mkResp(200, ver, OV)),
     });
-    O2.location.reload = () => { reloads2++; };
+    const n2 = hookNav(O2);
     run(O2, 'UI_VER = "111111111111"; uiReloadStore("222222222222");');
     await run(O2, 'api("overview.json")');
-    ok(reloads2 === 0, "命中同目标防循环标记不得再次自动 reload");
+    ok(n2.replaces.length === 0 && n2.reloads === 0, "命中同目标防循环标记不得再次自动刷新");
     const bar2 = run(O2, "UI_BAR");
     ok(bar2 && !bar2.hidden && bar2.innerHTML.includes("立即刷新"), "熔断后应展示温和提示条与立即刷新按钮");
-    fire(O2, "click", {closest: s => s === "[data-ui-reload]" ? {} : null});
-    ok(reloads2 === 1 && run(O2, "uiReloadStored()") === null, "点击立即刷新应清防循环标记并执行 reload");
+    // 模拟轮询再次到达：不应重设 innerHTML 销毁正在按下的按钮
+    let htmlWrites = 0;
+    const html0 = bar2.innerHTML;
+    Object.defineProperty(bar2, "innerHTML", {get: () => html0, set: () => { htmlWrites++; }, configurable: true});
+    run(O2, "uiReloadBar()");
+    ok(htmlWrites === 0, "提示条文案未变时不得覆写 UI_BAR.innerHTML 导致按钮被销毁：" + htmlWrites);
+    // 直接触发 UI_BAR 自身 click 监听，验证不冒泡且携带 _ui=<target>-<ts> 绕缓存
+    let stopped = false;
+    const btnTarget = {closest: s => s === "[data-ui-reload]" ? {} : null};
+    for (const fn of bar2.on.click || []) fn({target: btnTarget, preventDefault() {}, stopPropagation() { stopped = true; }});
+    ok(stopped === true, "点击立即刷新应 stopPropagation 避免触发全局无关点击处理");
+    ok(n2.replaces.length === 1 && run(O2, "uiReloadStored()") === null, "点击立即刷新应清防循环标记并执行绕缓存刷新");
+    const u2 = new URL(n2.replaces[0]);
+    ok(/^222222222222-[0-9a-z]+$/.test(u2.searchParams.get("_ui") || "") && u2.hash === "#/hosts/scm",
+      "手动刷新 URL 应带 _ui=<target>-<ts> 并保留 hash：" + n2.replaces[0]);
+    // 连续重复点击应防重入
+    fire(O2, "click", btnTarget);
+    ok(n2.replaces.length === 1, "刷新进行中再次点击不应重复触发导航");
+
+    // 2b. 页面初始化时自动清理地址栏中的 _ui 参数，保留其它 query 与 hash；无 location.replace 时降级回 location.reload
+    const OC = mkCtx(ovSrc, OV, {
+      hash: "#/pool", search: "?_ui=222222222222-xyz&tab=1", filename: "overview.js",
+    });
+    ok(OC.location.search === "?tab=1" && OC.location.hash === "#/pool",
+      "初始化应清理 _ui 参数并保留其余 query 与 hash：" + OC.location.href);
+    const OFB = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: () => Promise.resolve(mkResp(304, "888888888888")),
+    });
+    let fbReloads = 0;
+    OFB.location.replace = null;
+    OFB.location.reload = () => { fbReloads++; };
+    run(OFB, 'UI_VER = "111111111111";');
+    await run(OFB, 'etagFetch("overview.json")');
+    ok(fbReloads === 1, "无 location.replace 时应降级调用 location.reload()");
 
     // 3. 用户正在操作（打开弹窗 / 抽屉 / 焦点在 INPUT/TEXTAREA/SELECT/contentEditable）时不打断，展示提示条；结束操作后自动刷新
-    let reloads3 = 0, timers = [];
+    let timers = [];
     const O3 = mkCtx(ovSrc, OV, {
       hash: "#/", filename: "overview.js",
       fetch: () => Promise.resolve(mkResp(304, "333333333333")),
     });
-    O3.location.reload = () => { reloads3++; };
+    const n3 = hookNav(O3);
     O3.setTimeout = (fn) => { timers.push(fn); return timers.length; };
     run(O3, 'UI_VER = "111111111111"; POP = {k: "test", id: "h1"};');
     await run(O3, 'etagFetch("overview.json")');
-    ok(reloads3 === 0, "弹窗打开时不得打断刷新");
+    ok(n3.replaces.length === 0 && n3.reloads === 0, "弹窗打开时不得打断刷新");
     const bar3 = run(O3, "UI_BAR");
     ok(bar3 && !bar3.hidden && bar3.innerHTML.includes("关闭弹窗或结束编辑后将自动刷新"), "操作中应显示顶部温和提示条");
     // 关闭弹窗但焦点仍在 INPUT 上：仍不刷新
     O3.document.activeElement = {tagName: "INPUT", isContentEditable: false, closest: () => null};
     run(O3, "POP = null;");
-    ok(run(O3, "uiReloadBusy()") === true && run(O3, "uiReloadTry()") === false && reloads3 === 0, "焦点在 INPUT 上不得自动刷新");
+    ok(run(O3, "uiReloadBusy()") === true && run(O3, "uiReloadTry()") === false && n3.replaces.length === 0, "焦点在 INPUT 上不得自动刷新");
     // 同样覆盖 TEXTAREA、SELECT 与 contentEditable
     for (const ae of [
       {tagName: "TEXTAREA", isContentEditable: false, closest: () => null},
@@ -670,7 +711,7 @@ module.exports = function register(ctx) {
     fire(O3, "focusout", O3.document.body);
     ok(timers.length >= 1, "失焦应触发延后刷新检查");
     for (const fn of timers) fn();
-    ok(reloads3 === 1, "弹窗关闭且失焦后应自动执行 location.reload()");
+    ok(n3.replaces.length === 1, "弹窗关闭且失焦后应自动执行绕缓存刷新");
 
     // 4. 嵌在工作台 iframe 里的项目页发现新版本时，交给 window.top.uiVerSeen 统一处理
     let topSeen = null;
@@ -689,8 +730,7 @@ module.exports = function register(ctx) {
       path: "/p/proj-a/", filename: "page.js",
       fetch: (u, o) => { probeUrls.push([u, o?.method]); return Promise.resolve(mkResp(200, "555555555555")); },
     });
-    let ppReloads = 0;
-    PP.location.reload = () => { ppReloads++; };
+    const np = hookNav(PP);
     run(PP, 'UI_VER = "111111111111";');
     probeUrls.length = 0;
     for (const fn of PP.winOn.pageshow || []) fn({persisted: false});
@@ -699,16 +739,15 @@ module.exports = function register(ctx) {
     await new Promise(r => setImmediate(r));
     ok(probeUrls.length === 1 && probeUrls[0][0] === "../../api/me" && probeUrls[0][1] === "HEAD",
       "项目页 bfcache 恢复应发 HEAD ../../api/me：" + JSON.stringify(probeUrls));
-    ok(ppReloads === 1, "bfcache 恢复探测到新版本后应自动刷新");
+    ok(np.replaces.length === 1, "bfcache 恢复探测到新版本后应自动刷新");
 
     // 6. 离线 file:// 打开时不激活版本检测与刷新
-    let offReloads = 0;
     const OF = mkCtx(ovSrc, OV, {protocol: "file:", filename: "overview.js"});
-    OF.location.reload = () => { offReloads++; };
-    ok(run(OF, 'uiVerSeen("666666666666")') === false && offReloads === 0, "file:// 离线打开不应触发自动刷新");
+    const nof = hookNav(OF);
+    ok(run(OF, 'uiVerSeen("666666666666")') === false && nof.replaces.length === 0 && nof.reloads === 0, "file:// 离线打开不应触发自动刷新");
 
     // 7. 待提交防抖写入（SWB）与在途写请求（UI_WRITES）阻塞刷新；结束后自动触发刷新；收到同版本时清除待刷新与提示条
-    let reloads7 = 0, timers7 = [], resolvePost = null;
+    let timers7 = [], resolvePost = null;
     const O7 = mkCtx(ovSrc, OV, {
       hash: "#/", filename: "overview.js",
       fetch: (u, o) => {
@@ -716,11 +755,11 @@ module.exports = function register(ctx) {
         return Promise.resolve(mkResp(304, "777777777777"));
       },
     });
-    O7.location.reload = () => { reloads7++; };
+    const n7 = hookNav(O7);
     O7.setTimeout = (fn) => { timers7.push(fn); return timers7.length; };
     run(O7, 'UI_VER = "111111111111"; SWB.set("proj-a", {w: 2, base: 1, timer: 99, seq: 1, post: false, t: Date.now()});');
     await run(O7, 'etagFetch("overview.json")');
-    ok(reloads7 === 0 && run(O7, "uiReloadBusy()") === true && run(O7, "UI_PENDING") === "777777777777",
+    ok(n7.replaces.length === 0 && run(O7, "uiReloadBusy()") === true && run(O7, "UI_PENDING") === "777777777777",
       "SWB 有待提交防抖写入时不得刷新");
     // 收到与当前 UI_VER 一致的版本时应清除待刷新状态并隐藏提示条
     run(O7, 'uiVerSeen("111111111111")');
@@ -731,13 +770,13 @@ module.exports = function register(ctx) {
     const postP = run(O7, 'postJSON("sched/weight", {project: "proj-a", weight: 2})');
     ok(run(O7, "UI_WRITES") === 1 && run(O7, "uiReloadBusy()") === true, "在途写请求期间 UI_WRITES 应判忙");
     run(O7, 'uiVerSeen("777777777777")');
-    ok(reloads7 === 0 && run(O7, "UI_PENDING") === "777777777777", "在途写请求期间不得打断刷新");
+    ok(n7.replaces.length === 0 && run(O7, "UI_PENDING") === "777777777777", "在途写请求期间不得打断刷新");
     timers7 = [];
     resolvePost();
     await postP;
     ok(run(O7, "UI_WRITES") === 0 && timers7.length >= 1, "写请求完成后应归零并调度延后刷新检查");
     for (const fn of timers7) fn();
-    ok(reloads7 === 1, "写请求完成后空闲应自动执行 location.reload()");
+    ok(n7.replaces.length === 1, "写请求完成后空闲应自动执行绕缓存刷新");
   });
 
   t("common", "hostCaps(h) 为唯一前端能力读取入口且 11 类全档案快照契约完整可渲染（#690 U2 + S5 + C4）", () => {

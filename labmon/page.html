@@ -148,16 +148,17 @@ svg rect.j { cursor: pointer; }
 .kpop-val { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
 .kpop-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; overflow-wrap: anywhere; }
 .kpop-cmd { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--muted); margin-top: 3px; word-break: break-all; line-height: 1.4; }
-/* 前端版本更新待刷新温和提示条（#559，common.js 创建与控制） */
-.ui-reload-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 150; max-width: calc(100vw - 24px);
-                 display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-radius: 10px;
+/* 前端版本更新待刷新温和提示条（#559、#823，common.js 创建与控制） */
+.ui-reload-bar { position: fixed; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 200; max-width: calc(100vw - 24px);
+                 pointer-events: auto; display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-radius: 10px;
                  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
                  background: color-mix(in srgb, var(--accent) 9%, var(--card)); color: var(--fg);
                  box-shadow: 0 8px 24px rgba(15, 23, 42, .16); font-size: 12.5px; line-height: 1.4; }
 .ui-reload-bar[hidden] { display: none; }
 .ui-reload-bar .uir-msg { min-width: 0; }
-.ui-reload-bar .uir-btn { background: var(--accent); border-color: var(--accent); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 10px; min-height: 26px; white-space: nowrap; }
+.ui-reload-bar .uir-btn { background: var(--accent); border-color: var(--accent); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 10px; min-height: 26px; white-space: nowrap; cursor: pointer; }
 .ui-reload-bar .uir-btn:hover { filter: brightness(1.06); }
+.ui-reload-bar .uir-btn:disabled { opacity: .65; cursor: wait; }
 .tlkey { margin-top: 6px; }
 .tlkey-l { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 11.5px; color: var(--muted); }
 .tlkey-l > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }

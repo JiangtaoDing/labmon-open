@@ -6627,7 +6627,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                     _, hd, _ = self._req(base, path)
                     self.assertNotIn(hdr_key, hd, f"未登录不应暴露 {UI_VERSION_HEADER}: {path}")
 
-                # 2. 已登录页面 / 与 /p/<id>/：private, no-cache + X-Labmon-UI-Version + <meta name="labmon-ui-version">，且 304 同样带头
+                # 2. 已登录页面 / 与 /p/<id>/：private, no-cache + X-Labmon-UI-Version + <meta name="labmon-ui-version">，且 304 同样带头；带 _ui 参数强制 200 + no-store（#823）
                 for path in ("/", f"/p/{pid}/"):
                     st, hd, bd = self._req(base, path, cookie=sid)
                     self.assertEqual(st, 200, path)
@@ -6639,6 +6639,12 @@ class UiVersionHeader559Test(unittest.TestCase):
                     self.assertEqual(st304, 304, path)
                     self.assertEqual(b304, b"")
                     self.assertEqual(hd304.get(hdr_key), expected, f"304 响应必须带 {UI_VERSION_HEADER}: {path}")
+                    st_b, hd_b, bd_b = self._req(base, f"{path}?_ui={expected}-1", cookie=sid, headers={"If-None-Match": hd["etag"]})
+                    self.assertEqual(st_b, 200, f"带 _ui 强制刷新不得返回 304: {path}")
+                    self.assertEqual(hd_b.get("cache-control"), "no-store", path)
+                    self.assertNotIn("etag", hd_b, path)
+                    self.assertEqual(hd_b.get(hdr_key), expected, path)
+                    self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', bd_b.decode("utf-8"), path)
 
                 # 3. 已登录 JSON 轮询接口与轻量 HEAD /api/me：200 与 304 均带 X-Labmon-UI-Version
                 for path in ("/overview.json", f"/p/{pid}/snapshot.json"):
