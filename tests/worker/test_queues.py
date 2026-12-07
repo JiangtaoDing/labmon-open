@@ -590,9 +590,9 @@ class SharedClaimTest(UnitBase):
         return q
 
     def cur(self, q):
-        """current 的各行，只取 名称 PID 主机 attempt 段。"""
+        """current 的各行，只取 名称 PID 主机 attempt 段（忽略尾部可选 t<epoch>）。"""
         f = Path(q["state"], "current")
-        return [" ".join(p[:2] + p[4:]) for p in (l.split() for l in f.read_text().splitlines())] if f.exists() else []
+        return [" ".join(p[:2] + p[4:6]) for p in (l.split() for l in f.read_text().splitlines())] if f.exists() else []
 
     def tick(self, w):
         w.tick(w.registry(), True)

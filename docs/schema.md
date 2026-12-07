@@ -68,7 +68,7 @@
     "pool": false,                               // 交给算力池、还没放到哪台的（host 为 pool，#24）：没有 worker 管，alive 为 false、不报 lock_dead，waiting 写在池里等着
     "shared": null,                              // 算力池共享清单（#581）：池 id。host 为池伪主机，池内各台逐行认领；managed 是池内有消费这个池、进程在（新鲜或慢）的 worker（#614），par 是全池合计，waiting / stuck 取池内各台状态的
     "frozen_at": null,                           // 已归还且没有主机代读时：归还前最后一次采到的时刻
-    "fs_skew": null,                             // 队列状态所在盘与主机的时钟差（秒，盘快为正）；探针已据此校正各文件时间
+    "fs_skew": null,                             // 队列状态所在盘与主机的时钟差（秒，盘快为正）；探针已据此校正各文件时间（新版 queue.log 带时区偏移，跨时区容器读写不误算偏差，#843）
     "root": "/root/data1/alice/project-a/a1_r9", "queue": "jobs/r9_a6000w.txt",   // 队列目录与清单（配置写的或登记的；自动发现的取发现到的）：页面按它认 worker 的等待、队列结束事件
     "overrun": false,                            // 当前任务已超估时（eta_ts 因而偏早）
     "total": 22, "done": 8, "failed": 0, "unfinished": 14,
@@ -224,7 +224,7 @@
   `{host, label, state active|pool|returned|unlisted（在用、共有算力池（host 为 pool 或 pool:<id>，#24、#212：共享队列 `shared/` 的登记带 `shared: "<池id>"`，同盘域的带 `shared: "domain"`）、主机清单里已归还、主机清单里已没有）, returned 归还时刻（epoch 秒，没有为 null）, home 所在 worker_home, standalone 是否独立主机（#114；前端 regTo / adoptSrc 据此禁止跨独立机搬登记）, t 读到的时刻（在用的是那份状态的 t）,
   stale 这一轮没读到、沿用上一轮的, queues [{root, jobs, project, stop, gpus}] 或 null（在用主机这轮既没状态、也没读到文件，上一轮也没有）}`；
   在用主机那项另带 `pool`（`platform_pool`）与 `prev`（上一台：同一个池里最近归还的自用主机的 id，`fleetboot.last_mine`，没有为 null；接上卡排序用，#95）；
-  在用主机的 `queues` 取状态里的，另带 `empty`、`sleeping` 与 `added_t`（登记时刻，epoch 秒，那台容器的时钟）；其余取登记文件，另带 `added`（登记时刻的文字，那台容器的时钟）、`added_t`（登记文件的修改时刻，epoch 秒，共享盘服务器的时钟；读不到为 null）与 `key`（登记键，文件名去掉 `.json`）。在用的在前（照主机清单顺序），再是算力池、已归还的（归还晚的在前）、主机清单里没有的。
+  在用主机的 `queues` 取状态里的，另带 `empty`、`sleeping` 与 `added_t`（登记时刻，epoch 秒，优先取 `reg.json` 写下的 `added_t`，旧文件回退解析 `added`）；其余取登记文件，另带 `added`（登记时刻的文字，保持旧版兼容）、`added_t`（优先取 `reg.json` 里的整型 epoch `added_t`，旧文件回退登记文件的修改时刻 epoch 秒；读不到为 null）与 `key`（登记键，文件名去掉 `.json`）。在用的在前（照主机清单顺序），再是算力池、已归还的（归还晚的在前）、主机清单里没有的。
 - `projects[]` 是各项目看板的摘要（`serve.Overview.proj_info` 给什么带什么，只去掉写 `eta.json` 用的 `running`）：`id`、`title`、`alerts`、`alert_msgs`、`generated`、`no_work_since`、`markers`、`quiet`（项目快照的，见上）、`groups`（计划项的进度：`[{id, label, color, auto 自动归出来的, total, done, failed, running, queued}]`，取项目快照的）、`ungrouped`（没归进任何组的任务数，占位任务不算）；`lanes[]` 是 `{host, root, queue, label, unfinished, run 在跑几个, returned}`（项目探针没读到的车道 `unfinished`、`run` 为 null）；
   `cfg` 是项目配置的摘要（`serve.Overview.cfg_info`）：`{path 看板上的配置（登记目录里的 monitor.toml）, out_dir 输出目录（登记目录的 out/）, title, interval, interval_fixed（服务启动参数定了采集间隔）, refresh, hide_done_hours, groups [{id, label, color}], auto_groups,
   markers [{date 原文, label, ts load 解析好的时刻（页面按它填日期框）}], alerts {gpu_idle_util, gpu_idle_min, stale_min, log_silent_min}, spec, stale}`（管理抽屉的「项目配置」节按它画控件，#122、#133）；

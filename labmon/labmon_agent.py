@@ -949,10 +949,12 @@ class LabmonAgent:
                 with open(fp, "r", encoding="utf-8") as fh:
                     d = json.loads(fh.read())
                 if isinstance(d, dict):
+                    reg_at = d.get("added_t")
+                    added_t = int(reg_at) if isinstance(reg_at, (int, float)) and not isinstance(reg_at, bool) else int(st.st_mtime)
                     out.append({
                         "root": d.get("root"), "jobs": d.get("jobs"), "project": d.get("project"),
                         "stop": d.get("stop"), "gpus": d.get("gpus"), "pool": d.get("pool"),
-                        "added": d.get("added"), "added_t": int(st.st_mtime),
+                        "added": d.get("added"), "added_t": added_t,
                         "key": fn[:-5],
                     })
             except (OSError, ValueError):

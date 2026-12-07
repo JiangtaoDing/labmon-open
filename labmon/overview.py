@@ -200,8 +200,10 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         if strict and not (isinstance(reg, dict) and isinstance(reg.get("project"), str)):
             raise ValueError("登记归属未核实")
         if isinstance(reg, dict):
+            reg_at = reg.get("added_t")
+            added_t = int(reg_at) if isinstance(reg_at, (int, float)) and not isinstance(reg_at, bool) else (int(mt) if mt.isdigit() else None)
             regs.append({**{k: reg.get(k) for k in REG_KEYS}, **({"shared": source_of(sh)} if sh else {}),
-                         "added": reg.get("added"), "added_t": int(mt) if mt.isdigit() else None,
+                         "added": reg.get("added"), "added_t": added_t,
                          "key": f[:-5] if f.endswith(".json") else f})
     return out
 

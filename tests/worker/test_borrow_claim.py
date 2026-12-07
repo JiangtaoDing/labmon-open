@@ -53,7 +53,7 @@ class BorrowClaimTest(UnitBase):
 
     def cur(self, q):
         f = Path(q["state"], "current")
-        return sorted(l.split()[0] + " " + " ".join(l.split()[4:]) for l in f.read_text().splitlines()) if f.exists() else []
+        return sorted(l.split()[0] + " " + " ".join(l.split()[4:6]) for l in f.read_text().splitlines()) if f.exists() else []
 
     def wait_exit(self, w, name):
         """等 w 上在跑的 name 进程退出（满载机器上 true 也要几百毫秒）。"""

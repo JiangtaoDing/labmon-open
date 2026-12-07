@@ -11,6 +11,7 @@
 返回的原始数据由本机 collect.py 里同名类型的解析函数转成统一的任务结构。
 """
 import base64
+import datetime
 import glob
 import json
 import os
@@ -28,7 +29,73 @@ def _hostname():
     return socket.gethostname()
 
 
-OUT = {"t": time.time(), "host": _hostname(), "errors": []}
+_TS_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::(\d\d))?(?:\.(\d+))?(?:([Zz])|([+-])(\d\d):?(\d\d))?$")
+_QLOG_TS_RE = re.compile(r"(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[Zz]|[+-]\d\d:?\d\d)?) ")
+_NAIVE_QLOG_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)([ T])(\d\d):(\d\d):(\d\d)( )")
+_EPOCH_TOK_RE = re.compile(r"^t(\d{9,12})$")
+
+
+def _local_tz_offset(t=None):
+    """本机当前 UTC 偏移秒数（带符号，如 UTC-5 为 -18000、UTC+8 为 28800；探针不 import 本包，与 worker.pure.local_tz_offset 同口径）。"""
+    ts = time.time() if t is None else float(t)
+    dt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).astimezone()
+    off = dt.utcoffset()
+    return int(round(off.total_seconds())) if off is not None else 0
+
+
+def _fmt_offset(sec):
+    sign = "+" if sec >= 0 else "-"
+    hh, rem = divmod(abs(sec), 3600)
+    return "%s%02d:%02d" % (sign, hh, rem // 60)
+
+
+def _attach_local_tz(line):
+    """给旧版无时区偏移的 queue.log 行补上该历史时刻对应的本机时区偏移（按发生日期套用本地夏令时规则，#843）；
+    已带明确偏移（Z/±HH:MM/±HHMM）或非时间戳行原样返回。"""
+    m = _NAIVE_QLOG_RE.match(line)
+    if not m:
+        return line
+    y, mo, d, sep, hh, mm, ss, sp = m.groups()
+    try:
+        dt = datetime.datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss)).astimezone()
+        off = dt.utcoffset()
+        if off is None:
+            return line
+        sec = int(round(off.total_seconds()))
+    except (ValueError, OverflowError, OSError):
+        return line
+    return "%s-%s-%s%s%s:%s:%s%s%s%s" % (y, mo, d, sep, hh, mm, ss, _fmt_offset(sec), sp, line[m.end():])
+
+
+def _parse_epoch_tok(tok):
+    """解析 current 行尾部的 `t<整型秒>` → float epoch 秒；不匹配返回 None。"""
+    m = _EPOCH_TOK_RE.match(tok or "")
+    return float(int(m.group(1))) if m else None
+
+
+def _parse_ts(s):
+    """解析 queue.log / current 中的时间戳（兼容带时区偏移 ISO 8601 与旧版 naive 本机时间）为 epoch 秒；认不出返回 None。"""
+    m = _TS_RE.match((s or "").strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss, frac, z, sign, oh, om = m.groups()
+    us = int(frac[:6].ljust(6, "0")) if frac else 0
+    tz = None
+    if z:
+        tz = datetime.timezone.utc
+    elif sign:
+        off_h, off_m = int(oh), int(om)
+        if off_h > 23 or off_m > 59:
+            return None
+        off_s = off_h * 3600 + off_m * 60
+        tz = datetime.timezone(datetime.timedelta(seconds=-off_s if sign == "-" else off_s))
+    try:
+        return datetime.datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0), us, tzinfo=tz).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+OUT = {"t": time.time(), "tz_offset": _local_tz_offset(), "host": _hostname(), "errors": []}
 START_RE = re.compile(r"===== .* 开始（")   # 任务日志里每次开跑的分隔行（worker 的 START_RE，同一条；本文件不 import worker）
 
 
@@ -258,17 +325,20 @@ def _ps_alive(pid):
 
 
 def _fs_skew(qlog):
-    """队列状态所在盘与本机的时钟差（秒，正数表示盘的时间偏快）。queue.log 每行开头是本机 `date` 写的时间，
-    文件修改时间却是盘（NFS 服务器）的时间，两者都对应最后一次追加，相减即偏差。差不到 5 秒当作没有。"""
+    """队列状态所在盘与本机的时钟差（秒，正数表示盘的时间偏快）。queue.log 每行开头是 worker 写的时间
+    （新版带明确时区偏移，旧版为本机时间），文件修改时间却是盘（NFS 服务器）的时间，两者都对应最后一次追加，相减即偏差。差不到 5 秒当作没有。"""
     try:
         mt = os.path.getmtime(qlog)
     except OSError:
         return 0.0
     tail = [l for l in _tail(qlog, 4000).splitlines() if l.strip()]
-    m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ", tail[-1]) if tail else None
+    m = _QLOG_TS_RE.match(tail[-1]) if tail else None
     if not m:
         return 0.0
-    sk = mt - time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))    # 探针整个文件送到服务器上跑，用不了 config.parse_time
+    t_log = _parse_ts(m.group(1))
+    if t_log is None:
+        return 0.0
+    sk = mt - t_log
     return sk if 5 < abs(sk) < 86400 else 0.0
 
 
@@ -342,8 +412,16 @@ def queue_gpu_queue(q):
         p = cl.split()
         if not p:
             continue
+        t0 = None
+        for tok in p[5:]:
+            ep = _parse_epoch_tok(tok)
+            if ep is not None:
+                t0 = ep
+                break
+        if t0 is None and len(p) >= 4:
+            t0 = _parse_ts(" ".join(p[2:4]))
         c = {"name": p[0], "pid": int(p[1]) if len(p) > 1 and p[1].isdigit() else None,
-             "t0": time.mktime(time.strptime(" ".join(p[2:4]), "%Y-%m-%d %H:%M:%S")) if len(p) >= 4 else None}   # 服务器本地时刻 → epoch
+             "t0": t0}   # 优先尾部 t<epoch>，兼容带时区偏移 ISO 与旧版 naive 本机时刻 → epoch
         who = p[4] if len(p) > 4 else None       # 放行的主机（worker 11-10 起写，#88）
         # 别的主机放行的（清单刚搬到这台、那台还在跑，#95）：PID 属于那台容器，这里查不了；照 worker 的 run_elsewhere 按在跑算，进度照样从共享盘的日志读
         away = bool(who and q.get("me") and who != q["me"])
@@ -394,7 +472,8 @@ def queue_gpu_queue(q):
                     out["jobs_sig"] = jsig       # 仅在正文与 .env 均成功读取且读前后签名一致时输出 jobs_sig
             except OSError:
                 pass
-    out["log_tail"] = (read(os.path.join(state, "queue.log"), "") or "").splitlines()[-400:]
+    raw_lines = (read(os.path.join(state, "queue.log"), "") or "").splitlines()[-400:]
+    out["log_tail"] = [_attach_local_tz(l) for l in raw_lines]
     return out
 
 
@@ -481,6 +560,8 @@ def main():
         except Exception:  # noqa: BLE001
             pass
     spec = json.loads(base64.b64decode(sys.argv[1]).decode()) if len(sys.argv) > 1 else {}
+    OUT["t"] = time.time()
+    OUT["tz_offset"] = _local_tz_offset(OUT["t"])
     OUT["gpu"], OUT["gpu_procs"] = gpus()
     OUT["cgroup"] = cgroup()
     la = read("/proc/loadavg", "")

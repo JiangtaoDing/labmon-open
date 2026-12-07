@@ -24,8 +24,12 @@ from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     PAR_RE,
     POOL,
     STALE_S as STATUS_STALE_S,
+    fmt_tz_time,
     is_hold,
+    local_tz_offset,
     overrun_left,
+    parse_iso_time,
+    parse_tz_offset,
 )
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -416,6 +420,11 @@ GPAR_TRANSIENT_S = 600   # 推演里瞬态限流（如 CFS 限流）收窄并行
 
 def now_str(t=None):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
+def now_tz(t=None):
+    """带明确时区偏移的当前时刻文字（YYYY-MM-DD HH:MM:SS±HH:MM，#843）：经 common.time.time() 取当前时刻，兼容测试时钟打桩。"""
+    return _P.fmt_tz_time(time.time() if t is None else t)
 
 
 def read(p, default=None, strict=False):

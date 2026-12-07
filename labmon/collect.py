@@ -77,6 +77,15 @@ def probe_spec(cfg: dict, host: dict) -> dict:
             "host": host["id"]}                  # current 里放行的主机不是这台时探针不查 PID（清单刚搬来、那台还在跑，#95）
 
 
+def _reg_rank_ts(q: dict) -> float:
+    """登记条目的可比时刻（epoch 秒，#843）：优先取 added_t，缺失时解析 added（兼容带时区偏移与旧版 naive），无有效时刻为 0。"""
+    at = q.get("added_t")
+    if isinstance(at, (int, float)) and not isinstance(at, bool):
+        return float(at)
+    ts = parse_time(q.get("added"))
+    return float(ts) if ts is not None else 0.0
+
+
 def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | frozenset = frozenset()) -> tuple[list[dict], dict]:
     """项目的车道从哪来（#94）：monitor.toml 的 [[queues]] 加上本项目在各主机上的 worker 登记（全局快照的 regs，overview._regs 读的），返回 (队列, 新的 mem)。
     同一条清单（目录 + 清单）以登记为准：主机取登记所在的那台，id 与 label 沿用 monitor.toml 的；只在登记里有的成为新车道，
@@ -97,9 +106,9 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
         for q in x["queues"]:
             if q.get("project") != cfg["id"] or not q.get("root") or not q.get("jobs"):
                 continue
-            # 新旧：在用主机的取状态里的 added_t（epoch 秒），已归还的取登记文件里的 added 文字；先比在不在用，两种不会互相比
+            # 新旧：先比在不在用，同档内按 epoch 数值（优先 added_t，回退解析 added）比较，避免跨时区字符串字典序错排（#843）
             act = x.get("state") == "active"
-            k, rank = list_path(q["root"], q["jobs"]), (True, q.get("added_t") or 0) if act else (False, q.get("added") or "")
+            k, rank = list_path(q["root"], q["jobs"]), (act, _reg_rank_ts(q))
             if k not in found or rank > found[k][0]:
                 found[k] = (rank, x["host"], x.get("state"), q, x.get("home"))
     new = {}
@@ -220,13 +229,18 @@ def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
 
 
 # ---------------- 队列解析（每种类型一个函数）----------------
-def _parse_queue_log(lines: list[str]) -> dict:
+_QLOG_LINE_RE = re.compile(r"(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[Zz]|[+-]\d\d:?\d\d)?) (开始|完成|失败) (\S+?)(?:（|\s|$)")
+
+
+def _parse_queue_log(lines: list[str], tz_offset: int | float | None = None) -> dict:
     jobs: dict = {}
     for l in lines:
-        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (开始|完成|失败) (\S+?)(?:（|\s|$)", l)
+        m = _QLOG_LINE_RE.match(l)
         if not m:
             continue
-        t = parse_time(m.group(1))
+        t = parse_time(m.group(1), tz_offset=tz_offset)
+        if t is None:
+            continue
         j = jobs.setdefault(m.group(3), {})
         if m.group(2) == "开始":
             j.update(start=t, end=None, rc=None)
@@ -249,8 +263,9 @@ def _cmd_deps(deps: list[str], deps_any: list[str], pid: str) -> list[list[str]]
     return out
 
 
-def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
-    log = _parse_queue_log(raw.get("log_tail", []))
+def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None) -> tuple[dict, list[dict]]:
+    eff_tz = tz_offset if tz_offset is not None else raw.get("tz_offset")
+    log = _parse_queue_log(raw.get("log_tail", []), tz_offset=eff_tz)
     marks = raw.get("marks", {})
     curs = {c["name"]: c for c in raw.get("current") or [] if c.get("alive")}   # 在跑的（并行清单有几个，#147）
     wk = raw.get("worker") or {}
@@ -277,7 +292,8 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             cur = curs[name]
             row["status"] = "running"
             row["where"] = cur.get("host")               # current 里放行的主机（#95），_lane 定画到哪台
-            row["start_ts"] = lj.get("start") or cur.get("t0") or t
+            # 运行中任务优先采用探针远端算好的可靠 epoch cur["t0"]，避免旧版 naive log_tail 跨时区错偏覆盖（#843）
+            row["start_ts"] = cur.get("t0") or lj.get("start") or t
             m = re.search(r"(\d+)/(\d+)", cur.get("progress_line") or "")
             if m and int(m.group(2)) > 0:
                 row["progress"] = [int(m.group(1)), int(m.group(2))]
@@ -306,7 +322,7 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
     return lane, jobs
 
 
-def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
+def parse_ephemeral_queue(raw: dict, t: float, *, tz_offset: int | float | None = None) -> tuple[dict, list[dict]]:
     """解析推模式临时主机上报的任务列表（ephemeral.as_probe，#213、#576、#740）。"""
     online = bool(raw.get("online"))
     phase = raw.get("phase") if online else None
@@ -1324,7 +1340,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         raw = dict(raw, lock_alive=False, worker=None, current=[dict(c, alive=False) for c in raw.get("current") or []])
     if q["discover"] and raw.get("discovered"):
         lane.update(root=raw["discovered"].get("root"), queue=raw["discovered"].get("jobs"))
-    info, jobs = QUEUE_PARSERS[q["type"]](raw, t)
+    tz_off = (hp or {}).get("tz_offset")
+    raw_in = dict(raw, tz_offset=tz_off) if (tz_off is not None and raw.get("tz_offset") is None) else raw
+    info, jobs = QUEUE_PARSERS[q["type"]](raw_in, t)
     if raw.get("fs_skew"):
         info["fs_skew"] = raw["fs_skew"]
     lane.update(info)

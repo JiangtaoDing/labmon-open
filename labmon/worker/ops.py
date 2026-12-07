@@ -181,7 +181,8 @@ def _read_claims(st_dir, strict=False):
                 for line in fh.read().splitlines():
                     p = line.split()
                     if p:
-                        claims[p[0]] = (p[4] if len(p) > 4 else "", p[5] if len(p) > 5 else "")
+                        att_tok = p[5] if (len(p) > 5 and _P.parse_attempt(p[5]) is not None) else ""
+                        claims[p[0]] = (p[4] if len(p) > 4 else "", att_tok)
         except OSError as e:
             _soft(e, strict)
     try:

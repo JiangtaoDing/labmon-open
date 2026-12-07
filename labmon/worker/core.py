@@ -202,7 +202,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def qlog(self, q, msg):
         with open(os.path.join(q["state"], "queue.log"), "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (_C.now_str(), msg))
+            f.write("%s %s\n" % (_C.now_tz(), msg))
 
     def event(self, kind, msg, **kw):
         """写 worker.log，同时记一条结构化事件（工作台的“最近事件”）。"""

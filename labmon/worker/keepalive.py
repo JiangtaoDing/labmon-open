@@ -1,5 +1,4 @@
 """worker 保活停启、看门狗（watchdogs / freeze / thaw）与借来主机（guest）逻辑。"""
-import datetime
 import glob
 import json
 import os
@@ -9,14 +8,12 @@ import subprocess
 
 from . import common as _C
 from . import measure as _M
+from . import pure as _P
 from .pure import script_arg
 
 def ka_log_time(ts):
-    """ka.sh 日志行开头的时刻（date -Iseconds，带时区）换成 epoch 秒；不带时区的按本机时区；认不出为 None。"""
-    try:
-        return datetime.datetime.fromisoformat(ts).timestamp()
-    except ValueError:
-        return None
+    """ka.sh 日志行开头的时刻（date -Iseconds，带时区）换成 epoch 秒；不带时区的按本机时区；认不出为 None（复用 worker.pure.parse_iso_time）。"""
+    return _P.parse_iso_time(ts)
 
 
 # ---- 保活看门狗：会把 worker 停掉的 GPU 保活又拉起来的进程（借来的主机上暂停，还卡时恢复）----
