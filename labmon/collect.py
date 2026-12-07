@@ -1213,6 +1213,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
         if k not in work["running"]:
@@ -1227,7 +1228,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
     prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
     snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
-    snap["attempts"] = _attempts(snap, cfg["id"], t)
+    eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
+    snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
     return work["ratios"], quiet
 
@@ -2355,7 +2357,77 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
     return {"util": round(acc / w, 1), "card_s": round(w), "n": n} if w else None
 
 
-def _attempts(snap: dict, pid: str, t: float) -> list[dict]:
+def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> None:
+    """按 host_id 从 SQLite usage 表回填 hide_done_hours 窗口内临时主机的历史 done 任务（#816）：
+    同名 host_id 换新 instance_id 时 rec['jobs']（推模式）或容器本地盘（临时 Agent 模式）会重置，
+    回填历史 done 任务进入 D.jobs 并按 (id, start_ts) 去重合并，使 GPU 曲线、D.jobs、attempts 与 laneGaps 按 host_id 完全对齐。"""
+    eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
+    lanes_by_host: dict[str, list[dict]] = {}
+    for ln in snap["lanes"]:
+        if ln.get("missing") or ln.get("pool"):
+            continue
+        hid = ln.get("host")
+        if hid and (ln.get("type") == "ephemeral" or hid in eph_hids):
+            lanes_by_host.setdefault(hid, []).append(ln)
+    if not lanes_by_host:
+        return
+    hide_s = float(cfg.get("hide_done_hours") or 24) * 3600.0
+    rows = DB.query_usage(hosts=list(lanes_by_host), project=cfg["id"], since_t=t - hide_s, st_in=("done",))
+    if not rows:
+        return
+    lane_meta = {ln["id"]: (hid, str(ln.get("root") or ""), str(ln.get("queue") or "")) for hid, lns in lanes_by_host.items() for ln in lns}
+    exist_starts: dict[tuple[str, str, str, str], list[float]] = {}
+    for j in snap["jobs"]:
+        meta = lane_meta.get(j.get("lane"))
+        if not meta or not j.get("id"):
+            continue
+        s_val = j.get("start_ts")
+        if s_val is not None:
+            hid, l_root, l_queue = meta
+            exist_starts.setdefault((hid, l_root, l_queue, str(j["id"])), []).append(float(s_val))
+    for hid, r in rows:
+        h_lanes = lanes_by_host.get(hid)
+        if not h_lanes:
+            continue
+        jid = str(r.get("n") or "").strip()
+        s_raw, t_raw = r.get("s"), r.get("t")
+        if not jid or s_raw is None or t_raw is None:
+            continue
+        s0, e1 = float(s_raw), float(t_raw)
+        if e1 < s0:
+            s0 = e1
+        r_root, r_queue = str(r.get("root") or ""), str(r.get("queue") or "")
+        prev_starts = exist_starts.setdefault((hid, r_root, r_queue, jid), [])
+        if any(abs(ps - s0) <= 5.0 for ps in prev_starts):
+            continue
+        prev_starts.append(s0)
+        target_ln = next(
+            (ln for ln in h_lanes if ln.get("root") == r.get("root") and ln.get("queue") == r.get("queue")),
+            h_lanes[0],
+        )
+        hold = is_hold(jid)
+        job_row: dict = {
+            "id": jid,
+            "lane": target_ln["id"],
+            "status": "done",
+            "est_min": r.get("est_min"),
+            "start_ts": s0,
+            "end_ts": e1,
+            "actual_min": round(max(0.0, e1 - s0) / 60.0, 2),
+            "hold": hold,
+            "group": None if hold else _group_of(jid, cfg["groups"], cfg["auto_groups"]),
+            "last_line": None,
+            "log_mtime": None,
+            "from_usage": True,
+        }
+        if r.get("ngpu") == 0:
+            job_row["no_gpu"] = True
+        snap["jobs"].append(job_row)
+        target_ln["total"] = int(target_ln.get("total") or 0) + 1
+        target_ln["done"] = int(target_ln.get("done") or 0) + 1
+
+
+def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = None) -> list[dict]:
     """失败的尝试（任务后来重跑成功也留着）：时间线画成细红条，解释那段时间车道上发生了什么。
     经 SQLite usage 复合索引查询本项目用量记录（存 30 天），按主机、目录、清单对到本项目的车道。
     交回算力池的车道（#99）：车道主机是 pool，跑过的行记在实际跑的那几台下，各台都看；失败的尝试带上那台（host），
@@ -2369,13 +2441,30 @@ def _attempts(snap: dict, pid: str, t: float) -> list[dict]:
     rows_by_host: dict[str, list[dict]] = {}
     for h, r in all_rows:
         rows_by_host.setdefault(h, []).append(r)
+    eph_set = (
+        set(eph_hids or ())
+        | {h["id"] for h in snap.get("hosts") or [] if h.get("id") and caps_of_entry(h).source == "ephemeral"}
+        | {ln["host"] for ln in root_lanes if ln.get("host") and ln.get("type") == "ephemeral"}
+    )
+    lanes_by_host: dict[str, list[dict]] = {}
+    for ln in root_lanes:
+        if not ln.get("pool") and ln.get("host"):
+            lanes_by_host.setdefault(ln["host"], []).append(ln)
     out, last = [], {}
     for ln in root_lanes:
         if ln.get("pool"):
             mine = [(h, r) for h, r in all_rows if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         else:
             lh = ln["host"]
-            mine = [(lh, r) for r in rows_by_host.get(lh) or () if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
+            h_lanes = lanes_by_host.get(lh) or []
+            if lh in eph_set and h_lanes and ln is h_lanes[0]:
+                # 临时主机按 host_id 兜底：未命中本机其他车道 (root, queue) 的历史失败行归入首条临时车道，与 done 回填对齐（#816）
+                other_rqs = {(ol.get("root"), ol.get("queue")) for ol in h_lanes[1:]}
+                mine = [(lh, r) for r in rows_by_host.get(lh) or ()
+                        if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])
+                        or (r.get("root"), r.get("queue")) not in other_rqs]
+            else:
+                mine = [(lh, r) for r in rows_by_host.get(lh) or () if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         out += [{"name": r["n"], "lane": ln["id"], "t0": r["s"], "t1": r["t"], **({"host": h} if ln.get("pool") else {})}
                 for h, r in mine if r.get("st") == "failed" and r["t"] >= t - KEEP_LONG_S]
         if ln.get("pool"):

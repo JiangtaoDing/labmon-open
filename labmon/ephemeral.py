@@ -1136,6 +1136,9 @@ def register_agent(
         "kind": "host_up",
         "host": hid,
         "project": pid,
+        "ephemeral": True,
+        "instance_id": iid,
+        "same_inst": same_inst,
         "msg": f"临时 Agent 主机 {label}（{iid}）已注册接入统一 worker",
     }], t)
     resp = {
@@ -1449,6 +1452,18 @@ def sync_agent_state(
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
+            if old_state == "online" and released and not lost_jobs:
+                label = str(rec.get("label") or hid)
+                iid = str(rec.get("instance_id") or "")
+                close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
+                log_events([{
+                    "kind": "ephemeral_closed",
+                    "host": hid,
+                    "project": pid,
+                    "ephemeral": True,
+                    "instance_id": iid,
+                    "msg": f"临时 Agent 主机 {label}（{iid}）已释放关机{close_tail}",
+                }], float(down_at))
         if recovered_from_down:
             label = str(rec.get("label") or hid)
             iid = str(rec.get("instance_id") or "")
@@ -1456,6 +1471,9 @@ def sync_agent_state(
                 "kind": "host_up",
                 "host": hid,
                 "project": pid,
+                "ephemeral": True,
+                "instance_id": iid,
+                "same_inst": True,
                 "msg": f"临时 Agent 主机 {label}（{iid}）已恢复同步上线",
             }], t)
         return {
@@ -1552,6 +1570,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                     names = "、".join(x["id"] for x in lost)
                     log_events([{
                         "kind": "host_down", "host": hid, "project": rec["project"],
+                        "ephemeral": True, "instance_id": rec.get("instance_id"),
                         "msg": f"临时主机 {rec.get('label') or hid} 心跳超时离线，中断任务：{names}",
                     }], t)
                 elif was_handover:
@@ -1795,7 +1814,11 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         if came_up:
             wake = True
             up_msg = f"临时主机 {label}（{iid}）恢复心跳" if same_inst else f"临时主机 {label}（{iid}）新实例上线"
-            log_events([{"kind": "host_up", "host": hid, "project": pid, "msg": up_msg}], t)
+            log_events([{
+                "kind": "host_up", "host": hid, "project": pid,
+                "ephemeral": True, "instance_id": iid, "same_inst": same_inst,
+                "msg": up_msg,
+            }], t)
 
         down_at = None
         down_reason = None
@@ -1875,6 +1898,13 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
+            if old is not None and old.get("state") == "online" and same_inst and released and not lost_jobs:
+                close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
+                log_events([{
+                    "kind": "ephemeral_closed", "host": hid, "project": pid,
+                    "ephemeral": True, "instance_id": iid,
+                    "msg": f"临时主机 {label}（{iid}）已释放关机{close_tail}",
+                }], float(down_at))
         # merge_jobs 保留的历史终态（本轮没上报、状态也没变）已在 usage 表里：不再每轮整批交给 _keep_usage 开写事务（#578 适配 #625）
         _record_usage(rec, [j for j in jobs if j["id"] in incoming_ids or (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]],
                       t, replace=bool(settled_to_drop))

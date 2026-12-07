@@ -290,7 +290,9 @@ def _job_state_core(
             "st": "queued", "host": ln.get("host"), "t1": None, "eta": j.get("eta_ts"),
             "job": j, "lane": ln, "row": None, "blocked_why": None, "returned": bool(ln.get("returned")),
         }
-    ends = [j for j in js if j["status"] in ("done", "failed")]
+    # 排除从 usage 表回填仅供时间线展示的临时主机历史 done 行（from_usage，#816），
+    # 避免旧实例成功记录抢先覆盖后续实例重跑失败的最新 usage 终态（交由下方 rows 按最新时刻判定）
+    ends = [j for j in js if j["status"] in ("done", "failed") and not j.get("from_usage")]
     if ends:
         j = max(ends, key=lambda x: x.get("end_ts") or 0)
         ln = lanes.get(j["lane"], {"id": j["lane"]})

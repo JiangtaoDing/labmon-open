@@ -41,6 +41,7 @@ EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改�
 EVENT_KINDS = {
     "report": ("问题报告", "mute", "report"),
     "host_down": ("掉线", "bad", "link"), "host_up": ("恢复", "ok", "link"), "container_new": ("新容器", "warn", "link"),
+    "ephemeral_closed": ("已关机", "mute", "link"),
     "fleet_down": ("掉线", "bad", "link"), "fleet_up": ("恢复", "ok", "link"), "fleet_unknown": ("未识别", "warn", "link"),
     "missing": ("缺文件", "bad", "link"), "lan": ("内网", "mute", "link"),
     "op_start": ("开始", "mute", "op"), "op_done": ("完成", "ok", "op"), "op_fail": ("停下", "bad", "op"), "login": ("登录", "mute", "op"),
@@ -483,13 +484,14 @@ def cat_of(kind: str | None) -> str:
     return EVENT_KINDS.get(kind, ("", "", "queue"))[2]
 
 
-_CARRY_KINDS = frozenset({"host_down", "host_up", "override", "borrow_return", "borrow"})
+_CARRY_KINDS = frozenset({"host_down", "host_up", "ephemeral_closed", "override", "borrow_return", "borrow"})
 
 
 def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
-    """从 [carry_since, since) 的状态事件中提取到 since 时刻仍未闭合/未过期的区间起点（#509），
-    确保按小窗口拉取 events.json 时 hostBands() 仍能正确绘制跨窗口的掉线、暂停、drain、约定归还与租期截止区间。"""
+    """从 [carry_since, since) 的状态事件中提取到 since 时刻仍未闭合/未过期的区间起点（#509、#816），
+    确保按小窗口拉取 events.json 时 hostBands() 仍能正确绘制跨窗口的掉线、临时主机关机空窗、暂停、drain、约定归还与租期截止区间。"""
     down: dict | None = None
+    closed: dict | None = None
     open_ovr: dict[tuple[str, str, bool], dict] = {}
     ret_asks: list[dict] = []
     for e in sorted(pre_events, key=lambda x: x["t"]):
@@ -497,8 +499,13 @@ def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
         if kind == "host_down":
             if down is None:
                 down = e
+            closed = None
+        elif kind == "ephemeral_closed":
+            closed = e
+            down = None
         elif kind == "host_up":
             down = None
+            closed = None
         elif kind == "borrow_return":
             for k in [k for k in open_ovr if not k[2]]:
                 del open_ovr[k]
@@ -520,6 +527,8 @@ def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
     out: list[dict] = []
     if down is not None:
         out.append(down)
+    if closed is not None:
+        out.append(closed)
     drains = [e for (okind, _, _), e in open_ovr.items() if okind == "drain"]
     for e in open_ovr.values():
         out.append(e)

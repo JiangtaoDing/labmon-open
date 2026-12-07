@@ -255,6 +255,22 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.assertEqual([e["msg"] for e in got["h1"]], ["持续 drain", "全局暂停 p1", "窗口内改配置"])
         self.assertEqual([e["msg"] for e in got["h2"]], ["h2 持续掉线", "全局暂停 p1"])
 
+    def test_carry_open_events_includes_ephemeral_closed(self):
+        """#816：跨窗口拉取 events.json 时，窗口前未闭合的 ephemeral_closed 应被带入窗口，已被 host_up 闭合的不带入。"""
+        now = 1700000000
+        since = now - 3600
+        carry_since = now - 7 * 86400
+        ev_file = ST.state_dir() / "events.jsonl"
+        _write_jsonl(ev_file, [
+            {"t": now - 10800, "kind": "ephemeral_closed", "host": "colab-1", "project": "p1", "ephemeral": True, "instance_id": "i1", "msg": "colab-1 已释放关机"},
+            {"t": now - 10800, "kind": "ephemeral_closed", "host": "colab-2", "project": "p1", "ephemeral": True, "instance_id": "i2", "msg": "colab-2 已释放关机"},
+            {"t": now - 7200, "kind": "host_up", "host": "colab-2", "project": "p1", "ephemeral": True, "instance_id": "i3", "same_inst": False, "msg": "colab-2 新实例上线"},
+            {"t": now - 1200, "kind": "host_up", "host": "colab-1", "project": "p1", "ephemeral": True, "instance_id": "i4", "same_inst": False, "msg": "colab-1 新实例上线"},
+        ])
+        got = RC.project_host_events("p1", ["colab-1", "colab-2"], since, carry_since=carry_since)
+        self.assertEqual([e["kind"] for e in got["colab-1"]], ["ephemeral_closed", "host_up"])
+        self.assertEqual([e["kind"] for e in got["colab-2"]], [])
+
     def test_project_host_events_equivalence_and_skips_unrelated_hostlogs(self):
         """project_host_events 与旧 N+1 逻辑逐条等价（含 glob、多机、跨项目过滤与同秒顺序），且不读无关主机 hostlog。"""
         t0 = 1700001000

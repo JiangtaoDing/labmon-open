@@ -510,7 +510,7 @@ module.exports = function register(ctx) {
     badPj.jobs.find(j => j.id === "colab_s1").artifact_dir = "/p/" + BAD;
     clean(app(pjCtx(badPj, EVN)), "ephemeral evil project");
   });
-  t("project", "#466 临时主机存量缺 host_up 时 hostBands 按新实例 started_at 收口旧掉线带、离线临时主机与常驻主机不受影响", () => {
+  t("project", "#466/#816 临时主机存量缺 host_up 时 hostBands 画中性灰已关机/无实例并留异常结束标，常驻主机仍画红色掉线", () => {
     const pj = JSON.parse(JSON.stringify(PJEPH));
     const hOnline = pj.hosts.find(x => x.id === "colab-t4-01");
     const ev = JSON.parse(JSON.stringify(EVN));
@@ -520,19 +520,66 @@ module.exports = function register(ctx) {
     ev.events["srv-a"] = [{t: pj.generated - 3600, kind: "host_down", host: "srv-a", msg: "srv-a 掉线：连不上"}];
     const C = pjCtx(pj, ev);
     app(C);
-    const bOn = run(C, 'hostBands("colab-t4-01").iv.filter(x => x.k === "down")');
-    ok(bOn.length === 1, "在线临时主机旧掉线事件应保留历史区间");
-    ok(bOn[0].t0 === downT && bOn[0].t1 === hOnline.started_at, `在线临时主机旧掉线区间应收口到 started_at (${hOnline.started_at})，实际 t1=${bOn[0].t1}`);
-    ok(bOn[0].text.includes("离线：") && !bOn[0].text.includes("起连不上"), "收口后文案应标明起止离线而非持续连不上：" + bOn[0].text);
-    // 仍处于离线的临时主机继续画到 NOW
-    const bDown = run(C, 'hostBands("colab-l4-down").iv.filter(x => x.k === "down")');
-    ok(bDown.length === 1 && bDown[0].t1 === pj.generated && bDown[0].text.includes("起连不上"), "离线临时主机未闭合掉线仍应画到 NOW");
-    // 非临时常驻主机不受该兜底影响
+    const bOn = run(C, 'hostBands("colab-t4-01")');
+    ok(bOn.iv.filter(x => x.k === "down").length === 0, "在线临时主机跨实例旧掉线不再画红色掉线区间");
+    const offOn = bOn.iv.filter(x => x.k === "ephoff");
+    ok(offOn.length === 1 && offOn[0].t0 === downT && offOn[0].t1 === hOnline.started_at, `在线临时主机旧掉线空窗应画中性灰并收口到 started_at (${hOnline.started_at})，实际=${JSON.stringify(offOn)}`);
+    ok(bOn.ticks.some(x => x.k === "eph_down" && x.t === downT), "旧实例失联应在 down.t 保留轻量异常结束标");
+    // 仍处于离线的临时主机同样画中性灰已关机/无实例到 NOW + 失联标，不拉大红条
+    const bDown = run(C, 'hostBands("colab-l4-down")');
+    ok(bDown.iv.filter(x => x.k === "down").length === 0, "离线临时主机不拉红色掉线横条");
+    const offDown = bDown.iv.filter(x => x.k === "ephoff");
+    ok(offDown.length === 1 && offDown[0].t1 === pj.generated && offDown[0].short === "已关机/无实例", "离线临时主机未闭合失联应画中性灰到 NOW");
+    ok(bDown.ticks.some(x => x.k === "eph_down" && x.t === pj.generated - 1800), "离线临时主机应在失联时刻留标");
+    // 非临时常驻主机不受影响，继续画红色掉线到 NOW
     const bSrv = run(C, 'hostBands("srv-a").iv.filter(x => x.k === "down")');
     ok(bSrv.length === 1 && bSrv[0].t1 === pj.generated && bSrv[0].text.includes("起连不上"), "常驻主机未闭合掉线仍应画到 NOW");
     // 渲染时间线无泄露且不报错
     run(C, "drawTimeline()");
-    clean(el(C, "tlbox").innerHTML, "#466 timeline");
+    clean(el(C, "tlbox").innerHTML, "#466/#816 timeline");
+  });
+  t("project", "#816 临时主机时间线区分同实例掉线恢复、跨实例关机空窗与正常释放关机，gapWhy 不误标掉线或原因未记录", () => {
+    const pj = JSON.parse(JSON.stringify(PJEPH));
+    const now = pj.generated;
+    const ev = JSON.parse(JSON.stringify(EVN));
+    // 1) 同实例断线重连（same_inst=true）→ 画红色 down
+    // 2) 跨实例失联→新实例上线（same_inst=false）→ 画中性灰 ephoff + eph_down 标
+    // 3) 正常释放关机（ephemeral_closed）→ 新实例上线 → 画中性灰 ephoff
+    ev.events["colab-t4-01"] = [
+      {t: now - 10800, kind: "host_down", host: "colab-t4-01", ephemeral: true, instance_id: "inst-1", msg: "临时主机 Colab T4 #1 心跳超时离线，中断任务：j1"},
+      {t: now - 10200, kind: "host_up", host: "colab-t4-01", ephemeral: true, instance_id: "inst-1", same_inst: true, msg: "临时主机 Colab T4 #1（inst-1）恢复心跳"},
+      {t: now - 9000, kind: "host_down", host: "colab-t4-01", ephemeral: true, instance_id: "inst-1", msg: "临时主机 Colab T4 #1 心跳超时离线，中断任务：j2"},
+      {t: now - 6000, kind: "host_up", host: "colab-t4-01", ephemeral: true, instance_id: "inst-2", same_inst: false, msg: "临时主机 Colab T4 #1（inst-2）新实例上线"},
+      {t: now - 4800, kind: "ephemeral_closed", host: "colab-t4-01", ephemeral: true, instance_id: "inst-2", msg: "临时主机 Colab T4 #1（inst-2）已释放关机"},
+      {t: now - 3000, kind: "host_up", host: "colab-t4-01", ephemeral: true, instance_id: "inst-3", same_inst: false, msg: "临时主机 Colab T4 #1（inst-3）新实例上线"},
+    ];
+    const C = pjCtx(pj, ev);
+    app(C);
+    const hb = run(C, 'hostBands("colab-t4-01")');
+    const downs = hb.iv.filter(x => x.k === "down");
+    const offs = hb.iv.filter(x => x.k === "ephoff");
+    ok(downs.length === 1 && downs[0].t0 === now - 10800 && downs[0].t1 === now - 10200, "仅同 instance_id 恢复应画红色掉线区间");
+    ok(offs.length === 2, "跨实例失联空窗与正常释放关机空窗均应画中性灰已关机/无实例");
+    ok(offs[0].t0 === now - 9000 && offs[0].t1 === now - 6000, "跨实例空窗起止应精确匹配 down→up");
+    ok(offs[1].t0 === now - 4800 && offs[1].t1 === now - 3000, "正常关机空窗起止应精确匹配 ephemeral_closed→up");
+    ok(hb.ticks.filter(x => x.k === "eph_down").length === 1 && hb.ticks.find(x => x.k === "eph_down").t === now - 9000, "跨实例旧实例失联保留轻量异常结束标");
+    const whySame = run(C, `gapWhy(D.lanes.find(l => l.host === "colab-t4-01"), ${now - 10900}, ${now - 10100}, hostBands("colab-t4-01"))`);
+    ok(whySame[0]?.short === "掉线", "同实例掉线区间空档归因应为掉线");
+    const whyCross = run(C, `gapWhy(D.lanes.find(l => l.host === "colab-t4-01"), ${now - 9100}, ${now - 5900}, hostBands("colab-t4-01"))`);
+    ok(whyCross[0]?.short === "已关机/无实例", "跨实例空窗归因应为已关机/无实例而非掉线");
+    const whyClosed = run(C, `gapWhy(D.lanes.find(l => l.host === "colab-t4-01"), ${now - 4900}, ${now - 2900}, hostBands("colab-t4-01"))`);
+    ok(whyClosed[0]?.short === "已关机/无实例", "正常释放关机空窗归因应为已关机/无实例");
+    // 4) 升级前存量历史仅有 same_inst=false 的 host_up 无 ephemeral_closed 时，gapWhy 兜底归因「已关机/无实例」
+    const evLeg = JSON.parse(JSON.stringify(EVN));
+    evLeg.events["colab-t4-01"] = [{t: now - 3000, kind: "host_up", host: "colab-t4-01", ephemeral: true, instance_id: "inst-4", same_inst: false, msg: "临时主机 Colab T4 #1（inst-4）新实例上线"}];
+    const C2 = pjCtx(pj, evLeg);
+    app(C2);
+    const whyLeg = run(C2, `gapWhy(D.lanes.find(l => l.host === "colab-t4-01"), ${now - 5000}, ${now - 2900}, hostBands("colab-t4-01"))`);
+    ok(whyLeg[0]?.short === "已关机/无实例", "缺 ephemeral_closed 的存量跨实例空窗应兜底归因已关机/无实例");
+    run(C, "drawTimeline()");
+    const html = el(C, "tlbox").innerHTML;
+    clean(html, "#816 timeline");
+    has(html, "已关机/无实例");
   });
   t("overview", "#520 Colab 实例释放后或同步快照过时时弱化历史速率与活跃数并提示重新 labmon colab sync", () => {
     const base = JSON.parse(JSON.stringify(OVEPH));

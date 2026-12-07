@@ -279,6 +279,7 @@ const PAGE_HELP_TIPS = {
     pts: [
       "有共享清单时：「按车道」把同条共享清单合并在共享池行下看整体排队；「按主机」展开到各物理机查看整机 GPU / CPU 折线。",
       "淡虚线表示 after= 前置依赖，悬停任意任务条即高亮整条依赖链（右上角可关常驻虚线）。",
+      "临时主机（如 Colab）正常释放或跨实例空窗画中性灰「已关机/无实例」，仅同实例断线重连画红色「掉线」。",
     ],
   },
   p_groups: {
@@ -1119,20 +1120,66 @@ function ovrOf(e) {
 // 一台主机的事件带：区间（掉线、drain、暂停、续租截止、没在采集）与时刻（换容器、续租）；worker 启动对用户没意义，不画（记录页里有）
 function hostBands(hid) {
   const iv = [], ticks = [], E = evs(hid);
-  let down = null;
+  const h = (D.hosts || []).find(x => x.id === hid);
+  const isEph = !!(h && isEphemeralHost(h)) || E.some(ev => !!ev["ephemeral"]);
+  const isSameEphUp = (d, u) => {
+    if (u.same_inst != null) return !!u.same_inst;
+    if (d.instance_id && u.instance_id) return d.instance_id === u.instance_id;
+    return (u.msg || "").includes("恢复");
+  };
+  let down = null, closed = null;
+  const pushEphOff = (t0, t1, text) => { if (t1 > t0) iv.push({k: "ephoff", t0, t1, p: 1.5, short: "已关机/无实例", text}); };
   for (const e of E) {
-    if (e.kind === "host_down" && !down) down = e;
-    else if (e.kind === "host_up" && down) { iv.push({k: "down", t0: down.t, t1: e.t, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(e.t)} 连不上：${down.msg}`}); down = null; }
-    else if (e.kind === "container_new" && e.started)           // 本机发现时才记，按事件带的容器启动时刻 started 放；没有这个字段的旧事件不画
+    if (e.kind === "host_down" && !down) {
+      if (closed) { pushEphOff(closed.t, e.t, `${ts(closed.t)} → ${ts(e.t)} 已关机/无实例（${closed.msg}）`); closed = null; }
+      down = e;
+    } else if (e.kind === "ephemeral_closed") {
+      if (down) {
+        if (isEph) {
+          ticks.push({k: "eph_down", t: down.t, p: 2, short: "旧实例失联", text: `${ts(down.t)} ${down.msg}`});
+          pushEphOff(down.t, e.t, `${ts(down.t)} → ${ts(e.t)} 已关机/无实例（旧实例失联：${down.msg}）`);
+        } else {
+          iv.push({k: "down", t0: down.t, t1: e.t, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(e.t)} 连不上：${down.msg}`});
+        }
+        down = null;
+      }
+      closed = e;
+    } else if (e.kind === "host_up") {
+      if (down) {
+        if (!isEph || isSameEphUp(down, e)) {
+          iv.push({k: "down", t0: down.t, t1: e.t, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(e.t)} 连不上：${down.msg}`});
+        } else {
+          ticks.push({k: "eph_down", t: down.t, p: 2, short: "旧实例失联", text: `${ts(down.t)} ${down.msg}`});
+          pushEphOff(down.t, e.t, `${ts(down.t)} → ${ts(e.t)} 已关机/无实例（旧实例失联后至新实例上线）`);
+        }
+        down = null;
+      } else if (closed) {
+        pushEphOff(closed.t, e.t, `${ts(closed.t)} → ${ts(e.t)} 已关机/无实例（${closed.msg}）`);
+        closed = null;
+      }
+    } else if (e.kind === "container_new" && e.started)           // 本机发现时才记，按事件带的容器启动时刻 started 放；没有这个字段的旧事件不画
       ticks.push({k: "restart", t: e.started, p: 2, short: "重启", text: `${ts(e.started)} ${e.msg}`});
     else if (e.kind === "renew" || e.kind === "relaunch" || e.kind === "interrupt" || e.kind === "void" || e.kind === "squeeze")
       ticks.push({k: "renew", t: e.t, p: 3, short: {interrupt: "中断重跑", void: "作废重排", squeeze: "被挤重排"}[e.kind] || "续租", text: `${ts(e.t)} ${e.msg}`});
   }
   if (down) {
-    const h = (D.hosts || []).find(x => x.id === hid);
-    const upT = h && isEphemeralHost(h) && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
-    if (upT > down.t) iv.push({k: "down", t0: down.t, t1: upT, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(upT)} 离线：${down.msg}`});
-    else iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: "掉线", text: `${ts(down.t)} 起连不上：${down.msg}`});
+    if (isEph) {
+      const upT = h && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
+      const endT = upT > down.t ? upT : NOW;
+      ticks.push({k: "eph_down", t: down.t, p: 2, short: "旧实例失联", text: `${ts(down.t)} ${down.msg}`});
+      pushEphOff(down.t, endT, upT > down.t
+        ? `${ts(down.t)} → ${ts(upT)} 已关机/无实例（旧实例失联后至新实例上线）`
+        : `${ts(down.t)} 起已关机/无实例（旧实例失联：${down.msg}）`);
+    } else {
+      iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: "掉线", text: `${ts(down.t)} 起连不上：${down.msg}`});
+    }
+  }
+  if (closed) {
+    const upT = h && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
+    const endT = upT > closed.t ? upT : NOW;
+    pushEphOff(closed.t, endT, upT > closed.t
+      ? `${ts(closed.t)} → ${ts(upT)} 已关机/无实例（${closed.msg}）`
+      : `${ts(closed.t)} 起已关机/无实例（${closed.msg}）`);
   }
   const open = {};
   const close = (key, t) => { const a = open[key], t1 = Math.min(t, a.until || t); if (t1 > a.t0) iv.push({...a, t1}); delete open[key]; };
@@ -1201,6 +1248,10 @@ function gapWhy(l, a, b, hb) {
   const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue;
   for (const x of hb.iv) if (x.t0 < b && x.t1 > a) out.push(x);
   for (const x of hb.ticks) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
+  if (isEphLane(l) && !out.some(x => x.k === "down" || x.k === "ephoff")) {
+    const up = evs(l.host).find(e => e.kind === "host_up" && e.t > a && e.t <= b + 60 && (e.same_inst === false || (e.same_inst == null && /(?:新实例上线|已注册)/.test(e.msg || ""))));
+    if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: "已关机/无实例", text: `${ts(up.t)} ${up.msg}（此前无活跃实例）`});
+  }
   for (const e of evs(l.host)) {
     if (!mine(e) || e.t < a - 120 || e.t > b) continue;
     if (e.kind === "qend") out.push({p: 6, t: e.t, short: "队列空", text: `${ts(e.t)} 队列跑完，清单里没有待办（之后新加的任务才接着跑）`});
@@ -1241,9 +1292,9 @@ function laneGaps(l, js, hb) {
 }
 // worker 推演里“等谁跑完才轮到”（[[项目, 任务]]）：本项目的写任务名，别的项目写“项目 的 任务”；空档上的短标签别的项目写“让位 项目”
 const afterShort = af => { const o = [...new Set(af.filter(([p]) => p !== D.id).map(([p]) => p))]; return o.length ? "让位 " + o.join("、") : "等 " + af.map(x => x[1]).join("、"); };
-const bandRect = (k, x, y, w, h, a = "") => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2" ${k === "down" ? `fill="var(--bad)" fill-opacity=".8"` : k === "nospan" ? `fill="var(--faint)" fill-opacity=".45"`
+const bandRect = (k, x, y, w, h, a = "") => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2" ${k === "down" ? `fill="var(--bad)" fill-opacity=".8"` : k === "ephoff" ? `fill="var(--faint)" fill-opacity=".32" stroke="var(--faint)" stroke-opacity=".55"` : k === "nospan" ? `fill="var(--faint)" fill-opacity=".45"`
   : k === "ret" ? `fill="var(--accent)" fill-opacity=".12" stroke="var(--accent)" stroke-dasharray="3 2"` : `fill="url(#hatchw)" stroke="var(--warn)" stroke-opacity=".7"`} ${a}/>`;
-const tickLine = (x, y, h) => `<line x1="${x}" x2="${x}" y1="${y}" y2="${y + h}" stroke="var(--warn)" stroke-width="2"/>`;
+const tickLine = (x, y, h, k = "") => `<line x1="${x}" x2="${x}" y1="${y}" y2="${y + h}" stroke="${k === "eph_down" ? "var(--bad)" : "var(--warn)"}" stroke-width="2"/>`;
 // 失败的尝试：常常只跑几秒，长度看不出来，所以底边细红条之外再画一个红色圆标（挨在一起的几次合成一个，写次数）
 const attemptMark = (x, y, n, a = "") => `<g ${a}><circle cx="${x}" cy="${y}" r="6" fill="var(--bad)" stroke="var(--card)" stroke-width="1.5"/>`
   + `<text x="${x}" y="${y + 3.5}" text-anchor="middle" style="font-size:${n > 9 ? 8 : 9.5}px;font-weight:700;fill:#fff;pointer-events:none">${n > 1 ? n : "!"}</text></g>`;
@@ -1267,6 +1318,7 @@ function tlItems(c) {
     ["cpu", "CPU 占用（青绿线）", sw(`<path d="M0 9L5 6L10 7L15 3L22 5" fill="none" stroke="var(--cpu)" stroke-width="1.5"/>`),
       "整机 CPU 占用率（青绿线：按容器配额，无配额按可用核数，0–100%）"],
     ["down", "连不上", sw(bandRect("down", 0, 2, 22, 8))],
+    ["ephoff", "已关机/无实例", sw(bandRect("ephoff", 0, 2, 22, 8)), "临时主机正常关机或跨实例空窗（未运行实例）"],
     ["warn", "暂停/drain/续租", sw(bandRect("warn", 0, 2, 22, 8)), "drain、暂停、续租截止"],
     ["ret", "跑完就还", sw(bandRect("ret", 0, 2, 22, 8)), "跑完就还（画到预计归还）"],
     ["nospan", "未采集", sw(bandRect("nospan", 0, 2, 22, 8)), "labmon 没在采集"],
@@ -1600,7 +1652,7 @@ function hostRow(host, hb, ev, y, h, c) {
   const bs = ev ? hb.iv.filter(x => c.win(x.t0, x.t1)).map(x => ({x, xa: c.cl(x.t0), w: Math.max(2, c.cl(x.t1) - c.cl(x.t0))})).sort((a, b) => a.xa - b.xa) : [];
   let free = -Infinity;
   bs.forEach(({x, xa, w}, i) => {
-    c.seen.add(["down", "nospan", "ret"].includes(x.k) ? x.k : "warn");
+    c.seen.add(["down", "nospan", "ret", "ephoff"].includes(x.k) ? x.k : "warn");
     s += bandRect(x.k, xa, y + h - 13, w, 8, tip(x.text));
     const room = Math.min(w, (bs.slice(i + 1).find(b => b.xa > xa + 40)?.xa ?? Infinity) - xa);     // 挨得很近的后一条本来也写不下标签
     if (room <= 40 || xa < free) return;
@@ -1612,7 +1664,7 @@ function hostRow(host, hb, ev, y, h, c) {
   for (const x of hb.ticks) {
     if (x.t < c.t0 || x.t > c.t1) continue;
     c.seen.add("restart");
-    s += tickLine(c.X(x.t), y, th) + `<rect x="${c.X(x.t) - 4}" y="${y}" width="8" height="${th}" fill="transparent" ${tip(x.text)}/>`;
+    s += tickLine(c.X(x.t), y, th, x.k) + `<rect x="${c.X(x.t) - 4}" y="${y}" width="8" height="${th}" fill="transparent" ${tip(x.text)}/>`;
   }
   s += expiryLine(host, y, h, c, NOW);
   return s;
