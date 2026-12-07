@@ -545,7 +545,8 @@ module.exports = function register(ctx) {
     // #330 / #434：明确区分 worker_home 与 user_root_prefix，分节展示组内服务器并提供一键登记/撤回常驻按钮
     ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
     ok(!drwNew.includes("请先在 hosts.toml 登记为常驻"), "旧静态提示文案应已移除");
-    has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}");
+    has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}"); has(drwNew, "{disk_dir}");
+    ok(/id="plurpwarn"[^>]*display:none/.test(drwNew), "#800：未选普通成员时不应显示多人池目录围栏提醒");
     has(drwNew, "可选调度主机"); has(drwNew, "组内服务器（未登记为常驻 · 2 台）");
     has(drwNew, "借用中，不可入池"); ok(!drwNew.includes("已关机"), "入池候选里不该再有已关机的组内服务器（#632）");
     has(drwNew, 'data-pl="promask" data-v="srv-d"');
@@ -581,7 +582,14 @@ module.exports = function register(ctx) {
       poolInput({dataset: {plf: "member", v: "amy"}, checked: true}, "change");
       poolAct("mode", {v: "0"});`);
     has(el(A, "drwp").innerHTML, "成员项目目录围栏须为绝对路径", "相对路径 user_root_prefix 应被前端校验拦截");
+    // #800：多人池勾选普通成员且 user_root_prefix 留空时给出非阻断推荐提示，不禁用保存；填入合法路径后提示收起
+    run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: ""}, "change");`);
+    const blankUrp = el(A, "drwp").innerHTML;
+    has(blankUrp, "推荐多人共享盘算力池配置", "选中普通成员且留空 user_root_prefix 时应展示推荐提示");
+    ok(!/id="plurpwarn"[^>]*display:none/.test(blankUrp), "多人池留空时 plurpwarn 应可见");
+    ok(!/data-pl="save"[^>]*disabled/.test(blankUrp), "留空 user_root_prefix 为推荐引导，不得阻断保存");
     run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: "/root/data1/{user}"}, "change");`);
+    ok(/id="plurpwarn"[^>]*display:none/.test(el(A, "drwp").innerHTML), "填写 user_root_prefix 后推荐提示应收起");
     const afterPick = el(A, "drwp").innerHTML;
     clean(afterPick, "#240/#330 选机后异域主机标灰");
     ok(!afterPick.includes('data-pl="smode"') && !afterPick.includes("调度方式"), "#671 PR4a：池只用共享队列，抽屉没有调度方式开关");

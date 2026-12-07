@@ -1233,10 +1233,11 @@ function poolDrawer(id) {
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
     </div>
     <div style="margin-top:10px">
-      <label>成员项目目录围栏 <code>user_root_prefix</code>（可选）
-        <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user} 或 /root/data1/{person}（留空不限制）" autocomplete="off"${dis}>
+      <label>成员项目目录围栏 <code>user_root_prefix</code>（多人池推荐）
+        <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user}、{person} 或 {disk_dir}（留空不限制）" autocomplete="off"${dis}>
       </label>
-      <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）与 <code>{person}</code>（组内人员名）按用户各自隔离。</div>
+      <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按用户各自隔离。</div>
+      <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : ";display:none"}">推荐多人共享盘算力池配置 <code>user_root_prefix</code>（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
     </div>`;
 
   // 池内主机复选列表：按已选主机自动约束同域 worker_home，异域或已归属他池主机自动标灰说明原因；
@@ -1409,10 +1410,11 @@ function poolInput(t, how) {
     f[k] = t.value; PM.dirty = true;
     if (how === "input") {
       PENDING = true;
-      const err = poolValidation(PM), sb = document.querySelector('[data-pl="save"]'), ve = document.getElementById("plverr"), en = document.getElementById("plentry");
+      const err = poolValidation(PM), sb = document.querySelector('[data-pl="save"]'), ve = document.getElementById("plverr"), en = document.getElementById("plentry"), uw = document.getElementById("plurpwarn");
       if (sb) sb.disabled = PM.busy || PM.loading || !!err;
       if (ve) ve.textContent = err;
       if (en && k === "id") { const p = f.id.trim(); en.textContent = p ? (p === "pool" ? "pool" : `pool:${p}`) : "pool:<id>"; }
+      if (uw && k === "user_root_prefix") uw.style.display = (f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : "none";
       return;
     }
   } else if (k === "host") {

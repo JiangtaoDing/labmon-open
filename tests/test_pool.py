@@ -2084,6 +2084,80 @@ borrow_for = ["pc"]
         self.assertEqual(by_job["s2"].get("host"), "fb")
         self.assertIsNone(by_job["s3"].get("host"))
 
+    def test_borrow_host_aiding_pool_syncs_person_weight_without_pool_scope(self):
+        """#800：直接借用机外援共有算力池共享清单时同步下发外援池 person_weight（单池直取、多池按 GPU 数加权），
+        绝不下发 pool 与 pool_hosts（保留 #683 借用机用量不计入池内份额的既有设计），归还阶段自动移除。"""
+        import time
+        from labmon import caps as CP, fleet as F, overview as OV, projects as PJ, state as ST
+        from labmon.worker.common import CLAIM_CAP
+
+        now = time.time()
+        (self.d / "hosts.toml").write_text(
+            '[[hosts]]\nid = "h1"\nssh = "root@198.51.100.1"\nworker_home = "/data/lab/labmon"\n\n'
+            '[[hosts]]\nid = "h2"\nssh = "root@198.51.100.2"\nworker_home = "/data/lab/labmon"\n\n'
+            '[[hosts]]\nid = "fb"\nssh = "root@198.51.100.9"\nworker_home = "/data/lab/labmon"\n'
+            'borrow = { from = "CAROL", until = "2099-01-01 00:00", for = ["pa", "pb"] }\n\n'
+            '[pools.a100]\nhosts = ["h1"]\nmembers = ["alice", "bob"]\nmember_weights = { alice = 3 }\n\n'
+            '[pools.h100]\nhosts = ["h2"]\nmembers = ["alice", "bob"]\n'
+        )
+        pm = CF.pools()
+        pk_alice = F.share_key(F.account_person("alice", {}))
+        h_map = {h["id"]: h for h in CF.user_hosts()}
+        gpus = lambda hid, n: [{"i": i, "uuid": f"GPU-{hid}-{i}"} for i in range(n)]  # noqa: E731
+        sd = ST.state_dir()
+        snap_hosts = [
+            OV._host_entry(h_map["h1"], {"status": {"t": now, "info": {"gpus": gpus("h1", 4)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+            OV._host_entry(h_map["h2"], {"status": {"t": now, "info": {"gpus": gpus("h2", 2)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+            OV._host_entry(h_map["fb"], {"status": {"t": now, "info": {"gpus": gpus("fb", 1)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+        ]
+        for e in snap_hosts:
+            self.assertEqual(CP.host_caps(h_map[e["id"]], pool_map=pm), CP.caps_of_entry(e))
+        snap_base = {
+            "hosts": snap_hosts,
+            "regs": [
+                {"host": "pool:a100", "queues": [{"project": "pa", "root": "/data/lab/pa", "jobs": "q.txt", "shared": "a100"}]},
+            ],
+        }
+        scope_map = {
+            "pa": {"borrowed_hosts": {"fb"}, "static_hosts": set()},
+            "pb": {"borrowed_hosts": {"fb"}, "static_hosts": set()},
+        }
+        with mock.patch.object(PJ, "compute_scope", side_effect=lambda p, **kw: scope_map[p]):
+            # 1. 外援单池 a100：fb 收到 claim 与 a100 的 person_weight，但绝无 pool / pool_hosts
+            _, for_host = OV._to_worker([], now, {"weight": {}, "owner": {"pa": pk_alice}}, snap=snap_base, pool_map=pm, fcfg={})
+            sh_fb = for_host(h_map["fb"])["sched.json"]
+            self.assertEqual(sh_fb.get("claim"), [{"pool": "a100", "projects": ["pa"]}])
+            self.assertEqual(sh_fb.get("person_weight"), {pk_alice: 3.0})
+            self.assertNotIn("pool", sh_fb)
+            self.assertNotIn("pool_hosts", sh_fb)
+            # 池成员 h1 照旧带 pool / pool_hosts / person_weight
+            sh_h1 = for_host(h_map["h1"])["sched.json"]
+            self.assertEqual(sh_h1.get("pool"), "a100")
+            self.assertEqual(sh_h1.get("pool_hosts"), ["h1"])
+            self.assertEqual(sh_h1.get("person_weight"), {pk_alice: 3.0})
+
+            # 2. 同时外援 a100（4 卡，alice=3）和 h100（2 卡，均分 1）：按 GPU 数加权 (4*3+2*1)/6 = 2.333，仍无 pool / pool_hosts
+            snap_multi = {
+                **snap_base,
+                "regs": [
+                    {"host": "pool:a100", "queues": [{"project": "pa", "root": "/data/lab/pa", "jobs": "q.txt", "shared": "a100"}]},
+                    {"host": "pool:h100", "queues": [{"project": "pb", "root": "/data/lab/pb", "jobs": "q.txt", "shared": "h100"}]},
+                ],
+            }
+            _, for_host2 = OV._to_worker([], now, {"weight": {}, "owner": {"pa": pk_alice}}, snap=snap_multi, pool_map=pm, fcfg={})
+            sh_fb2 = for_host2(h_map["fb"])["sched.json"]
+            self.assertEqual(len(sh_fb2.get("claim") or []), 2)
+            self.assertEqual(sh_fb2.get("person_weight"), {pk_alice: 2.333})
+            self.assertNotIn("pool", sh_fb2)
+            self.assertNotIn("pool_hosts", sh_fb2)
+
+            # 3. 进入归还阶段（returning=True）：不再外援，自动移除 claim 与 person_weight
+            ST.save_json(ST.state_dir() / "borrow.json", {"fb": {"returning": True}})
+            _, for_host3 = OV._to_worker([], now, {"weight": {}, "owner": {"pa": pk_alice}}, snap=snap_base, pool_map=pm, fcfg={})
+            sh_fb3 = for_host3(h_map["fb"])["sched.json"]
+            self.assertNotIn("claim", sh_fb3)
+            self.assertNotIn("person_weight", sh_fb3)
+
 
 if __name__ == "__main__":
     unittest.main()

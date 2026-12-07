@@ -1029,6 +1029,32 @@ def pick_share(sts, scope=None):
     return max(hit, key=lambda s: s.get("t") or 0)["share"]
 
 
+def merge_pool_shares(sts):
+    """合并多算力池的公平份额 share（#800，复用 pick_share）：
+    - 若 sts 中存在带非空 share.pool 的主机，按池 id 去重取每个池最新一份 share，
+      因单机单池互斥、各池 pool_hosts 两两不相交，各池 share.use 按项目累加得到全池聚合 use，
+      wait_cap_min / half_life_h / weight 取这些池最新一份 share，返回 (merged_share, sorted_pool_ids, by_pool)；
+    - 若没有任何带 share.pool 的主机，退回 pick_share(sts, None)，返回 (share, [], {})。"""
+    sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
+    if not sts:
+        return {}, [], {}
+    pids = sorted({str(s["share"]["pool"]) for s in sts if s["share"].get("pool")})
+    if not pids:
+        return pick_share(sts, None), [], {}
+    by_pool = {pid: pick_share(sts, pid) for pid in pids}
+    if len(pids) == 1:
+        return dict(by_pool[pids[0]]), pids, by_pool
+    pool_sts = [s for s in sts if str(s["share"].get("pool") or "") in by_pool]
+    latest = max(pool_sts, key=lambda s: s.get("t") or 0)["share"]
+    use = {}
+    for pid in pids:
+        for proj, v in (by_pool[pid].get("use") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                use[proj] = use.get(proj, 0.0) + float(v)
+    use = {k: round(v, 6) for k, v in use.items()}
+    return {**latest, "use": use, "pool": True}, pids, by_pool
+
+
 def mem_unevictable(use, active_file, inactive_file):
     """容器里收不回的内存（字节）：cgroup 用量 − 文件页（活跃 + 不活跃页缓存）。
     v1 是 memory.usage_in_bytes − total_active_file − total_inactive_file，

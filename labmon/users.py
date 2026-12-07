@@ -2307,6 +2307,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         return {**sc, "projects": [dict(p) for p in all_ps], "people_n": people_n, **extra_sc}
 
     exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
+    pool_only = bool(sc.get("pool_only"))
     priv_cards: dict[str, float] = {}
     priv_queued: dict[str, int] = {}
     priv_waiting: dict[str, int] = {}
@@ -2315,6 +2316,8 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
             continue
         st = h.get("status")
         if not isinstance(st, dict):
+            continue
+        if pool_only and not (h.get("pool_id") or (st.get("share") or {}).get("pool")):
             continue
         for r in (st.get("share") or {}).get("run") or []:
             if isinstance(r, (list, tuple)) and len(r) >= 2 and r[0]:

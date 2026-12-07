@@ -56,7 +56,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of, source_of
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -924,7 +924,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
-    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（份额只算它们的用量，#683），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
+    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（份额只算它们的用量，#683），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455）；
+    直接借用机外援共有算力池共享清单（claim 含池来源）时同步下发外援池的 person_weight（外援多池按池 GPU/主机数加权），但不下发 pool 与 pool_hosts，保留借用机用量不计入池内份额的既有设计（#683、#800）；其余池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
@@ -970,6 +971,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         standalone = hc.home[0] != "shared"
         is_member = hc.source == "member"
         is_eph = hc.source == "ephemeral"
+        hp = None
         if not standalone and not is_member:
             hp = host_pool(h["id"], pool_map)
             if hp:
@@ -997,10 +999,23 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["owner_projects"] = None
         if standalone:
             sh["standalone"] = True
+        is_borrow = PJ._is_direct_borrow(h)
         claim = PO.claim_sources(h, pool_map or {}, regs, caps=caps.get(str(h["id"])) or (),
-                                 returning=PJ._is_direct_borrow(h) and returning(str(h["id"])), scope=scope)
+                                 returning=is_borrow and returning(str(h["id"])), scope=scope)
         if claim:                         # 不领的不写：worker 没有 claim 又没有 pool 就不领（core.shared_sources）
             sh["claim"] = claim
+            if not standalone and not is_member and not hp and is_borrow:
+                claim_pids = [str(c["pool"]) for c in claim
+                              if c.get("pool") and c["pool"] != PO.DOMAIN and c["pool"] in (pool_map or {})]
+                if len(claim_pids) == 1:
+                    if pw_by_pool.get(claim_pids[0]):
+                        sh["person_weight"] = dict(pw_by_pool[claim_pids[0]])
+                elif len(claim_pids) > 1 and any(pw_by_pool.get(pid) for pid in claim_pids):
+                    sub_pm = {pid: pool_map[pid] for pid in claim_pids}
+                    eff = _sched_person_weights((snap or {}).get("hosts") or [], sub_pm, fcfg, None)
+                    pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
+                    if pw_eff:
+                        sh["person_weight"] = pw_eff
         for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
             if h.get(k) is not None:
                 sh[k] = h[k]
@@ -1496,12 +1511,12 @@ WAIT_WINDOW_S = 86400
 
 
 def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, fcfg: dict | None,
-                          sh_pw: dict | None) -> dict[str, float]:
-    """计算全局调度卡展示用的一致人员权重 {pk: pw}（#455）：
+                          sh_pw: dict | None, *, by_pool_pw: dict[str, dict] | None = None) -> dict[str, float]:
+    """计算全局调度卡展示用的一致人员权重 {pk: pw}（#455、#800）：
     优先读取 hosts.toml 的 [pools.*].member_weights（保存后立即所见即所得）；
-    同一人员在全局调度卡所有项目中统一使用其跨所属算力池按在线 GPU 数（无在线按主机数）加权折算的唯一权重
+    同一人员在全局调度卡所有项目中统一使用其跨参与聚合的算力池按在线 GPU 数（无在线按主机数）加权折算的唯一权重
     （所属池未显式设权时该池按默认 1.0 参与折算），保证分子/分母与 users.view 的 people_w 严格一致且与项目顺序无关；
-    全站未配任何算力池权重时回退 worker 上报的 share.person_weight（兼容单测夹具）。"""
+    未配算力池权重时回退 worker 上报的 share.person_weight（多池按池容量加权，兼容单测夹具）。"""
     if pool_map is None:
         try:
             pool_map = pools()
@@ -1535,6 +1550,24 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
                         pks.add(F.share_key(p))
             mem_by_pool[pid] = pks
     if not any(by_pool.values()):
+        if by_pool_pw and any(by_pool_pw.values()):
+            p_caps: dict[str, float] = {}
+            for pid in by_pool_pw:
+                phs = [h for h in hosts if str(((h.get("status") or {}).get("share") or {}).get("pool") or "") == pid
+                       or h.get("pool_id") == pid]
+                gpus = sum(len(((h.get("status") or {}).get("info") or {}).get("gpus") or []) for h in phs)
+                p_caps[pid] = float(gpus or len(phs) or 1)
+            norm_bp = {
+                pid: {str(k): float(v) for k, v in (pw or {}).items()
+                      if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+                for pid, pw in by_pool_pw.items()
+            }
+            pks_fb = {pk for m in norm_bp.values() for pk in m}
+            eff_fb: dict[str, float] = {}
+            for pk in pks_fb:
+                tot_c = sum(p_caps[pid] for pid in norm_bp)
+                eff_fb[pk] = sum(norm_bp[pid].get(pk, 1.0) * p_caps[pid] for pid in norm_bp) / tot_c if tot_c > 0 else 1.0
+            return eff_fb
         return {str(k): float(v) for k, v in (sh_pw or {}).items()
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
     pks = {pk for m in by_pool.values() for pk in m}
@@ -1552,13 +1585,15 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
 
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
-    """工作台的调度卡：生效的设置与各项目的用量取一份 worker 状态的 share（pick_share 的 "*"：有算力池的取池成员算的、只含池内用量，
-    没有的取池外主机算的、含同一 worker_home 下所有主机，#683；pool_only 为真是池口径（不写池 id，普通用户也看得到这张卡）；缺省值只在 worker）；
+    """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
+    有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（各池 pool_hosts 互斥不重复），
+    cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
+    pool_only 为真（不写池 id，普通用户也看得到这张卡）；没有池口径时取池外主机算的整盘口径；缺省值只在 worker）；
     各项目算在谁名下（people：fleet.project_people，缺省现算；#23 份额按人）：person 是名字、pk 是 sched.json 里的人员键（同一个 pk 的合起来算一份），
     看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的用量合计，取完整的 share.use（含已归档、卡上不列的项目），
     pw 是这人当前生效的算力池调度权重（未配为 1，#455），
     与 worker 放行顺序共用 pure.person_use；use_sum 是 share.use 的总和（页面各占比的分母）；
-    各项目此刻占几张卡（各主机 share.run 加起来）、排队几个（推演里还没开始的）、在等几个（有排位的）、
+    各项目此刻占几张卡（同口径主机 share.run 加起来）、排队几个（推演里还没开始的）、在等几个（有排位的）、
     近 1 天平均等多久（放行时记的 wait，按开始时刻取窗口：跑完的取本机存的用量记录 _keep_usage，在跑的取状态）、
     优先、暂停：null 或 {until（None 为无期限）, hosts}：项目级的（sw，主机清单 [sched.focus]、[sched.pause]，缺省现读）hosts 为 None，
     项目级的暂停另带 by（谁下的，config.pause_by；没记的为 None，当管理员下的，#16）；
@@ -1566,16 +1601,33 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     项目取看板上的，另加此刻在跑、在等的别的项目名；没有 worker 状态带 share 时为 None。"""
     hosts = [h for h in hosts if caps_of_entry(h).source != "ephemeral"]
     cluster = [h["status"] for h in hosts if caps_of_entry(h).home[0] != "local" and (h.get("status") or {}).get("share")]
-    sh = pick_share(cluster or [h.get("status") for h in hosts], "*")
+    sh, pool_ids, sh_by_pool = merge_pool_shares(cluster or [h.get("status") for h in hosts])
     if not sh:
         return None
-    allst = [h.get("status") or {} for h in hosts]
+    if pool_map is None:
+        try:
+            pool_map = pools()
+        except ConfigError:
+            pool_map = {}
+    if pool_ids:
+        pool_id_set = set(pool_ids)
+        eff_pool_map = {pid: pool_map[pid] for pid in pool_ids if pid in pool_map}
+        pm_host_ids = {str(hid) for pcfg in eff_pool_map.values() for hid in (pcfg.get("hosts") or [])}
+        scope_hosts = [
+            h for h in hosts
+            if str(((h.get("status") or {}).get("share") or {}).get("pool") or "") in pool_id_set
+            or (h.get("id") and str(h["id"]) in pm_host_ids)
+        ]
+    else:
+        eff_pool_map = pool_map
+        scope_hosts = hosts
+    allst = [h.get("status") or {} for h in scope_hosts]
     ids = [p["id"] for p in projects]
     for st in allst:
         for j in st.get("running", []) + st.get("waiting", []):
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
-    host_ids = [h["id"] for h in hosts]
+    host_ids = [h["id"] for h in scope_hosts]
     recent = [(r.get("p"), r.get("wait")) for _, r in DB.query_usage(hosts=host_ids, since_s=t - WAIT_WINDOW_S, require_wait=True)]
     recent += [(r.get("project"), r.get("wait")) for st in allst for r in st.get("running") or [] if (r.get("t0") or 0) >= t - WAIT_WINDOW_S]
     sw_given = sw is not None
@@ -1596,7 +1648,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                 **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})}
     keys = {p: F.share_key(n) for p, n in people.items() if n}
     puse = person_use({"own": keys}, sh["use"])
-    eff_pw = _sched_person_weights(hosts, pool_map, fcfg, sh.get("person_weight"))
+    by_pool_pw = {pid: s.get("person_weight") for pid, s in sh_by_pool.items()} if sh_by_pool else None
+    eff_pw = _sched_person_weights(scope_hosts, eff_pool_map, fcfg, sh.get("person_weight"), by_pool_pw=by_pool_pw)
     out = []
     for pid in ids:
         waits = [w for p, w in recent if p == pid and w is not None]

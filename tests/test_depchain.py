@@ -327,6 +327,115 @@ class PoolShareScopeTest(unittest.TestCase):
         v2 = O.sched_view(self.hosts[2:], [{"id": "pa"}], NOW, {"weight": {}}, {"pa": None}, pool_map={}, fcfg={})
         self.assertIs(v2["pool_only"], False)
 
+    def test_multi_pool_sched_view_and_clean_sched_alignment(self):
+        """#800：通过真实 hosts.toml + config.user_hosts/pools + overview._host_entry 构造生产快照，
+        验证配置态与快照态主机分类等价性，以及多算力池共存时 sched_view 与 users._clean_sched 口径严格对齐
+        （聚合全部活跃池，排除池外借用机与私有独立机，不误扣池内占卡）。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from labmon import caps as CP, config as CF, fleet as F, overview as O, users as U
+        from labmon.worker.pure import merge_pool_shares
+
+        sh = lambda use, run=(), pool=None, pw=None: {  # noqa: E731
+            "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": use, "run": list(run),
+            **({"pool": pool} if pool else {}), **({"person_weight": pw} if pw else {}),
+        }
+        gpus = lambda hid, n: [{"i": i, "uuid": f"GPU-{hid}-{i}"} for i in range(n)]  # noqa: E731
+        pk_a, pk_b, pk_c = F.share_key("ALICE"), F.share_key("BOB"), F.share_key("CAROL")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hf = root / "hosts.toml"
+            sd = root / "state"
+            sd.mkdir()
+            hf.write_text(
+                '[[hosts]]\nid = "p1"\nssh = "root@198.51.100.1"\nworker_home = "/data/lab/labmon"\n\n'
+                '[[hosts]]\nid = "p2"\nssh = "root@198.51.100.2"\nworker_home = "/data/lab/labmon"\n\n'
+                '[[hosts]]\nid = "p3"\nssh = "root@198.51.100.3"\nworker_home = "/data/lab/labmon"\n\n'
+                '[[hosts]]\nid = "x1"\nssh = "root@198.51.100.4"\nworker_home = "/data/lab/labmon"\n'
+                'borrow = { from = "CAROL", until = "2099-01-01 00:00", for = ["pc"] }\n\n'
+                '[[hosts]]\nid = "priv1"\nssh = "u@203.0.113.9"\nstandalone = true\nowner = "alice"\n'
+                'data_root = "/srv/alice"\nworker_home = "/srv/alice/.labmon"\n\n'
+                '[pools.a100]\nhosts = ["p1", "p2"]\nmembers = ["alice", "bob"]\nmember_weights = { alice = 3 }\n\n'
+                '[pools.h100]\nhosts = ["p3"]\nmembers = ["alice", "bob"]\nmember_weights = { alice = 1.5 }\n'
+            )
+            with unittest.mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf), "LABMON_STATE": str(sd)}):
+                pm = CF.pools()
+                cfg_hosts = {h["id"]: h for h in CF.user_hosts()}
+                raw_statuses = {
+                    "p1": {"t": NOW - 30, "info": {"gpus": gpus("p1", 4)}, "running": [{"project": "pa", "name": "j1"}],
+                           "waiting": [], "queues": [], "plan": {"lanes": [{"project": "pa", "jobs": [{"run": False}]}]},
+                           "share": sh({"pa": 4.0}, [("pa", 1.0)], "a100", {pk_a: 3.0})},
+                    "p2": {"t": NOW - 20, "info": {"gpus": gpus("p2", 4)}, "running": [{"project": "pa", "name": "j1b"}],
+                           "waiting": [], "queues": [], "plan": {"lanes": []},
+                           "share": sh({"pa": 4.5}, [("pa", 1.0)], "a100", {pk_a: 3.0})},
+                    "p3": {"t": NOW - 10, "info": {"gpus": gpus("p3", 2)}, "running": [{"project": "pb", "name": "j2r"}],
+                           "waiting": [{"project": "pb", "name": "j2", "pos": {"n": 1}}], "queues": [], "plan": {"lanes": []},
+                           "share": sh({"pb": 3.5}, [("pb", 2.0)], "h100", {pk_a: 1.5})},
+                    # 池外借用机 x1：只在池外跑 pc，不应混入 pool_only=True 的 use/cards/queued/waiting 或 people_n
+                    "x1": {"t": NOW, "info": {"gpus": gpus("x1", 4)}, "running": [{"project": "pc", "name": "jcr"}],
+                           "waiting": [{"project": "pc", "name": "jc", "pos": {"n": 1}}], "queues": [],
+                           "plan": {"lanes": [{"project": "pc", "jobs": [{"run": False}, {"run": False}]}]},
+                           "share": sh({"pa": 9.0, "pb": 3.5, "pc": 8.0}, [("pc", 4.0)])},
+                    # 私有独立机 priv1：pa 在私有独立机上另占 2 卡，不计入池口径，且管理员 _clean_sched 不应误扣 pa 在池内的 2 卡
+                    "priv1": {"t": NOW, "info": {"gpus": gpus("priv1", 2)}, "running": [{"project": "pa", "name": "jp"}],
+                              "waiting": [], "queues": [], "plan": {"lanes": []},
+                              "share": sh({"pa": 1.0}, [("pa", 2.0)])},
+                }
+                entries = [
+                    O._host_entry(cfg_hosts[hid], {"status": raw_statuses[hid]}, None, False, None, sd, NOW, pool_map=pm)
+                    for hid in ("p1", "p2", "p3", "x1", "priv1")
+                ]
+                # 配置态与快照态分类严格等价
+                for e in entries:
+                    self.assertEqual(CP.host_caps(cfg_hosts[e["id"]], pool_map=pm), CP.caps_of_entry(e))
+
+                merged, pids, by_pool = merge_pool_shares([e["status"] for e in entries[:4]])
+                self.assertEqual(pids, ["a100", "h100"])
+                self.assertEqual(set(by_pool), {"a100", "h100"})
+                self.assertEqual(merged["use"], {"pa": 4.5, "pb": 3.5})
+
+                people = {"pa": "ALICE", "pb": "BOB", "pc": "CAROL"}
+                with unittest.mock.patch.object(
+                    F, "pool_person_weights",
+                    side_effect=lambda mw, *a, **kw: {pk_a: float(mw["alice"])} if "alice" in mw else {},
+                ):
+                    sv = O.sched_view(
+                        entries,
+                        [{"id": "pa"}, {"id": "pb"}, {"id": "pc"}],
+                        NOW, {"weight": {}}, people, pool_map=pm, fcfg={},
+                    )
+                self.assertIs(sv["pool_only"], True)
+                self.assertEqual(sv["use_sum"], 8.0)  # 4.5 (a100) + 3.5 (h100)，不含 x1 的 8.0 与 priv1 的 1.0
+                sp = {p["id"]: p for p in sv["projects"]}
+                # a100（8 卡，alice=3）+ h100（2 卡，alice=1.5）→ (8*3 + 2*1.5) / 10 = 2.7
+                self.assertEqual(sp["pa"]["use"], 4.5)
+                self.assertEqual(sp["pa"]["cards"], 2.0)  # p1(1) + p2(1)，不含 priv1(2)
+                self.assertEqual(sp["pa"]["queued"], 1)
+                self.assertEqual(sp["pa"]["pw"], 2.7)
+                self.assertEqual(sp["pb"]["use"], 3.5)
+                self.assertEqual(sp["pb"]["cards"], 2.0)  # p3(2)
+                self.assertEqual(sp["pb"]["waiting"], 1)
+                self.assertEqual(sp["pb"]["pw"], 1)
+                # pc 仅在池外借用机 x1 上跑：在池口径调度卡中全部为 0，不进入活跃人数分母
+                self.assertEqual((sp["pc"]["use"], sp["pc"]["cards"], sp["pc"]["queued"], sp["pc"]["waiting"]), (0.0, 0.0, 0, 0))
+
+                # 普通用户（BOB）投影：people_n=2（ALICE+BOB，不含池外 CAROL），people_w=3.7（2.7+1）
+                who_bob = U.Ident("bob", "user", frozenset({"read"}), "session", "k")
+                acc_bob = U.Access(projects={"pb"}, allowed=set(), hosts=set())
+                bob_sc = U.view(who_bob, {"generated": NOW, "hosts": [], "projects": [], "sched": sv}, acc_bob)["sched"]
+                self.assertEqual(bob_sc["people_n"], 2)
+                self.assertEqual(bob_sc["people_w"], 3.7)
+                self.assertEqual([p["id"] for p in bob_sc["projects"]], ["pb"])
+
+                # 管理员 _clean_sched（priv1 不在 detail_hosts 中）：pool_only=True 时不误扣 priv1 的 2 卡
+                snap_all = {"generated": NOW, "hosts": entries, "projects": [], "sched": sv}
+                adm_sc = U._clean_sched(sv, {"pb"}, keep_others=True, detail_hosts={"p1", "p2", "p3", "x1"}, snap=snap_all)
+                adm_sp = {p["id"]: p for p in adm_sc["projects"]}
+                self.assertEqual(adm_sp["pa"]["cards"], 2.0)
+                self.assertEqual((adm_sc["people_n"], adm_sc["people_w"]), (2, 3.7))
+
 
 if __name__ == "__main__":
     unittest.main()
