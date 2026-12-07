@@ -69,7 +69,7 @@ ROLES = {"admin": "管理员", "user": "普通用户"}
 ROLE_SCOPES = {"admin": frozenset(SCOPES), "user": frozenset({"read", "project"})}
 ENTRIES = {"lan": "内网入口", "public": "公网入口"}
 NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,31}")
-NAME_RULE = "名字要字母开头，只用字母、数字与 _ . -，最多 32 个"
+NAME_RULE = "登录名要字母开头，只用字母、数字与 _ . -，最多 32 个"
 CODE_ABC = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"      # 设置码去掉易混的 0 O 1 I
 FLEET_CATS = {"op", "keepalive", "borrow", "disk"}  # 普通用户看不到的记录分类（平台操作、保活、借用、共享盘：都是组内服务器的事）
 AVATAR_MAX_BYTES = 128 * 1024                        # 头像文件体积上限（128 KiB，#458）
@@ -79,11 +79,12 @@ _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
 class Denied(Exception):
-    """不让做：code 是 HTTP 状态码（401 没登录或凭据失效、403 没权限或改口令时原口令不对、400/404/409 输入不对或不能做、429 锁着），msg 是给人看的一句。"""
+    """不让做：code 是 HTTP 状态码（401 没登录或凭据失效、403 没权限或改口令时原口令不对、400/404/409 输入不对或不能做、429 锁着），
+    msg 是给人看的一句；extra 为可选附加字段（如 need_setup / setup_expired，绝不含凭据原文）。"""
 
-    def __init__(self, code: int, msg: str):
+    def __init__(self, code: int, msg: str, extra: dict | None = None):
         super().__init__(msg)
-        self.code, self.msg = code, msg
+        self.code, self.msg, self.extra = code, msg, dict(extra) if extra else {}
 
 
 @dataclass
@@ -185,6 +186,18 @@ def _canon(code: str) -> str:
     return re.sub(r"[^0-9A-Z]", "", (code or "").upper())
 
 
+_DUMMY_SETUP_H = hashlib.sha256(b"000000000000").hexdigest()
+
+
+def _setup_code_ok(u: dict | None, code: str) -> bool:
+    """设置码校验的唯一实现（setup 与 login 误填设置码兜底共用）：恒定执行规范化、SHA-256 与常数时间比对。"""
+    setup_rec = (u or {}).get("setup")
+    want = setup_rec.get("h") if isinstance(setup_rec, dict) else None
+    got = _h(_canon(code))
+    matched = hmac.compare_digest(got, want or _DUMMY_SETUP_H)
+    return bool(want) and matched
+
+
 def _new_code(t: float) -> tuple[str, dict]:
     c = "".join(secrets.choice(CODE_ABC) for _ in range(12))
     return f"{c[:4]}-{c[4:8]}-{c[8:]}", {"h": _h(c), "until": round(t + SETUP_S)}
@@ -240,13 +253,14 @@ def _locked(name: str, u: dict | None, t: float) -> None:
         raise Denied(429, f"连着输错 {FAIL_MAX} 次，已锁定，约 {math.ceil((until - t) / 60)} 分钟后再试")
 
 
-def _attempt(name: str, t: float, verify, apply, fail_msg: str, prep=None, slow: bool = True, fail_code: int = 401):
+def _attempt(name: str, t: float, verify, apply, fail_msg: str, prep=None, slow: bool = True, fail_code: int = 401, on_fail=None):
     """一次要验口令或设置码的尝试：先看锁没锁，再验（verify(账号) 返回对不对，在文件锁外算），
     对了在同一次读改写里清零计数、apply(数据, 名字, prep 的结果)；错了记一次、满 FAIL_MAX 锁 LOCK_S，抛 Denied(fail_code, fail_msg)。
     写之前按文件里最新的账号再查一次锁：并发的几次都在第一次失败落盘前过了开头那次检查、排在 PBKDF2 上，
     别的已经把账号锁上时，对的也不收、不清锁，错的不再记次数。
     验与写之间口令或设置码被别处改了的，按错算（验的是旧的）。slow：验的是口令，不存在的名字照样算一次 PBKDF2，耗时上看不出名字在不在。
-    fail_code：登录、设置码错了是 401；已登录的人改口令时原口令错了是 403（会话还有效，页面不该当作掉了登录跳登录页）。"""
+    fail_code：登录、设置码错了是 401；已登录的人改口令时原口令错了是 403（会话还有效，页面不该当作掉了登录跳登录页）。
+    on_fail：可选锁内失败兜底回调 on_fail(cur, snap_u)，仅在 verify 失败、锁内复核 cur 存在且未锁定时调用；抛 Denied 时直接退出，不落盘、不累加 fails。"""
     d = _read()
     k = _key(d["users"], name)
     u = d["users"].get(k) if k else None
@@ -273,6 +287,8 @@ def _attempt(name: str, t: float, verify, apply, fail_msg: str, prep=None, slow:
             cur.pop("lock", None)
             _prune(d, t)
             return apply(d, k, extra)
+        if not ok and on_fail is not None:
+            on_fail(cur, u)
         cur["fails"] = (cur.get("fails") or 0) + 1
         lock = cur["fails"] >= FAIL_MAX
         if lock:
@@ -289,27 +305,40 @@ def _session(d: dict, name: str, entry: str, ua: str, t: float) -> str:
 
 
 def login(name: str, pw: str, entry: str, ua: str = "", t: float | None = None) -> tuple[str, str]:
-    """用口令登录：返回 (会话原文（放进 Cookie）, 账号名)。"""
+    """用口令登录：返回 (会话原文（放进 Cookie）, 账号名)。
+    跑完锁定检查与完整 PBKDF2 校验失败后，在锁内复核最新快照未锁定且 setup 未变更，
+    仅当「真实登录名 + 60-bit 真实设置码」同时常数时间匹配时返回 409 need_setup（未过期）或 400 setup_expired（已过期），
+    不累加失败次数、不消耗设置码、不回传原文。"""
     t = time.time() if t is None else t
-    return _attempt(name, t, lambda u: _pw_ok(u.get("pw"), pw or ""),
-                    lambda d, k, _: (_session(d, k, entry, ua, t), k), "名字或口令不对")
+    raw_pw = pw or ""
+
+    def on_fail(cur: dict, snap_u: dict) -> None:
+        if cur.get("setup") != snap_u.get("setup"):
+            return
+        if not _setup_code_ok(cur, raw_pw):
+            return
+        if (cur.get("setup") or {}).get("until", 0) < t:
+            raise Denied(400, "你输入的是已过期的设置码（24 小时有效），请管理员在「人员与账号」里重新生成", {"setup_expired": True})
+        raise Denied(409, "你输入的是设置码，不是登录口令；请先用它设置个人口令", {"need_setup": True})
+
+    return _attempt(name, t, lambda u: _pw_ok(u.get("pw"), raw_pw),
+                    lambda d, k, _: (_session(d, k, entry, ua, t), k), "登录名或口令不对", on_fail=on_fail)
 
 
 def setup(name: str, code: str, pw: str, entry: str, ua: str = "", t: float | None = None) -> tuple[str, str]:
     """用设置码设口令（新加的账号、被重置的）并登录：返回 (会话原文, 账号名)。设置码用一次就作废。"""
     t = time.time() if t is None else t
     _check_pw(pw)
-    c = _canon(code)
 
     def apply(d, k, new):
         u = d["users"][k]
         if (u.get("setup") or {}).get("until", 0) < t:
-            raise Denied(400, "设置码已过期（24 小时有效），请管理员在「账号」里重新生成")
+            raise Denied(400, "设置码已过期（24 小时有效），请管理员在「人员与账号」里重新生成")
         u.update(pw=new, setup=None)
         _log(f"账号 {k} 用设置码设了口令")
         return _session(d, k, entry, ua, t), k
-    return _attempt(name, t, lambda u: bool(u.get("setup")) and hmac.compare_digest(_h(c), u["setup"].get("h") or ""),
-                    apply, "名字或设置码不对", prep=lambda: hash_pw(pw), slow=False)
+    return _attempt(name, t, lambda u: _setup_code_ok(u, code),
+                    apply, "登录名或设置码不对", prep=lambda: hash_pw(pw), slow=False)
 
 
 def change_pw(who: Ident, old: str, new: str, t: float | None = None) -> str:
@@ -1390,7 +1419,7 @@ def need_host(who: Ident, hid: str) -> None:
     if not may_host(who, hid):
         if who.role == "admin":
             raise Denied(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
-        raise Denied(403, f"主机 {hid} 没开给你用：找管理员在「组内服务器 → 人员」里给你开（主机清单这台的 users）")
+        raise Denied(403, f"主机 {hid} 没开给你用：找管理员在「人员与账号」里给你开（主机清单这台的 users）")
 
 
 USER_EXT_HOSTS = 3      # 普通用户名下私有外部主机的数量上限（#114，防刷爆采集线程）

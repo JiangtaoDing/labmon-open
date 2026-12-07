@@ -352,6 +352,39 @@ class CallTest(_Base):
         self.assertEqual(via, [])
         self.assertEqual([h[1] for h in hits], ["/x", "/api/login", "/api/tokens/add", "/api/logout", "/y", "/api/admin/backup"])
 
+    def test_login_need_setup_and_expired_hints(self):
+        # #841：labmon login 收到 409 need_setup 打印中文提示与 /login?setup&name= 链接（绝不含设置码）；
+        # 收到 400 setup_expired 提示找管理员重发；且 client.call 不把无 standby 的 409 当备用重试
+        code_raw = "ABCD-EFGH-JKLM"
+        u1, hits1 = self.fake([(409, {"error": "你输入的是设置码，不是登录口令；请先用它设置个人口令", "need_setup": True})])
+        self.servers(u1)
+        err = io.StringIO()
+        with mock.patch("getpass.getpass", return_value=code_raw), contextlib.redirect_stderr(err):
+            self.assertEqual(client.login(name="amy"), 3)
+        out = err.getvalue()
+        self.assertIn(f"{u1}/login?setup&name=amy", out)
+        self.assertIn("未计入错误次数", out)
+        self.assertNotIn(code_raw, out)
+        self.assertEqual(len(hits1), 1)
+
+        # client.call 对无 standby:true 的 409 直接抛 Failed，不轮换备用地址
+        u2, hits2 = self.fake([(200, {"ok": 1})])
+        self.servers(u1, u2)
+        with self.assertRaises(client.Failed) as e:
+            client.call("POST", "/api/login", {"name": "amy", "password": code_raw}, patience=0)
+        self.assertEqual((e.exception.code, e.exception.data.get("need_setup")), (409, True))
+        self.assertEqual(hits2, [])
+
+        # setup_expired 清晰提示找管理员重发
+        u3, _ = self.fake([(400, {"error": "你输入的是已过期的设置码（24 小时有效），请管理员在「人员与账号」里重新生成", "setup_expired": True})])
+        self.servers(u3)
+        err2 = io.StringIO()
+        with mock.patch("getpass.getpass", return_value=code_raw), contextlib.redirect_stderr(err2):
+            self.assertEqual(client.login(name="amy"), 3)
+        self.assertIn("已过期", err2.getvalue())
+        self.assertIn("人员与账号", err2.getvalue())
+        self.assertNotIn(code_raw, err2.getvalue())
+
     def test_token_files(self):
         # 没有 LABMON_TOKEN：client.token；要管理员的先 admin.token
         os.environ.pop("LABMON_TOKEN")

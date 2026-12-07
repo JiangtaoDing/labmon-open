@@ -2490,7 +2490,7 @@ class Handler(BaseHTTPRequestHandler):
             r = PJ.put_config(pid, body["text"], files, base, owner=who.name, by=f"经看板接口（{who.name}）",
                               ops=U.can_ops(who, self.entry), check_owner=self.guard)
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except PJ.Refused as x:
             return self._json(x.code, {"error": x.msg, **({"ver": x.ver} if x.ver else {})})
         self.board.sync()
@@ -2530,7 +2530,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             out = EH.remove_external(hid, who, force=bool(body.get("force")))
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
         self.board.overview.wake.set()
@@ -2592,7 +2592,7 @@ class Handler(BaseHTTPRequestHandler):
                 code = U.add(s("name"), role, who.name, person=person)
                 self.board.overview.wake.set()
                 return self._json(200, {"code": code,
-                                        "msg": f"加了 {s('name')}：把设置码交给这人，24 小时内在登录页「用设置码设口令」"})
+                                        "msg": f"加了 {s('name')}：把设置码交给这人，24 小时内在登录页「用设置码激活」设口令"})
             if act == "users/public-ops":
                 return self._json(200, {"msg": U.set_public_ops(s("name"), body.get("enabled"), who.name)})
             if act == "users/role":
@@ -2891,7 +2891,7 @@ class Handler(BaseHTTPRequestHandler):
         except EP.EphemeralError as x:
             return self._json(x.code, {"error": x.msg})
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except PJ.Refused as x:
             return self._json(x.code, {"error": x.msg})
         except (DP.Refused, ConfigError) as x:
@@ -3242,7 +3242,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._json(404, {"error": f"不认识的动作 {act}"})
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except (ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
         what = body.get("ids") or [str(body[k]) for k in ("id", "name", "dir") if body.get(k)]
@@ -3301,7 +3301,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self._json(404, {"error": f"不认识的动作 {act}"})
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
         self.board.overview.wake_dirty()
@@ -3400,7 +3400,7 @@ class Handler(BaseHTTPRequestHandler):
             msg = reg_move(str(body.get("to") or ""), items, own=own, who=who) if act == "move" else \
                 reg_rm(str(body.get("host") or ""), items, body.get("home") or None, body.get("project") or None, own=own, who=who)
         except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **x.extra})
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
         log(f"队列登记：{msg}")

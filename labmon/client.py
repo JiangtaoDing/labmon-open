@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import config
 from . import dist
@@ -378,8 +378,8 @@ def login(name: str | None = None, admin: bool = False) -> int:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
     try:
-        name = name or input("看板账号：").strip()
-        pw = getpass.getpass("口令：")
+        name = name or input("看板登录名：").strip()
+        pw = getpass.getpass("口令（自设口令，不是设置码）：")
     except (KeyboardInterrupt, EOFError):
         print("\n[labmon] 取消了", file=sys.stderr)
         return 3
@@ -393,6 +393,22 @@ def login(name: str | None = None, admin: bool = False) -> int:
             why.append(f"{s['url']}：{d.why}")
             continue
         if code != 200:
+            if isinstance(js, dict) and js.get("need_setup"):
+                setup_url = f"{s['url']}/login?setup&name={quote(name, safe='')}"
+                print(
+                    f"[labmon] {js.get('error') or '你输入的是设置码，不是登录口令'}\n"
+                    f"[labmon] 请先在浏览器打开以下链接，用设置码设好个人口令（本次未计入错误次数）：\n"
+                    f"  {setup_url}\n"
+                    f"[labmon] 设好口令后再重新运行 labmon login{' --admin' if admin else ''}。",
+                    file=sys.stderr,
+                )
+                return 3
+            if isinstance(js, dict) and js.get("setup_expired"):
+                print(
+                    f"[labmon] {js.get('error') or '你输入的是已过期的设置码（24 小时有效），请管理员在「人员与账号」里重新生成'}",
+                    file=sys.stderr,
+                )
+                return 3
             print(f"[labmon] 登录不上 {s['url']}：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
             return 3
         try:

@@ -873,7 +873,7 @@ def is_public_standalone(h: dict | None) -> bool:
 
 @_hosts_edit
 def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False) -> str:
-    """「组内服务器 → 人员」里改一个普通用户能用哪些主机（#167/#479/#481）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
+    """「人员与账号」里改一个普通用户能用哪些主机（#167/#479/#481）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
     （去空了删掉这一行）。hosts 里不在主机清单的报错。
     removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，防止管理员保存公共机分配时误删个人机主或共享授权；
     removing=True（users.remove 删号清理）：照常清空 name 在所有主机（含他人共享的个人主机）中的 users 项。返回说明。"""
@@ -1323,7 +1323,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     else:
         missing = [m for m in norm_members if not _account(m)]
         if missing:
-            raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「组内服务器 → 人员」开通账号）")
+            raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「人员与账号」开通账号）")
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
     norm_urp = _UNSET

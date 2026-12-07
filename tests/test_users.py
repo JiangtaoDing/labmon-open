@@ -141,7 +141,7 @@ class LoginTest(UsersBase):
         self.assertIn(U.ACCOUNT, w.scopes)
         with self.assertRaises(U.Denied) as e:
             U.login("boss", "wrong", "lan", t=T0 + 7)
-        self.assertEqual((e.exception.code, e.exception.msg), (401, "名字或口令不对"))
+        self.assertEqual((e.exception.code, e.exception.msg), (401, "登录名或口令不对"))
 
     def test_lock_after_five_failures_then_unlock(self):
         self.admin()
@@ -184,7 +184,7 @@ class LoginTest(UsersBase):
         for i in range(U.FAIL_MAX):
             with self.assertRaises(U.Denied) as e:
                 U.login("ghost", "whatever", "lan", t=T0 + i)
-            self.assertEqual((e.exception.code, e.exception.msg), (401, "名字或口令不对"))
+            self.assertEqual((e.exception.code, e.exception.msg), (401, "登录名或口令不对"))
         with self.assertRaises(U.Denied) as e:
             U.login("ghost", "whatever", "lan", t=T0 + 10)
         self.assertEqual(e.exception.code, 429)
@@ -201,7 +201,7 @@ class LoginTest(UsersBase):
         self.assertEqual(e.exception.code, 400)                            # 口令太短：不算一次输错
         with self.assertRaises(U.Denied) as e:
             U.setup("boss", "AAAA-BBBB-CCCC", "long enough", "lan", t=T0)
-        self.assertEqual((e.exception.code, e.exception.msg), (401, "名字或设置码不对"))
+        self.assertEqual((e.exception.code, e.exception.msg), (401, "登录名或设置码不对"))
         U.setup("boss", code, "long enough", "lan", t=T0 + 1)
         with self.assertRaises(U.Denied):                                  # 用过就作废
             U.setup("boss", code, "another one", "lan", t=T0 + 2)
@@ -210,6 +210,115 @@ class LoginTest(UsersBase):
             U.setup("amy", code2, "long enough", "lan", t=T0 + U.SETUP_S + 1)
         self.assertEqual(e.exception.code, 400)
         self.assertIn("过期", e.exception.msg)
+        self.assertIn("人员与账号", e.exception.msg)
+
+    def test_login_setup_code_fallback_and_security(self):
+        # #841：误将真实设置码当口令填进 login，经完整 PBKDF2 失败 + 锁内复核后精准返回 409 need_setup / 400 setup_expired，
+        # 不累加 fails、不消耗码、不回传原文；输错任意 1 位、不存在账号、已设口令账号或并发失效均统一 401，已锁仍 429
+        self.admin()
+        code = fixtures.add_account("amy", "user", "boss", t=T0)
+        # 先输错 4 次，再输真实设置码（含小写/去连字符/首尾空格）：409 need_setup，fails 保持 4（既不锁号也不清零），不消耗设置码
+        for i in range(U.FAIL_MAX - 1):
+            with self.assertRaises(U.Denied) as e:
+                U.login("amy", f"wrong-pw-{i}", "lan", t=T0 + i)
+            self.assertEqual((e.exception.code, e.exception.msg, e.exception.extra), (401, "登录名或口令不对", {}))
+        variant = f"  {code.lower().replace('-', ' ')}  "
+        with mock.patch.object(U, "_pw_ok", wraps=U._pw_ok) as kdf:
+            with self.assertRaises(U.Denied) as e:
+                U.login("AMY", variant, "lan", t=T0 + 10)
+            self.assertEqual(kdf.call_count, 1)                            # 必须完整跑完 PBKDF2，零时序捷径
+        self.assertEqual(e.exception.code, 409)
+        self.assertEqual(e.exception.extra, {"need_setup": True})
+        self.assertNotIn(code, e.exception.msg)
+        d = json.loads(U.path().read_text())
+        self.assertEqual(d["users"]["amy"].get("fails"), U.FAIL_MAX - 1)   # 不累加也不清零
+        self.assertIsNotNone(d["users"]["amy"].get("setup"))               # 不消耗设置码
+
+        # 差 1 位设置码：零枚举面，仍 401 并触发第 5 次锁定
+        last = code[-1]
+        bad_code = code[:-1] + ("2" if last != "2" else "3")
+        with mock.patch.object(U, "_pw_ok", wraps=U._pw_ok) as kdf:
+            with self.assertRaises(U.Denied) as e:
+                U.login("amy", bad_code, "lan", t=T0 + 11)
+            self.assertEqual(kdf.call_count, 1)
+        self.assertEqual((e.exception.code, e.exception.msg, e.exception.extra), (401, "登录名或口令不对", {}))
+
+        # 已锁定账号传入真实未过期设置码：仍严格 429，不泄露设置码有效
+        with self.assertRaises(U.Denied) as e:
+            U.login("amy", code, "lan", t=T0 + 12)
+        self.assertEqual(e.exception.code, 429)
+        self.assertEqual(e.exception.extra, {})
+
+        # 解锁后同一设置码仍可正常完成 setup 激活，且激活后该码不再触发 need_setup
+        sid, who = U.setup("amy", code, "amy new password", "lan", t=T0 + 12 + U.LOCK_S)
+        self.assertTrue(sid and who == "amy")
+        with self.assertRaises(U.Denied) as e:
+            U.login("amy", code, "lan", t=T0 + 20 + U.LOCK_S)
+        self.assertEqual((e.exception.code, e.exception.msg, e.exception.extra), (401, "登录名或口令不对", {}))
+
+        # 已过期设置码：400 setup_expired，不累加 fails、不消耗 setup、不回传原文
+        code_exp = fixtures.add_account("carol", "user", "boss", t=T0)
+        with self.assertRaises(U.Denied) as e:
+            U.login("carol", code_exp, "lan", t=T0 + U.SETUP_S + 5)
+        self.assertEqual(e.exception.code, 400)
+        self.assertEqual(e.exception.extra, {"setup_expired": True})
+        self.assertIn("人员与账号", e.exception.msg)
+        self.assertNotIn(code_exp, e.exception.msg)
+        d = json.loads(U.path().read_text())
+        self.assertIsNone(d["users"]["carol"].get("fails"))
+        self.assertIsNotNone(d["users"]["carol"].get("setup"))
+
+        # 不存在的账号输入合法设置码形态：401 且完整算 PBKDF2
+        with mock.patch.object(U, "_pw_ok", wraps=U._pw_ok) as kdf:
+            with self.assertRaises(U.Denied) as e:
+                U.login("nonexistent", code_exp, "lan", t=T0 + 5)
+            self.assertEqual(kdf.call_count, 1)
+        self.assertEqual((e.exception.code, e.exception.msg, e.exception.extra), (401, "登录名或口令不对", {}))
+
+    def test_login_setup_code_race_conditions(self):
+        # 并发竞争：在验口令 PBKDF2 期间发生锁定、设置码被消费、被重置换码或账号被删，锁内复核均能安全拦截
+        self.admin()
+        real = U._pw_ok
+
+        # 1. 并发被锁 → 429
+        code1 = fixtures.add_account("r1", "user", "boss", t=T0)
+        def race_lock(stored, pw):
+            with U._edit() as d:
+                d["users"]["r1"]["lock"] = T0 + 10 + U.LOCK_S
+            return real(stored, pw)
+        with mock.patch.object(U, "_pw_ok", race_lock), self.assertRaises(U.Denied) as e:
+            U.login("r1", code1, "lan", t=T0 + 10)
+        self.assertEqual((e.exception.code, e.exception.extra), (429, {}))
+
+        # 2. 并发设置码已被 setup 消费 → 401
+        code2 = fixtures.add_account("r2", "user", "boss", t=T0)
+        def race_consumed(stored, pw):
+            with U._edit() as d:
+                d["users"]["r2"]["setup"] = None
+            return real(stored, pw)
+        with mock.patch.object(U, "_pw_ok", race_consumed), self.assertRaises(U.Denied) as e:
+            U.login("r2", code2, "lan", t=T0 + 10)
+        self.assertEqual((e.exception.code, e.exception.extra), (401, {}))
+
+        # 3. 并发管理员重置换了新码 → 401
+        code3 = fixtures.add_account("r3", "user", "boss", t=T0)
+        def race_reset(stored, pw):
+            with U._edit() as d:
+                _, d["users"]["r3"]["setup"] = U._new_code(T0 + 10)
+            return real(stored, pw)
+        with mock.patch.object(U, "_pw_ok", race_reset), self.assertRaises(U.Denied) as e:
+            U.login("r3", code3, "lan", t=T0 + 10)
+        self.assertEqual((e.exception.code, e.exception.extra), (401, {}))
+
+        # 4. 并发账号被删 → 401
+        code4 = fixtures.add_account("r4", "user", "boss", t=T0)
+        def race_del(stored, pw):
+            with U._edit() as d:
+                d["users"].pop("r4", None)
+            return real(stored, pw)
+        with mock.patch.object(U, "_pw_ok", race_del), self.assertRaises(U.Denied) as e:
+            U.login("r4", code4, "lan", t=T0 + 10)
+        self.assertEqual((e.exception.code, e.exception.extra), (401, {}))
 
     def test_change_pw_logs_out_other_browsers(self):
         a = self.admin()

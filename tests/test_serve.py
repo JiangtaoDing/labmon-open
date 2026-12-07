@@ -2641,6 +2641,39 @@ class AuthTest(unittest.TestCase):
         self.assertFalse([x for x in lines if "hunter2" in x])
         self.assertNotIn("hunter2", U.path().read_text())
 
+    def test_login_setup_code_fallback_http_and_no_secret_leak(self):
+        # #841：HTTP 层 POST /api/login 精准兜底 409 need_setup / 400 setup_expired，零原文回传与零日志泄露
+        fixtures.add_account("boss", "admin", "本机命令行")
+        code = fixtures.add_account("amy", "user", "boss")
+        lines = []
+        with mock.patch("labmon.serve.log", lines.append):
+            st, h, body = self.call(self.lan + "/api/login", {"name": "amy", "password": code})
+        js = json.loads(body)
+        self.assertEqual(st, 409)
+        self.assertTrue(js.get("need_setup"))
+        self.assertNotIn(code, body.decode())
+        self.assertEqual(h.get("Cache-Control"), "no-store")
+        self.assertFalse([x for x in lines if code in x])
+
+        # 差 1 位仍 401 且不含 need_setup
+        bad = code[:-1] + ("2" if code[-1] != "2" else "3")
+        st, _, body = self.call(self.lan + "/api/login", {"name": "amy", "password": bad})
+        js = json.loads(body)
+        self.assertEqual((st, js.get("error")), (401, "登录名或口令不对"))
+        self.assertNotIn("need_setup", js)
+
+        # 未被消耗的设置码仍可完成 /api/setup
+        st, _, _ = self.call(self.lan + "/api/setup", {"name": "amy", "code": code, "password": "amy strong pw"})
+        self.assertEqual(st, 200)
+
+        # 过期设置码返 400 setup_expired 且不回传原文
+        code2 = fixtures.add_account("carol", "user", "本机命令行", t=1000)
+        st, _, body = self.call(self.lan + "/api/login", {"name": "carol", "password": code2})
+        js = json.loads(body)
+        self.assertEqual(st, 400)
+        self.assertTrue(js.get("setup_expired"))
+        self.assertNotIn(code2, body.decode())
+
     def test_routes_table(self):
         from labmon.serve import ROUTES, login_url, route_of, safe_next
         r = route_of("POST", "/something/new")

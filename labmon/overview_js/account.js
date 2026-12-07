@@ -564,7 +564,7 @@ function setupGuideText(name, base, opts = {}) {
   } else {
     loginLines.push(`   - 打开 看板网址/login?setup&name=${encodeURIComponent(name)}`);
   }
-  loginLines.push(`   页面会自动切到「用设置码设口令」并预填登录名 ${name}，填入管理员另发的设置码（24 小时内有效，用一次就作废）和新口令即可。`);
+  loginLines.push(`   页面会自动切到「用设置码激活」并预填登录名 ${name}，填入管理员另发的一次性设置码（注意：设置码不是登录口令，24 小时内有效、用一次就作废）并设置个人口令即可（以后网页登录与 labmon login 均使用你自设的口令）。`);
 
   const lines = [
     `labmon 账号接入指引（登录名：${name}）：`,
@@ -678,7 +678,7 @@ function accShow(k, where, name) {
       <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>${sshRow}
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人（接入指引不含设置码与私钥）。如给实验室服务器，记得把这人的 SSH 公钥加到目标机，或私下另发私钥。`}</div></div>`;
+      : `一次性激活码（<b>不是登录口令</b>），24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，提醒先在登录页「用设置码激活」设个人口令（接入指引不含设置码与私钥）。如给实验室服务器，记得把这人的 SSH 公钥加到目标机，或私下另发私钥。`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");

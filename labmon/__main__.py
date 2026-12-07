@@ -50,8 +50,8 @@
     labmon serve   [--port P] [--public-port Q]             看板服务：按登记的项目定时采集 + HTTP，要登录（见 serve.py；Q 是给隧道接的公网入口）
     labmon service install|status|restart|stop              用 launchd（macOS）或 systemd 用户单元（Linux）托管 serve（见 service.py）
     labmon render  -c monitor.toml [--out DIR]              只用上次的 snapshot.json 重新渲染页面（改页面时用）
-    labmon user person <人员名> | add <账号> --person <人员名> [--admin] | reset <名字> | remove <名字> | list | token <名字> --scope S --out 文件   看板账号（见 users.py；在看板这台机器上直接改，
-                                                            只认服务的账号本人；加人与重置打出设置码，令牌只写进文件。别的账号操作在页面「组内服务器 → 人员」）
+    labmon user person <人员名> | add <账号> --person <人员名> [--admin] | reset <登录名> | remove <登录名> | list | token <登录名> --scope S --out 文件   看板账号（见 users.py；在看板这台机器上直接改，
+                                                            只认服务的账号本人；加人与重置打出设置码，令牌只写进文件。别的账号操作在页面「人员与账号」）
     labmon fleet [status [id]] | probe <id>                  组内服务器（只读监控，见 fleet.py）：各台现状；立即探一台并列出 GPU 进程与归类
     labmon fleet boot [id] | import <id> <Json 文件>         组内服务器的开机参数：查看；导入网页作业详情里复制的 Json 文件
     labmon secret set|rm platform [--user 账号]               平台密码：在看板服务这台机器上放一次（macOS 钥匙串，Linux 600 权限的文件；输入不回显，见 platform.py）
@@ -423,10 +423,10 @@ def cmd_borrow(argv: list[str]) -> int:
 
 def cmd_user(argv: list[str]) -> int:
     """labmon user：看板账号（#160，users.py）。在看板服务这台机器上直接改 users.json，只认服务的账号本人（users.local_ok）：
-    建第一个管理员、忘了口令时重置、给脚本建令牌。别的账号操作（加人、改角色、吊销）在页面「组内服务器 → 人员」。"""
+    建第一个管理员、忘了口令时重置、给脚本建令牌。别的账号操作（加人、改角色、吊销）在页面「人员与账号」。"""
     ap = argparse.ArgumentParser(prog="labmon user", description="看板账号：在看板服务这台机器上直接改，只认服务的账号本人")
     sub = ap.add_subparsers(dest="act", required=True)
-    p = sub.add_parser("add", help="加账号，打出设置码（24 小时有效）：打开看板登录页「用设置码设口令」")
+    p = sub.add_parser("add", help="加账号，打出设置码（24 小时有效）：打开看板登录页「用设置码激活」设口令")
     p.add_argument("name")
     p.add_argument("--admin", action="store_true", help="管理员（还没有管理员时第一个账号必须是）")
     p.add_argument("--person", required=True, help="已登记的组内人员")
@@ -460,8 +460,8 @@ def cmd_user(argv: list[str]) -> int:
             print(f"[labmon] {U.bind_person(a.name, a.person, '本机命令行')}")
         elif a.act in ("add", "reset"):
             code = U.add(a.name, "admin" if a.admin else "user", "本机命令行", person=a.person) if a.act == "add" else U.reset(a.name, "本机命令行", self_ok=True, keep_tokens=a.keep_tokens)
-            print(f"[labmon] {'加了' if a.act == 'add' else '重置了'} {a.name}。设置码 {code}（24 小时内有效，用一次作废）：\n"
-                  f"  打开看板 http://127.0.0.1:{PORT}/ → 登录页「用设置码设口令」，填名字、设置码与新口令（至少 {U.PW_MIN} 个字符）")
+            print(f"[labmon] {'加了' if a.act == 'add' else '重置了'} {a.name}。设置码 {code}（一次性激活码，不是登录口令，24 小时内有效，用一次作废）：\n"
+                  f"  打开看板 http://127.0.0.1:{PORT}/login?setup&name={quote(a.name, safe='')}（登录页「用设置码激活」），填登录名、设置码与新口令（至少 {U.PW_MIN} 个字符）")
         elif a.act == "remove":
             print(f"[labmon] {U.remove(a.name, '本机命令行')}")
         elif a.act == "public-ops":

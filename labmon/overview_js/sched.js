@@ -1408,7 +1408,7 @@ function poolDrawer(id) {
        <div class="pl-list">
          <label class="pl-row"><input type="checkbox" data-plf="allMembers"${f.allMembers ? " checked" : ""}${dis}>
            <span class="pl-m"><span class="pl-t"><b>全部普通用户（<code>*</code>）</b></span><span class="sm mut">允许所有已开通的普通用户经池入口提交任务</span></span></label>
-         ${memRows || `<div class="empty">还没有已开通的普通用户账号（可在「组内服务器 → 人员」开通）。</div>`}
+         ${memRows || `<div class="empty">还没有已开通的普通用户账号（可在「人员与账号」开通）。</div>`}
        </div>`;
 
   // 多用户调度权重可视化区（#455）：选好成员后实时预览彩色分段条，支持步进、点击直输、滑块、快捷档与一键恢复均分

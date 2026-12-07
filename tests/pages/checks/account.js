@@ -605,12 +605,12 @@ module.exports = function register(ctx) {
     const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "p/proj-a/", pw_min: 8, lock_min: 15, fails: 5}, {filename: "login.js", hash: "#/host/srv-a"});
     L.location.href = "http://127.0.0.1:8765/login?next=p%2Fproj-a%2F#/host/srv-a";
     run(L, `SF = []; OK = false; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]);
-      return Promise.resolve(OK ? {ok: true, status: 200, json: () => Promise.resolve({name: "boss", msg: "已登录"})} : {ok: false, status: 401, json: () => Promise.resolve({error: "名字或口令不对"})}); }`);
+      return Promise.resolve(OK ? {ok: true, status: 200, json: () => Promise.resolve({name: "boss", msg: "已登录"})} : {ok: false, status: 401, json: () => Promise.resolve({error: "登录名或口令不对"})}); }`);
     el(L, "name").value = "boss"; el(L, "pw").value = "wrong";
     fire(L, "submit", {closest: () => null});
     await new Promise(r => setImmediate(r));
     ok(run(L, "JSON.stringify(SF[0])") === JSON.stringify(["api/login", {name: "boss", password: "wrong"}]), "请求：" + run(L, "JSON.stringify(SF)"));
-    ok(el(L, "msg").textContent === "名字或口令不对" && el(L, "pw").value === "", "失败：" + el(L, "msg").textContent);
+    ok(el(L, "msg").textContent === "登录名或口令不对" && el(L, "pw").value === "", "失败：" + el(L, "msg").textContent);
     // 看板服务正在重启（#177）：不自动重发（输错要计数、设置码只能用一次），说一句再点，不露浏览器的原始报错
     run(L, `F0 = fetch; NF = 0; fetch = () => { NF++; return Promise.reject(new TypeError("Load failed")); }`); el(L, "pw").value = "right-pass";
     fire(L, "submit", {closest: () => null});
@@ -1339,12 +1339,14 @@ module.exports = function register(ctx) {
     has(amyDrw, "所属算力池"); has(amyDrw, "GPU 池"); has(amyDrw, "pool:gpu");
     ok(!amyDrw.includes("未分配主机"), "有所属算力池的账号不应再显示误导性的「未分配主机」");
 
-    // 4. 设置码面板提供「复制接入指引」（动态 URL、不含设置码原文、提醒勿发给 AI）
+    // 4. 设置码面板提供「复制接入指引」（动态 URL、不含设置码原文、提醒勿发给 AI、保持 3 按钮精简并强调不是登录口令）
     run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-9999"}');
     const codeDrw = page(A, "#/admin/users/amy"); clean(codeDrw, "设置码面板接入指引");
-    has(codeDrw, "复制设置码"); has(codeDrw, "复制接入指引");
+    has(codeDrw, "复制设置码"); has(codeDrw, "复制接入指引"); has(codeDrw, "知道了"); has(codeDrw, "不是登录口令");
+    const secretBlock = codeDrw.match(/<div class="secret"[\s\S]*?<\/div><\/div>/)?.[0] || "";
+    ok((secretBlock.match(/<button\b/g) || []).length === 3, "设置码面板应保持 3 按钮精简");
     const guide = run(A, 'setupGuideText("amy", "https://board.example/pfx/")');
-    has(guide, "https://board.example/pfx"); has(guide, "用设置码设口令"); has(guide, "不发给 AI"); has(guide, "上传代码用的 SSH 登录"); has(guide, "复制给 AI 的上手指令");
+    has(guide, "https://board.example/pfx"); has(guide, "用设置码激活"); has(guide, "不是登录口令"); has(guide, "不发给 AI"); has(guide, "上传代码用的 SSH 登录"); has(guide, "复制给 AI 的上手指令");
     ok(!guide.includes("入口机") && !guide.includes("共享盘"), "接入指引不应写内部细节");
     ok(!guide.includes("SECRET-CODE-9999"), "接入指引不应包含设置码原文");
 
@@ -1584,7 +1586,7 @@ module.exports = function register(ctx) {
     const lh = el(L, "app").innerHTML; clean(lh, "#822 login.html ?setup&name=");
     has(lh, ">登录名</label>", "login.html 表单标签应改为「登录名」");
     ok(!lh.includes(">名字</label>"), "login.html 不应残留旧标签「名字」");
-    has(lh, 'aria-selected="true" data-mode="setup"', "?setup 应默认切到「用设置码设口令」");
+    has(lh, 'aria-selected="true" data-mode="setup"', "?setup 应默认切到「用设置码激活」");
     ok(el(L, "name").value === "amy", "?name=amy 应自动预填到 #name，实际：" + el(L, "name").value);
     el(L, "name").value = "";
     fire(L, "submit", {closest: () => null});
@@ -1728,5 +1730,75 @@ module.exports = function register(ctx) {
     // 5. 离开人员页后 ACC.guideHost 被清空
     page(A, "#/");
     ok(run(A, "Object.keys(ACC.guideHost).length === 0"), "离开人员页应清空 ACC.guideHost");
+  });
+
+  ta("auth", "#841 登录页体验优化：等宽分段条、实时防错提示（不禁用按钮）、内存带入不进 URL、need_setup 自动跳转与 setup_expired 处理", async () => {
+    // 1. 普通登录态：50%/50% 分段条、口令防错 placeholder、醒目新手横条、无过时文案
+    const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "", pw_min: 8, lock_min: 15, fails: 5},
+      {filename: "login.js", path: "/login", search: "", hash: ""});
+    const h0 = el(L, "app").innerHTML; clean(h0, "#841 登录页普通态");
+    has(h0, ">账号登录</button>");
+    has(h0, ">用设置码激活</button>");
+    has(h0, 'placeholder="你自设的口令（不是设置码）"');
+    has(h0, "首次使用或刚重置口令？");
+    has(h0, "用设置码设口令 →");
+    has(h0, "人员与账号");
+    ok(!h0.includes("组内服务器 → 人员"), "登录页不应残留过时路径「组内服务器 → 人员」");
+    ok(el(L, "code-tip").hidden === true, "空口令时设置码提示应隐藏");
+
+    // 2. 实时防错：输入合法 Base32 XXXX-XXXX-XXXX 形态显示温和引导条且不禁用登录按钮；非合法字符不误触发
+    el(L, "name").value = "amy";
+    el(L, "pw").value = "0000-1111-OOOO";   // 含 0/1/O 非合法 Base32 字符
+    fire(L, "input", el(L, "pw"));
+    ok(el(L, "code-tip").hidden === true, "非法 Base32 字符不应触发设置码提示");
+    el(L, "pw").value = "ABCD-EFGH-JKLM";
+    fire(L, "input", el(L, "pw"));
+    ok(el(L, "code-tip").hidden === false, "输入合法 XXXX-XXXX-XXXX 设置码形态应即时显示提示条");
+    ok(!el(L, "go").disabled, "实时提示条不得禁用登录按钮");
+
+    // 3. 点击「带去设口令 →」：仅在内存带入登录名与设置码、焦点直落 #pw、绝不写进 URL
+    run(L, `FOC = null; for (const id of ["name", "code", "pw", "pw2", "go"]) { const e = document.getElementById(id); e.focus = () => { FOC = id; }; }`);
+    const carryBtn = {dataset: {carrySetup: ""}, closest: q => q === "[data-carry-setup]" ? carryBtn : null};
+    fire(L, "click", carryBtn);
+    ok(run(L, "MODE") === "setup", "点「带去设口令 →」应切到激活态");
+    ok(el(L, "name").value === "amy" && el(L, "code").value === "ABCD-EFGH-JKLM" && el(L, "pw").value === "",
+      "应预填登录名与设置码并清空新口令框");
+    ok(run(L, "FOC") === "pw", "焦点应直落 #pw（新口令框），实际：" + run(L, "FOC"));
+    ok(!L.location.href.includes("ABCD-EFGH-JKLM") && !L.location.search.includes("ABCD-EFGH-JKLM"),
+      "设置码绝不能写进 URL");
+    const hSetup = el(L, "app").innerHTML; clean(hSetup, "#841 激活态");
+    has(hSetup, "填设置码"); has(hSetup, "设个人口令"); has(hSetup, "自动登录");
+    has(hSetup, "已为你把设置码带到这里");
+
+    // 4. 切回登录态时清除引导条且不把激活态字段串带回登录态密码框
+    const loginTab = {dataset: {mode: "login"}, closest: q => q === "[data-mode]" ? loginTab : null};
+    fire(L, "click", loginTab);
+    ok(run(L, "MODE") === "login" && el(L, "pw").value === "", "切回登录态应清空口令框");
+    ok(!el(L, "app").innerHTML.includes("已为你把设置码带到这里"), "切回登录态应清除激活引导条");
+
+    // 5. 后端返回 409 need_setup：内存自动切激活态、预填登录名与设置码、焦点直落 #pw、URL 不含设置码
+    el(L, "name").value = "amy";
+    el(L, "pw").value = "WXYZ-2345-6789";
+    run(L, `FOC = null; for (const id of ["name", "code", "pw", "pw2", "go"]) { const e = document.getElementById(id); e.focus = () => { FOC = id; }; }
+      RESP = {ok: false, status: 409, json: () => Promise.resolve({error: "你输入的是设置码，不是登录口令", need_setup: true})};
+      fetch = () => Promise.resolve(RESP);`);
+    fire(L, "submit", {closest: () => null});
+    await new Promise(r => setImmediate(r));
+    ok(run(L, "MODE") === "setup", "收到 need_setup 应自动切至激活态");
+    ok(el(L, "name").value === "amy" && el(L, "code").value === "WXYZ-2345-6789" && el(L, "pw").value === "",
+      "need_setup 应预填登录名与设置码并清空新口令框");
+    ok(run(L, "FOC") === "pw", "need_setup 后焦点应直落 #pw，实际：" + run(L, "FOC"));
+    has(el(L, "app").innerHTML, "本次未计入错误次数");
+    ok(!L.location.href.includes("WXYZ-2345-6789"), "need_setup 跳转不得把设置码写入 URL");
+
+    // 6. 后端返回 400 setup_expired：留在登录态显示过期提示并清空口令框
+    fire(L, "click", loginTab);
+    el(L, "name").value = "amy";
+    el(L, "pw").value = "WXYZ-2345-6789";
+    run(L, `RESP = {ok: false, status: 400, json: () => Promise.resolve({error: "你输入的是已过期的设置码（24 小时有效），请管理员在「人员与账号」里重新生成", setup_expired: true})};`);
+    fire(L, "submit", {closest: () => null});
+    await new Promise(r => setImmediate(r));
+    ok(run(L, "MODE") === "login", "setup_expired 应留在登录态");
+    ok(el(L, "pw").value === "" && el(L, "msg").textContent.includes("已过期"), "setup_expired 应清口令并显示过期提示");
   });
 };

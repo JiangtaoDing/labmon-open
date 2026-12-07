@@ -641,7 +641,7 @@ class PreviewTest(unittest.TestCase):
                 me = json.loads(Path(out, "api", "me.json").read_text())
                 self.assertEqual((me["name"], me["entry"], me["ops"]), {"admin": ("boss", "lan", True), "public": ("boss", "public", False), "user": ("amy", "lan", False), "empty": ("carol", "lan", False)}[who])
                 self.assertEqual(Path(out, "api", "users.json").exists(), who in ("admin", "public"))
-                self.assertIn("用设置码设口令", Path(out, "login.html").read_text())
+                self.assertIn("用设置码激活", Path(out, "login.html").read_text())
                 for f in [Path(out, "index.html")] + [Path(out, "p", i, "index.html") for i in ids]:
                     self.assertNotIn("/*__ME__*/null", f.read_text(), f)
                 ov = json.loads(Path(out, "overview.json").read_text())

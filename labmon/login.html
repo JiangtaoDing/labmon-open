@@ -7,50 +7,76 @@
 <title>登录 · labmon</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23378ADD'/%3E%3Crect x='7' y='15' width='4.5' height='10' rx='1.5' fill='%23fff'/%3E%3Crect x='13.75' y='10' width='4.5' height='15' rx='1.5' fill='%23fff'/%3E%3Crect x='20.5' y='18' width='4.5' height='7' rx='1.5' fill='%23fff' opacity='.55'/%3E%3Ccircle cx='22.75' cy='10' r='2.6' fill='%235DCAA5'/%3E%3C/svg%3E">
 <style>
-/* 登录页（#160）：看板服务的 /login，配色与工作台同一套 */
+/* 登录页（#160、#841）：看板服务的 /login，配色与工作台同一套 */
 :root {
   --bg: #f4f5f7; --card: #ffffff; --fg: #1d2330; --muted: #6b7280; --faint: #9aa1ab; --line: #e4e7ec; --soft: #eef0f3;
-  --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd;
+  --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --tab-on: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #121519; --card: #1b1f26; --fg: #e6e8ec; --muted: #9aa3ae; --faint: #6b7380; --line: #2b3139; --soft: #242a32;
-          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; }
+          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --tab-on: #2c3340; }
 }
 * { box-sizing: border-box; }
 html, body { min-height: 100%; overflow-x: clip; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
        display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px 16px calc(24px + env(safe-area-inset-bottom)); }
-.box { width: 100%; max-width: 380px; }
+.box { width: 100%; max-width: 400px; }
 .brand { display: flex; align-items: center; gap: 10px; margin: 0 4px 18px; }
 .brand svg { width: 34px; height: 34px; flex: none; }
 .brand b { font-size: 18px; letter-spacing: .2px; }
 .brand span { display: block; font-size: 12px; color: var(--muted); }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 6px 22px 22px; box-shadow: 0 10px 30px rgba(15, 23, 42, .06); }
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 -22px 18px; padding: 0 18px; }
-.tabs button { border: 0; background: none; font: inherit; font-size: 13.5px; color: var(--muted); padding: 12px 6px 10px; margin-bottom: -1px;
-               border-bottom: 2px solid transparent; cursor: pointer; }
-.tabs button[aria-selected="true"] { color: var(--fg); font-weight: 600; border-bottom-color: var(--accent); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 22px 22px; box-shadow: 0 10px 30px rgba(15, 23, 42, .06); }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--soft); border: 1px solid var(--line); border-radius: 10px; padding: 4px; margin: 0 0 18px; }
+.tabs button { border: 0; background: transparent; font: inherit; font-size: 13.5px; font-weight: 500; color: var(--muted); min-height: 40px; padding: 8px 10px;
+               border-radius: 7px; cursor: pointer; transition: background .15s, color .15s, box-shadow .15s; }
+.tabs button:hover:not([aria-selected="true"]) { color: var(--fg); }
+.tabs button[aria-selected="true"] { background: var(--tab-on); color: var(--fg); font-weight: 600; box-shadow: 0 1px 3px rgba(15, 23, 42, .12); }
+.steps { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin: -4px 0 14px; padding: 8px 10px; border-radius: 9px;
+         background: color-mix(in srgb, var(--accent) 6%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--line));
+         font-size: 12px; color: var(--muted); }
+.steps .st { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.steps .st b { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 50%;
+               background: color-mix(in srgb, var(--accent) 16%, var(--card)); color: var(--accent); font-size: 11px; font-weight: 600; }
+.steps .arr { color: var(--faint); font-size: 11px; }
+.banner { margin-bottom: 14px; padding: 10px 12px; border-radius: 9px; font-size: 13px; line-height: 1.55;
+          background: color-mix(in srgb, var(--accent) 10%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line)); color: var(--fg); }
 label { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 5px; }
 label:first-of-type { margin-top: 0; }
 input { width: 100%; font: inherit; font-size: 15px; min-height: 40px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px;
         background: var(--card); color: var(--fg); outline: none; }
+input::placeholder { color: var(--faint); }
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
 input.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; text-transform: uppercase; }
+.code-tip { margin-top: 8px; padding: 9px 11px; border-radius: 9px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+            background: color-mix(in srgb, var(--warn) 10%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+            font-size: 12.5px; color: var(--fg); line-height: 1.45; }
+.code-tip[hidden] { display: none; }
+.tip-btn { border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); background: var(--card); color: var(--warn); font: inherit; font-size: 12.5px;
+           font-weight: 600; padding: 5px 10px; min-height: 32px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.tip-btn:hover { background: color-mix(in srgb, var(--warn) 12%, var(--card)); }
 .go { width: 100%; margin-top: 18px; min-height: 42px; border: 1px solid var(--accent); background: var(--accent); color: #fff; font: inherit; font-size: 15px;
       font-weight: 600; border-radius: 9px; cursor: pointer; }
 .go:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 86%, #000); }
 .go:disabled { opacity: .6; cursor: default; }
 .msg { margin-top: 12px; font-size: 13px; line-height: 1.55; min-height: 0; }
+.msg:empty { margin-top: 0; }
 .msg.bad { color: var(--bad); }
 .msg.ok { color: var(--ok); }
+.newbie { margin-top: 14px; padding: 10px 12px; border-radius: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          background: color-mix(in srgb, var(--accent) 7%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line)); font-size: 13px; }
+.newbie span { color: var(--fg); font-weight: 500; }
+.newbie-btn { border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line)); background: var(--card); color: var(--accent); font: inherit; font-size: 12.5px;
+              font-weight: 600; padding: 6px 11px; min-height: 34px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.newbie-btn:hover { background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
 .hint { font-size: 12.5px; color: var(--muted); line-height: 1.6; margin-top: 14px; }
 .empty { background: color-mix(in srgb, var(--warn) 10%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); border-radius: 10px;
          padding: 10px 12px; font-size: 13px; line-height: 1.6; margin-bottom: 14px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--soft); border-radius: 5px; padding: 1px 5px; overflow-wrap: anywhere; }
 .foot { text-align: center; font-size: 12px; color: var(--faint); margin-top: 14px; }
 @media (max-width: 600px) {
-  .card { padding: 6px 16px 18px; }
-  .tabs { margin: 0 -16px 16px; padding: 0 12px; }
+  .card { padding: 14px 16px 18px; }
+  .tabs { margin: 0 0 16px; }
+  .steps { padding: 7px 8px; font-size: 11.5px; }
   input { font-size: 16px; }
 }
 </style>
@@ -67,47 +93,87 @@ const QS = new URLSearchParams(location.search);
 let MODE = QS.get("setup") != null || D.empty ? "setup" : "login";
 const PREFILL_NAME = (QS.get("name") || "").trim();
 let NAME_SEEDED = false;
+let BANNER = "";
+// 3 段 4 位合法 Base32 字符（与后端 users.CODE_ABC 一致，去掉易混的 0 O 1 I），仅用于前端实时防错提示，不禁用登录按钮
+const SETUP_CODE_RE = /^\s*[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}\s*$/i;
 const LOGO = `<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#378ADD"/><rect x="7" y="15" width="4.5" height="10" rx="1.5" fill="#fff"/><rect x="13.75" y="10" width="4.5" height="15" rx="1.5" fill="#fff"/><rect x="20.5" y="18" width="4.5" height="7" rx="1.5" fill="#fff" opacity=".55"/><circle cx="22.75" cy="10" r="2.6" fill="#5DCAA5"/></svg>`;
 const field = (id, lab, attrs) => `<label for="${id}">${lab}</label><input id="${id}" ${attrs}>`;
 
-function render(msg = "", cls = "bad") {
-  const keep = {};
-  for (const el of document.querySelectorAll("#app input")) keep[el.id] = el.value;
-  if (!NAME_SEEDED && PREFILL_NAME && !keep.name) keep.name = PREFILL_NAME;
+function syncCodeTip() {
+  const tip = document.getElementById("code-tip");
+  if (!tip) return;
+  const pw = document.getElementById("pw")?.value || "";
+  tip.hidden = MODE !== "login" || !SETUP_CODE_RE.test(pw);
+}
+
+function render(msg = "", cls = "bad", opts = {}) {
+  const prevName = opts.name !== undefined ? opts.name : (document.getElementById("name")?.value || "");
+  const nameVal = prevName || (!NAME_SEEDED && PREFILL_NAME ? PREFILL_NAME : "");
   NAME_SEEDED = true;
+  const codeVal = opts.code !== undefined ? opts.code : (MODE === "setup" && !opts.modeChanged ? (document.getElementById("code")?.value || "") : "");
+  if (opts.banner !== undefined) BANNER = opts.banner;
   const login = MODE === "login";
   document.getElementById("app").innerHTML = `
     <div class="brand">${LOGO}<div><b>labmon 看板</b><span>${esc(D.entry_name)}</span></div></div>
     <div class="card">
       <div class="tabs" role="tablist">
-        <button type="button" role="tab" aria-selected="${login}" data-mode="login">登录</button>
-        <button type="button" role="tab" aria-selected="${!login}" data-mode="setup">用设置码设口令</button>
+        <button type="button" role="tab" aria-selected="${login}" data-mode="login">账号登录</button>
+        <button type="button" role="tab" aria-selected="${!login}" data-mode="setup">用设置码激活</button>
       </div>
       ${D.empty ? `<div class="empty">还没有账号。在跑看板的这台机器的终端里先登记组内人员，再开通第一个管理员：<br><code>labmon user person &lt;人员名&gt;</code>，再用 <code>labmon user add &lt;账号&gt; --person &lt;人员名&gt; --admin</code><br>把它打出的设置码填到下面，设好口令就登录了。</div>` : ""}
+      ${!login ? `<div class="steps" aria-label="激活步骤"><span class="st"><b>1</b>填设置码</span><span class="arr" aria-hidden="true">→</span><span class="st"><b>2</b>设个人口令</span><span class="arr" aria-hidden="true">→</span><span class="st"><b>3</b>自动登录</span></div>` : ""}
+      ${!login && BANNER ? `<div class="banner" id="banner" role="status">${esc(BANNER)}</div>` : ""}
       <form id="f" method="post" autocomplete="on" novalidate>
         ${field("name", "登录名", `name="username" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="管理员给的英文登录名" required`)}
-        ${login ? field("pw", "口令", `name="password" type="password" autocomplete="current-password" required`)
-                : field("code", "设置码", `class="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" required`)
-                  + field("pw", "新口令", `name="password" type="password" autocomplete="new-password" minlength="${D.pw_min}" required`)
-                  + field("pw2", "再输一遍", `type="password" autocomplete="new-password" required`)}
+        ${login
+          ? field("pw", "口令", `name="password" type="password" autocomplete="current-password" placeholder="你自设的口令（不是设置码）" required`)
+            + `<div class="code-tip" id="code-tip" role="status" hidden><span>看起来这是一次性设置码，不是登录口令</span><button type="button" class="tip-btn" data-carry-setup>带去设口令 →</button></div>`
+          : field("code", "设置码", `class="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" required`)
+            + field("pw", "新口令", `name="password" type="password" autocomplete="new-password" minlength="${D.pw_min}" placeholder="至少 ${D.pw_min} 位，以后用这个口令登录" required`)
+            + field("pw2", "再输一遍", `type="password" autocomplete="new-password" placeholder="再次输入新口令" required`)}
         <button class="go" id="go" type="submit">${login ? "登录" : "设好口令并登录"}</button>
         <div class="msg ${cls}" id="msg" role="status">${esc(msg)}</div>
       </form>
+      ${login ? `<div class="newbie"><span>首次使用或刚重置口令？</span><button type="button" class="newbie-btn" data-mode="setup">用设置码设口令 →</button></div>` : ""}
       <div class="hint">${login
-        ? `忘了口令：请管理员在「组内服务器 → 人员」里重置，拿到设置码后在「用设置码设口令」里设新的。连着输错 ${D.fails} 次锁 ${D.lock_min} 分钟。`
-        : `设置码由管理员在「组内服务器 → 人员」的详情里开通账号或重置口令时给出（命令行 <code>labmon user add</code>、<code>labmon user reset</code> 也行），24 小时内有效、用一次就作废。口令至少 ${D.pw_min} 个字符。`}</div>
+        ? `忘了口令：请管理员在「人员与账号」里重置，拿到设置码后在「用设置码激活」里设新的。连着输错 ${D.fails} 次锁 ${D.lock_min} 分钟。`
+        : `设置码是一次性激活码（不是登录口令），由管理员在「人员与账号」详情里开通账号或重置口令时给出（命令行 <code>labmon user add</code>、<code>labmon user reset</code> 也行），24 小时内有效、用一次就作废。口令至少 ${D.pw_min} 个字符。`}</div>
     </div>
     <div class="foot">登录后 30 天内这个浏览器不用再登录</div>`;
-  for (const [k, v] of Object.entries(keep)) { const el = document.getElementById(k); if (el) el.value = v; }
-  const first = [...document.querySelectorAll("#app input")].find(el => !el.value);
-  (first || document.getElementById("go"))?.focus?.();
+  const nameEl = document.getElementById("name");
+  if (nameEl) nameEl.value = nameVal;
+  const codeEl = document.getElementById("code");
+  if (codeEl) codeEl.value = login ? "" : codeVal;
+  for (const id of ["pw", "pw2"]) { const el = document.getElementById(id); if (el) el.value = ""; }
+  syncCodeTip();
+  const focusTarget = opts.focus
+    ? document.getElementById(opts.focus)
+    : (login ? (!nameVal ? nameEl : document.getElementById("pw"))
+             : (!nameVal ? nameEl : (!codeVal ? codeEl : document.getElementById("pw"))));
+  (focusTarget || document.getElementById("go"))?.focus?.();
 }
 
+document.addEventListener("input", e => {
+  if (e.target?.id === "pw") syncCodeTip();
+});
+
 document.addEventListener("click", e => {
+  const carry = e.target.closest?.("[data-carry-setup]");
+  if (carry && MODE === "login") {
+    const name = (document.getElementById("name")?.value || "").trim();
+    const code = (document.getElementById("pw")?.value || "").trim();
+    MODE = "setup";
+    render("", "bad", {
+      modeChanged: true, name, code,
+      banner: "已为你把设置码带到这里，下面设一个个人口令并登录即可（以后用这个新口令登录）。",
+      focus: name ? "pw" : "name",
+    });
+    return;
+  }
   const b = e.target.closest?.("[data-mode]");
   if (!b || b.dataset.mode === MODE) return;
   MODE = b.dataset.mode;
-  render();
+  render("", "bad", {modeChanged: true, banner: ""});
 });
 
 document.addEventListener("submit", async e => {
@@ -115,23 +181,35 @@ document.addEventListener("submit", async e => {
   const v = id => document.getElementById(id)?.value || "";
   const say = (m, c = "bad") => { const el = document.getElementById("msg"); el.className = "msg " + c; el.textContent = m; };
   const name = v("name").trim();
+  const rawPw = v("pw");
   if (!name) return say("要填登录名");
-  if (MODE === "login" && !v("pw")) return say("要填口令");
+  if (MODE === "login" && !rawPw) return say("要填口令");
   if (MODE === "setup") {
     if (!v("code").trim()) return say("要填设置码");
-    if (v("pw").length < D.pw_min) return say(`口令至少 ${D.pw_min} 个字符`);
-    if (v("pw") !== v("pw2")) return say("两遍口令不一样");
+    if (rawPw.length < D.pw_min) return say(`口令至少 ${D.pw_min} 个字符`);
+    if (rawPw !== v("pw2")) return say("两遍口令不一样");
   }
   const go = document.getElementById("go");
   go.disabled = true;
   say(MODE === "login" ? "正在登录…" : "正在设口令…", "");
   try {
     const r = await postJSON(MODE === "login" ? "api/login" : "api/setup",
-                             MODE === "login" ? {name, password: v("pw")} : {name, code: v("code"), password: v("pw")});
+                             MODE === "login" ? {name, password: rawPw} : {name, code: v("code"), password: rawPw});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
+      if (MODE === "login" && j.need_setup === true) {
+        // 仅在内存里把刚填的登录名与设置码带去激活态，绝不写进 URL 或本地存储
+        MODE = "setup";
+        render("", "bad", {
+          modeChanged: true, name, code: rawPw.trim(),
+          banner: "你刚输入的是设置码，不是登录口令——已自动切到这里并填好，直接设置个人口令即可（本次未计入错误次数）。",
+          focus: "pw",
+        });
+        return;
+      }
       go.disabled = false;
       for (const id of ["pw", "pw2"]) { const el = document.getElementById(id); if (el) el.value = ""; }
+      syncCodeTip();
       say(j.error || `没成功（${r.status}）`);
       document.getElementById(MODE === "login" ? "pw" : "code")?.focus?.();
       return;

@@ -55,7 +55,7 @@ ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推
 
 - 账号存在状态根目录下的 `users.json`（权限 600）：口令只存 PBKDF2-SHA256 加盐的哈希（`pbkdf2_sha256$轮数$盐$哈希`，60 万轮，比对用常数时间），设置码、会话、令牌只存 SHA-256。原文不落盘、不打印、不进日志与记录。
 - 名字：字母开头，只用字母、数字与 `_ . -`，最多 32 个；不分大小写认。口令至少 8 个字符。
-- **设置码**：加人、重置口令时给出（`XXXX-XXXX-XXXX`），24 小时内有效、用一次作废。拿到的人在登录页「用设置码设口令」里设口令，设好就登录。
+- **设置码**：加人、重置口令时给出（`XXXX-XXXX-XXXX`），是一次性激活码（不是登录口令），24 小时内有效、用一次作废。拿到的人在登录页「用设置码激活」里设口令，设好就登录。若误将真实未过期设置码当成口令提交给 `POST /api/login`，服务端在跑完锁定检查与完整 PBKDF2 后，仅当“真实登录名 + 60-bit 真实设置码”同时常数时间匹配（并在锁内复核未锁定且 `setup` 未变更）时返回 `409 {"error": "...", "need_setup": true}`（已过期返回 `400 {"error": "...", "setup_expired": true}`），不累加失败次数、不消耗设置码、不回传设置码原文；输错任意一方仍统一返回 `401 {"error": "登录名或口令不对"}` 并累加失败次数，零新增账号枚举面。
 - **登录限速**：同一名字连着输错 5 次（口令与设置码一起算）锁 15 分钟，锁记在文件里、重启不清；同时发来的几次也算数：验完写之前按文件里最新的状态再查一次锁，已经锁上的对了也不收。不存在的名字同样计数、同样的回话、同样算一次 PBKDF2，试不出哪些名字存在。
 - 最后一个管理员撤不掉、删不掉；页面上不能删自己、不能重置自己（改自己的口令在「我的账号」）。
 - 每一笔账号改动（加人、改角色、重置、吊销、删除、建令牌、连着输错被锁）记进记录页「配置改动」（事件种类 `account`，只有管理员看得到）。
@@ -188,7 +188,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 | 请求 | 回 |
 |---|---|
-| `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}` |
+| `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}`；若口令未过但精确匹配该账号真实未过期设置码（锁内复核未锁定且 `setup` 未变更），回 `409 {"error", "need_setup": true}`（已过期回 `400 {"error", "setup_expired": true}`），不计错、不消耗码、不回传原文 |
 | `POST /api/setup {"name", "code", "password"}` | 用设置码设口令并登录，同上 |
 | `POST /api/logout` | 删掉这个会话、清 Cookie |
 | `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "avatar_v"（本人自定义头像版本哈希，未设为 `null`，#458）, "fleet_person"（本账号绑定的组内人员名，#211）, "commit"（在跑的代码是哪个提交，#164）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据，#435）}`；普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`，#352、#370） |
@@ -398,7 +398,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 ## 第一次用
 
 1. 在看板服务主机运行 `labmon user person <人员名>`，再运行 `labmon user add <账号> --person <人员名> --admin`，记下设置码。
-2. 打开 `http://127.0.0.1:8765/` → 登录页「用设置码设口令」→ 名字、设置码、新口令 → 进工作台（这个浏览器 30 天不用再登录）。
+2. 打开 `http://127.0.0.1:8765/login?setup&name=<登录名>` → 登录页「用设置码激活」→ 登录名、设置码、新口令 → 进工作台（这个浏览器 30 天不用再登录）。
 3. 部署脚本（`tools/deploy.py`）经 HTTP 核对看板，要一个 `deploy` 令牌（管理员的）：`labmon user token <你的名字> --scope deploy --name 部署 --out ~/.config/labmon/deploy.token`；环境变量 `LABMON_TOKEN` 优先。没有令牌、看板不认它时脚本不动手（退出码 2）。
 4. 在「人员与账号（`#/people`）」先登记组内人员，再打开此人详情开通账号，把设置码交给这人。
 
