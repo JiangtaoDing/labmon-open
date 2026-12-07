@@ -11,6 +11,23 @@ module.exports = function register(ctx) {
     ok((ovHtml.match(/<script/g) || []).length === 1 && (pgHtml.match(/<script/g) || []).length === 1);
   });
   t("syntax", "总览五格指标的样式还在（k5 最后一格跨两列）", () => ok(/\.kpis\.k5 > :last-child \{ grid-column: span 2; \}/.test(ovHtml)));
+  t("syntax", "dom.js 预编译脚本缓存在不同 mkCtx 间状态隔离且报错行号不偏移", () => {
+    const mini = "let ME = /*__ME__*/null;\nlet D = /*__DATA__*/null;\nlet N = 0;\n";
+    const snap = {xs: [1]};
+    const c1 = mkCtx(mini, snap, {filename: "mini.js"});
+    run(c1, 'D.xs.push(2); ME.name = "mutated"; N = 99;');
+    const c2 = mkCtx(mini, snap, {filename: "mini.js"});
+    ok(snap.xs.length === 1 && ADMIN_ME.name === "boss", "mkCtx 污染了外部传入的快照或 ADMIN_ME");
+    ok(run(c2, 'D.xs.length === 1 && D.xs instanceof Array && ME.name === "boss" && N === 0 && !("__takeInit" in window)'), "预编译缓存跨上下文串状态或残留临时属性");
+    const filled = 'let ME = {"name":"preset"};        // 已填好\nlet D = null;\n';
+    const cf1 = mkCtx(filled, {ok: 1}, {filename: "filled.js"});
+    const cf2 = mkCtx(filled, {ok: 1}, {filename: "filled.js", me: {name: "override"}});
+    ok(run(cf1, 'ME.name === "preset"') && run(cf2, 'ME.name === "override"'), "已填 ME 的保留/覆盖语义不对");
+    let stack = "";
+    try { mkCtx('let ME = null;\nlet D = null;\nthrow new Error("boom");\n', {}, {filename: "linecheck.js"}); }
+    catch (e) { stack = String(e && e.stack || e); }
+    ok(/linecheck\.js:3\b/.test(stack), "预编译脚本报错行号偏移：" + stack);
+  });
   t("overview", "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）", () => {
     // 项目配置：焦点在表单的输入框里点下移、保存，抽屉不经整页渲染就重画
     const C = ovCtx(OV, RR, "#/p/proj-a/manage"); let f;

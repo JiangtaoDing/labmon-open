@@ -52,14 +52,39 @@ function freezeClock(ms) {
 const ADMIN_ME = {name: "boss", fleet_person: "ME", role: "admin", role_name: "管理员", scopes: ["admin", "backup", "deploy", "project", "read"], via: "session", entry: "lan", entry_name: "内网入口",
   admin: true, ops: true, write: true, account: true, sessions: [], tokens: [], token_scopes: ["read", "project", "deploy", "backup", "admin"],
   scope_info: {read: ["只读", "看页面与数据"], project: ["项目", "项目的写操作"], deploy: ["部署", "部署脚本"], backup: ["备份", "备份脚本"], reports: ["问题报告", "总控等待与分诊：读报告元数据、写入分诊回执、推进已修复"], admin: ["管理员", "全部；1 小时过期"]}};
-// 建一个上下文并把页面脚本跑起来：脚本第一行 `let D = …;` 换成传入的快照（与 collect.write_page 同样把 < 转义）
+// 按源码缓存预编译的 vm.Script（check.js 里同一份 overview.js / page.js 建几百次上下文只编译一次；
+// D 与 ME 经一次性 __takeInit 在目标上下文内 JSON.parse 注入，跨上下文状态与原型链完全隔离且不改变报错行号）
+const PAGE_CACHE = new Map();
+function compilePage(script, filename, hasExplicitMe) {
+  let entry = PAGE_CACHE.get(script);
+  if (!entry) {
+    const srcD = script.replace(/^let D = .*$/m, 'let D = JSON.parse(__takeInit("d"));');
+    if (srcD === script) throw new Error("脚本里没有 `let D = …` 这一行");
+    const hasMe = /^let ME = .*$/m.test(srcD);
+    const unfilledMe = hasMe && /^let ME = \/\*__ME__\*\/null;/m.test(srcD);
+    const srcDMe = hasMe ? srcD.replace(/^let ME = .*$/m, 'let ME = JSON.parse(__takeInit("me"));') : srcD;
+    entry = {hasMe, unfilledMe, srcD, srcDMe, scripts: new Map()};
+    PAGE_CACHE.set(script, entry);
+  }
+  const wantMe = entry.hasMe && (hasExplicitMe || entry.unfilledMe);
+  const key = `${wantMe ? 1 : 0}:${filename}`;
+  let compiled = entry.scripts.get(key);
+  if (!compiled) {
+    compiled = new vm.Script(wantMe ? entry.srcDMe : entry.srcD, {filename});
+    entry.scripts.set(key, compiled);
+  }
+  return {compiled, wantMe};
+}
+
+// 建一个上下文并把页面脚本跑起来：脚本开头 `let D = …;`（及需要替换的 `let ME = …;`）按传入快照注入
 // protocol：缺省 http:（经看板服务打开，LIVE 为真）；file: 是直接打开渲染出的文件；embed：项目页嵌在工作台的 iframe 里（window.top 不是自己）
 // me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样
 // fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
 // path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
 function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = ""} = {}) {
   const qs = search && !search.startsWith("?") ? "?" + search : (search || "");
-  const ctx = {
+  const ctx = vm.constants?.DONT_CONTEXTIFY ? vm.createContext(vm.constants.DONT_CONTEXTIFY) : vm.createContext({});
+  Object.assign(ctx, {
     document: mkDoc(), console, Date, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
     location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search: qs,
                href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + qs + hash,
@@ -78,18 +103,36 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
     winOn: {}, addEventListener(type, fn) { (ctx.winOn[type] ||= []).push(fn); }, removeEventListener() {}, navigator: {}, innerWidth: 1200, innerHeight: 800, scrollY: 0, scrollTo() {},
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {},
     fetch: fetch || (() => new Promise(() => {})),
-  };
+  });
   ctx.window = ctx.top = ctx.self = ctx.parent = ctx.globalThis = ctx;
   if (embed) ctx.top = ctx.parent = {frameChanged() {}};
-  vm.createContext(ctx);
-  const data = JSON.stringify(D).replace(/</g, "\\u003c");
-  let src = script.replace(/^let D = .*$/m, `let D = ${data};`);
-  if (src === script) throw new Error("脚本里没有 `let D = …` 这一行");
-  if (me !== undefined || /^let ME = \/\*__ME__\*\/null;/m.test(src)) src = src.replace(/^let ME = .*$/m, `let ME = ${JSON.stringify(me === undefined ? ADMIN_ME : me).replace(/</g, "\\u003c")};`);
-  vm.runInContext(src, ctx, {filename});
+  const {compiled, wantMe} = compilePage(script, filename, me !== undefined);
+  const init = {d: JSON.stringify(D), me: wantMe ? JSON.stringify(me === undefined ? ADMIN_ME : me) : null};
+  Object.defineProperty(ctx, "__takeInit", {
+    configurable: true,
+    value(k) {
+      const raw = init[k];
+      init[k] = null;
+      if (init.d === null && init.me === null) delete ctx.__takeInit;
+      return raw;
+    },
+  });
+  try {
+    compiled.runInContext(ctx);
+  } finally {
+    delete ctx.__takeInit;
+  }
   return ctx;
 }
-const run = (ctx, code) => vm.runInContext(code, ctx);
+const RUN_CACHE = new Map();
+function run(ctx, code) {
+  let s = RUN_CACHE.get(code);
+  if (!s) {
+    s = new vm.Script(code);
+    if (RUN_CACHE.size < 2048) RUN_CACHE.set(code, s);
+  }
+  return s.runInContext(ctx);
+}
 // 在页面的 document 上分发一个事件（页面脚本登记的监听都记在 document.on）：先捕获阶段的、再冒泡的，target 在 document 里面时真浏览器就是这个顺序
 // extra：事件上的别的字段（clientX、pointerId、key 之类）
 function fire(ctx, type, target, extra = {}) {
