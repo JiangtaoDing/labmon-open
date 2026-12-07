@@ -970,8 +970,8 @@ async function ephCleanAct(act, d = {}) {
 function depsTable(h) {
   const deps = h.status?.local?.jobs || [], miss = missW(h);
   if (!deps.length && !miss.length) return `<div class="empty">没有待跑任务声明本地依赖（清单行尾 needs=）。</div>`;
-  return `<div class="scroll"><table><tr><th>任务</th><th class="r">文件</th><th class="r">大小</th><th>续租后</th></tr>
-    ${miss.map(w => `<tr><td>${projCell(w)} <b>${esc(w.name)}</b></td><td colspan="2" class="sm mut">缺文件，挡在队首</td><td><span class="badge b-bad">缺文件</span></td></tr>`).join("")}
+  return `<div class="scroll"><table class="deptbl"><tr class="m-hd"><th>任务</th><th class="r">文件</th><th class="r">大小</th><th>续租后</th></tr>
+    ${miss.map(w => `<tr class="dep-miss"><td>${projCell(w)} <b>${esc(w.name)}</b></td><td colspan="2" class="sm mut">缺文件，挡在队首</td><td><span class="badge b-bad">缺文件</span></td></tr>`).join("")}
     ${deps.map(j => `<tr><td>${esc(j.project)} <b>${esc(j.job)}</b></td><td class="r" ${tip(j.files.join("\n"))}>${j.files.length}</td><td class="r num">${G(j.bytes)}</td>
       <td>${j.heal ? `<span class="badge b-mute" ${tip(j.how === "redo" ? "命令会先 [ -f … ] || 重新生成" : "needs= 写了共享盘主副本：放行前先拷到本地盘" + (j.how === "copy" ? "" : "，没有主副本的重新生成"))}>${esc(healText([j]))}</span>`
         : `<span class="badge b-bad" ${tip("续租完先不恢复放行，等你处理")}>会失败</span>`}</td></tr>`).join("")}</table></div>`;
@@ -993,7 +993,7 @@ function hostRecTabs(h) {
   if (canQ) {
     tabs.push(
       {id: "ovr", name: "临时指令", note: [ho.length ? `${ho.length} 条` : "无", ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join("，"), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
-      {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<div class="scroll"><table>${qs.map(q => queueRow(h, q)).join("")}</table></div>` : `<div class="empty">没有登记队列。</div>`)
+      {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<div class="scroll"><table class="qtbl">${qs.map(q => queueRow(h, q)).join("")}</table></div>` : `<div class="empty">没有登记队列。</div>`)
         + (qs.length && LIVE ? `<div class="sm mut" style="margin-top:6px">按项目换到别的主机、不用这台，在项目页的「管理」里。</div>` : "")},
       {id: "deps", name: "本地依赖", note: deps.length ? `${deps.length} 格` : "无", body: () => depsTable(h)},
       {id: "lw", name: isLoc ? "本地工作盘" : "本地盘",

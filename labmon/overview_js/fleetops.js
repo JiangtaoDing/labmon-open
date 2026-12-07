@@ -514,7 +514,7 @@ function perHist(pd) {
       <td class="sm nw">${tsMD(v.first)} – ${tsMD(v.last)}</td><td class="sm nw">${lend}</td><td class="r">${v.hours} 小时</td><td class="r">${fpct(v.frac?.job)}</td><td class="r">${fpct(v.frac?.keepalive)}</td><td class="r">${v.util_job != null ? Math.round(v.util_job) + "%" : "—"}</td></tr>`; }).join("");
   const lg = d.total?.frac?.lent ? `<span><span class="dot hatch" style="background:${PSC.lent}"></span>借出</span>` : "";
   return `<div class="sm" style="margin-bottom:8px">${fSum(d.total)}${(d.total?.n && lendLines(d.total).length) ? ` · ${esc(lendLines(d.total).join("、"))}` : ""}</div><div class="dbars" style="--mx:${mx}">${cols}</div><div class="hax">${ax}</div>${fLegend(lg)}
-    ${rows ? `<div class="scroll" style="margin-top:8px"><table><tr><th>服务器</th><th>用的日子</th><th>借来 / 借出</th><th class="r">有数据</th><th class="r">实验</th><th class="r">只有保活</th><th class="r">实验时利用率</th></tr>${rows}</table></div>` : ""}`;
+    ${rows ? `<div class="scroll" style="margin-top:8px"><table class="usgtbl"><tr class="m-hd"><th>服务器</th><th>用的日子</th><th>借来 / 借出</th><th class="r">有数据</th><th class="r">实验</th><th class="r">只有保活</th><th class="r">实验时利用率</th></tr>${rows}</table></div>` : ""}`;
 }
 function directoryDrawer(d) {
   const n = d.id, L = directoryUsers(), people = directoryPeople(L);

@@ -609,4 +609,50 @@ module.exports = function register(ctx) {
     has(el(M, "view").innerHTML, 'id="hmod-hosts"', "切回桌面端仍应保持桌面端独立布局（hosts 可见）");
     ok(run(M, 'homeTlOpen("d") === true && homeTlOpen("m") === false'), "桌面与手机端偏好应完全独立");
   });
+
+  t("mobile", "600px 主机抽屉与人员抽屉内宽表（doneTable/ovr/queues/deps/usgtbl/dku）免横滑卡片化及 .rtab 防溢出", () => {
+    // 1. 桌面 1440px 下打开 600px 抽屉不会命中 @media (max-width: 860px)，#drw 规则必须位于顶层（@media 之前）
+    const topCss = ovHtml.slice(0, ovHtml.indexOf("@media (max-width: 860px)"));
+    for (const sel of [
+      "#drw :is(.jobtbl, .waittbl, .donetbl, .ovrtbl, .qtbl, .deptbl, .usgtbl)",
+      "#drw .donetbl tr:not(.m-hd):not(.m-empty)",
+      "#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before",
+      "#drw .ovrtbl tr:not(.m-hd):not(.m-empty)",
+      "#drw .qtbl tr:not(.m-hd):not(.m-empty)",
+      "#drw .deptbl tr:not(.m-hd):not(.m-empty)",
+      "#drw .usgtbl tr:not(.m-hd):not(.m-empty)",
+      "#drw .dku.lwt tr, #drw .dku.wdt tr",
+      "#drw .rtab .mut",
+    ]) {
+      has(topCss, sel, `顶层 CSS（@media 之前）缺少抽屉表格卡片化规则 ${sel}`);
+    }
+    for (const lbl of ["结束", "用时", "同卡 / 同机", "显存峰值", "内存峰值", "平均核"]) {
+      ok(topCss.includes(`content: "${lbl}"`), `#drw .donetbl 卡片化应完整标出指标「${lbl}」`);
+    }
+    ok(/\.rtab\s*\{[^}]*max-width:\s*100%[^}]*min-width:\s*0/.test(topCss), ".rtab 须限制最大宽度防长 note 撑出卡片");
+    ok(/\.rtab \.mut\s*\{[^}]*text-overflow:\s*ellipsis/.test(topCss), ".rtab .mut 须省略过长摘要");
+    ok(/\.dw b,\s*\.dw \.sm\s*\{[^}]*overflow-wrap:\s*anywhere/.test(topCss), "抽屉在跑/排队卡片任务名须支持任意处折行");
+
+    // 2. 展开主机抽屉「记录」各选项卡（最近跑完 / 临时指令 / 队列 / 本地依赖），验证语义表格类与 .scroll 包裹
+    const C = ovCtx(OV, RR);
+    page(C, "#/hosts");
+    run(C, 'ST.set("cardOpen", {"rec:host-drw": true});');
+    for (const [tab, cls, mustHave] of [
+      ["done", 'class="donetbl no-host"', ["显存峰值", "内存峰值", "平均核", "同卡 / 同机"]],
+      ["ovr", 'class="ovrtbl no-host"', ["到期", "撤销"]],
+      ["queues", 'class="qtbl"', []],
+      ["deps", 'class="deptbl"', ["续租后"]],
+    ]) {
+      run(C, `ST.set("recTab", {"host-drw": "${tab}"}); nav("#/host-drw/srv-a");`);
+      const h = el(C, "drwp").innerHTML;
+      clean(h, `hostDrawer rec:${tab}`);
+      assertAllTablesInScroll(h, `hostDrawer rec:${tab}`);
+      if (h.includes("<table")) has(h, cls, `hostDrawer 记录「${tab}」应带类名 ${cls}`);
+      for (const s of mustHave) if (h.includes("<table")) has(h, s, `hostDrawer 记录「${tab}」应包含关键列 ${s}`);
+    }
+    // 3. 人员抽屉近 30 天按服务器统计表带 usgtbl + m-hd
+    const ph = run(C, `perHist({d: {name: "ME", days: [{t: ${NOW - 86400}, h: {job: 12}, util_job: 85}], total: {n: 12, hours: 12, frac: {job: 1}, h: {job: 12}, util_job: 85}, servers: [{id: "srv-a", first: ${NOW - 86400}, last: ${NOW}, hours: 12, frac: {job: 0.8, keepalive: 0.1}, util_job: 85}]}})`);
+    has(ph, '<table class="usgtbl"><tr class="m-hd">', "人员抽屉服务器统计表应带 .usgtbl 与 .m-hd");
+    assertAllTablesInScroll(ph, "perHist");
+  });
 };
