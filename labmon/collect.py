@@ -215,7 +215,7 @@ def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
     else:
         cmd = [host.get("python_local") or sys.executable, "-", arg]
     try:
-        with open(HERE / "probe.py") as src:
+        with open(HERE / "probe.py", encoding="utf-8") as src:
             r = (L.ssh_run if host["ssh"] else subprocess.run)(cmd, stdin=src, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         return None, "探针超时"
@@ -1714,7 +1714,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
         dw = g.get("done_when")
         if dw:
             try:
-                marked = re.search(dw["pattern"], Path(dw["file"]).read_text(), re.M) is not None
+                marked = re.search(dw["pattern"], Path(dw["file"]).read_text(encoding="utf-8"), re.M) is not None
             except OSError:
                 pass
         if marked and not (st["running"] or st["queued"]):   # 队列里还有任务时以队列为准，勾选写错也不会误报完成

@@ -832,7 +832,7 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
     再打与看板上那份的同步状态，最后几行由看板给（不再生效的旧键、wait 还没报过的页面上的改动与归档）。"""
     try:
         b = brief(cfg_path)
-        text = Path(cfg_path).expanduser().read_text()
+        text = Path(cfg_path).expanduser().read_text(encoding="utf-8")
     except (ConfigError, OSError) as e:
         print(f"[labmon] 配置错误：{e}", file=sys.stderr)
         return 3
@@ -952,7 +952,7 @@ def cmd_report(argv: list[str]) -> int:
         project = a.project
         if project is None and Path("monitor.toml").is_file():
             project = brief("monitor.toml")["id"]
-        occurred = parse_time(a.at, rel=True) if a.at else None
+        occurred = parse_time(a.at, rel=True, day_end=False) if a.at else None
     except (ConfigError, OSError, ValueError, OverflowError) as e:
         ap.error(str(e))
     if a.at and occurred is None:
@@ -1524,7 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.sub == "boot":
                 return FO.show_boot(a.target)
             if a.sub == "import":
-                e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text())
+                e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text(encoding="utf-8"))
                 print(f"[labmon] 已存 {a.target} 的开机参数：{e.get('image')}，端口 {e.get('ports')}，{e.get('cpu')} 核 / {e.get('memory')} GB")
                 return 0
             return FV.show(a.target, probe=a.sub == "probe")

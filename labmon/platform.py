@@ -119,7 +119,7 @@ def secret(kind: str, user: str) -> str | None:
         return None
     if _file_store():
         try:
-            return secret_file(kind, user).read_text().rstrip("\n") or None
+            return secret_file(kind, user).read_text(encoding="utf-8").rstrip("\n") or None
         except FileNotFoundError:
             return None
     r = subprocess.run(["security", "find-generic-password", "-s", SECRETS[kind], "-a", user, "-w"], capture_output=True, text=True)
@@ -252,7 +252,7 @@ def ssh_key_info(owner: str | None, host_id: str) -> dict | None:
     pub = priv.with_name(priv.name + ".pub")
     if not (priv.is_file() and pub.is_file()):
         return None
-    pubkey = pub.read_text().strip()
+    pubkey = pub.read_text(encoding="utf-8").strip()
     if not pubkey:
         return None
     return {"pubkey": pubkey, "fingerprint": _ssh_fingerprint(pub), "auth_cmd": ssh_auth_cmd(pubkey)}

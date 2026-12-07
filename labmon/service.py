@@ -497,7 +497,7 @@ def _args() -> list[str]:
         return []
     if MANAGER == "launchd":
         return plistlib.loads(PLIST.read_bytes()).get("ProgramArguments", [])
-    line = next((x for x in UNIT_FILE.read_text().splitlines() if x.startswith("ExecStart=")), "ExecStart=")
+    line = next((x for x in UNIT_FILE.read_text(encoding="utf-8").splitlines() if x.startswith("ExecStart=")), "ExecStart=")
     return [a.replace("%%", "%").replace("$$", "$") for a in shlex.split(line[len("ExecStart="):])]
 
 
@@ -569,7 +569,7 @@ def _write_and_restart(st: dict) -> None:
     LOG.parent.mkdir(parents=True, exist_ok=True)
     if MANAGER == "systemd":
         UNIT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        UNIT_FILE.write_text(unit_text(args))
+        UNIT_FILE.write_text(unit_text(args), encoding="utf-8")
         for step in (("daemon-reload",), ("enable", UNIT), ("restart", UNIT)):
             r = _systemctl(*step)
             if r.returncode:

@@ -71,11 +71,11 @@ _DAYS = {None: 0, "今天": 0, "明天": 1, "后天": 2}
 NEXT_YEAR_S = 182 * 86400        # 不带年份的到期早于现在超过这么久才算明年（12 月底写 01-05）；近半年内的当作写错，由调用方报“已经过去”
 
 
-def parse_time(s, t: float | None = None, future: bool = False, rel: bool = False, tz_offset: int | float | None = None) -> float | None:
+def parse_time(s, t: float | None = None, future: bool = False, rel: bool = False, tz_offset: int | float | None = None, day_end: bool = True) -> float | None:
     """文字 → 时刻（epoch 秒），认不出返回 None。认 YYYY-MM-DD[ HH:MM[:SS][.ffffff][Z|±HH:MM|±HHMM]] 与不带年份的 MM-DD[ HH:MM[:SS][Z|±HH:MM|±HHMM]]
-    （日期与时刻之间写 T 也行；TOML 原生日期时间 str() 出来的也认）；只写日期的取当天结束（23:59:59）。
+    （日期与时刻之间写 T 也行；TOML 原生日期时间 str() 出来的也认）；只写日期时缺省取当天结束（23:59:59，面向到期日），day_end=False 取当天零点（00:00:00，面向过去发生时刻如 report --at）。
     底层 ISO/时区偏移换算全部委托 worker.pure.parse_iso_time / tz_from_offset（唯一实现，#843）；本函数只叠加相对时间、缺省年份与到期语义。
-    rel：也认按 t 那天算的「今天 / 明天 / 后天 HH:MM」与只写「HH:MM」（今天）。只有命令行（__main__.parse_until、host return --at）传，
+    rel：也认按 t 那天算的「今天 / 明天 / 后天 HH:MM」与只写「HH:MM」（今天）。只有命令行（__main__.parse_until、host return --at、report --at）传，
     读主机清单、记录等落盘文字时不认：那样的原文每天读出来都不一样（约定永远到不了），照旧报“认不出”。
     不带年份的按 t（缺省现在）定年份：记录（缺省）不晚于 t 一天，再晚就算去年；future（命令行写的到期）早于 t 半年以上（NEXT_YEAR_S）才算明年，
     近半年内已经过去的照写（调用方报“已经过去”，免得今天下午写成上午的时刻变成明年）。"""
@@ -96,9 +96,10 @@ def parse_time(s, t: float | None = None, future: bool = False, rel: bool = Fals
             return datetime.datetime(day.year, day.month, day.day, hh, mm, 0, tzinfo=tz).timestamp()
         lt = time.localtime(t)
         return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + _DAYS[m[1]], hh, mm, 0, 0, 0, -1))
-    # 完整日期时间与完整纯日期（补 23:59:59）：直接委托 worker.pure.parse_iso_time 唯一实现
+    day_suffix = " 23:59:59" if day_end else " 00:00:00"
+    # 完整日期时间与完整纯日期（按 day_end 补 23:59:59 或 00:00:00）：直接委托 worker.pure.parse_iso_time 唯一实现
     if _DATE_ONLY_RE.fullmatch(s):
-        return parse_iso_time(f"{s} 23:59:59", tz_offset=tz_offset)
+        return parse_iso_time(f"{s}{day_suffix}", tz_offset=tz_offset)
     v = parse_iso_time(s, tz_offset=tz_offset)
     if v is not None:
         return v
@@ -116,7 +117,7 @@ def parse_time(s, t: float | None = None, future: bool = False, rel: bool = Fals
         ok_tz, ref_tz = tz_from_offset(tz_offset)
         if not ok_tz:
             return None
-    suffix = tail if tail else " 23:59:59"
+    suffix = tail if tail else day_suffix
     year = datetime.datetime.fromtimestamp(t, ref_tz).year if ref_tz is not None else time.localtime(t).tm_year
     v = parse_iso_time(f"{year:04d}-{md}{suffix}", tz_offset=tz_offset)
     if v is None:
@@ -906,7 +907,7 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
     removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，防止管理员保存公共机分配时误删个人机主或共享授权；
     removing=True（users.remove 删号清理）：照常清空 name 在所有主机（含他人共享的个人主机）中的 users 项。返回说明。"""
     p, low = hosts_file(), name.strip().lower()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     bl = _blocks(lines, "[[hosts]]")
     known = {b for _, _, b in bl if b}
     bad = sorted(set(hosts) - known)
@@ -984,7 +985,7 @@ def remove_pool_member(name: str, by: str) -> list[str]:
     raw_pools = _read_toml(p).get("pools")
     if not isinstance(raw_pools, dict) or not raw_pools:
         return []
-    lines = p.read_text().splitlines(keepends=True)
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
     targets: list[tuple[int, int, str, dict]] = []
     for pid, cfg in raw_pools.items():
         if not isinstance(cfg, dict):
@@ -1177,7 +1178,7 @@ def _sched_set(sec: str, project: str, val, why: str, ev: dict | None = None, al
     sec 那行改了返回 True；要删的本来就没有返回 False（also 的行变了照样写）。ev：记录里替换的字段（暂停、优先记成 override 种类，时间线据此画区间）。"""
     key = project if re.fullmatch(r"[A-Za-z0-9_-]+", project) else json.dumps(project, ensure_ascii=False)
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     main, cur = False, lines
     for i, (s, v) in enumerate([(sec, val), *(also or {}).items()]):
         new = _sched_rows(cur, s, key, v)
@@ -1393,7 +1394,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     bad_ret = [hid for hid in norm_hosts if hid in returned_ids and hid not in prev_hosts]
     if bad_ret:
         raise ConfigError(f"主机 {'、'.join(bad_ret)} 已归还，不能加入共有算力池")
-    old_text = p.read_text() if p.exists() else ""
+    old_text = p.read_text(encoding="utf-8") if p.exists() else ""
     lines = old_text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
@@ -1474,7 +1475,7 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     act = pool_activity(pid, snap=snap, pool_map=pm)
     if act["lists"] and not force:
         raise ConfigError(f"算力池 {pid} 仍有 {act['lists']} 条没跑完的清单：请先撤回或等待跑完后再删除，或勾选强制删除")
-    lines = p.read_text().splitlines(keepends=True)
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
     bl = _find_pool_block(lines, pid)
     if not bl:
         raise ConfigError(f"{p} 里的算力池 {pid} 写成了内联表，请手动从 hosts.toml 移除")
@@ -1823,7 +1824,7 @@ def _reader(q: dict, hosts: list[dict]) -> str | None:
 def set_returned(hid: str, when: str | None) -> Path:
     """在用户级主机清单里给主机写上（when 为 None 时去掉）returned = "…"，只改这一行，其余原样保留。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         if bid != hid:
             continue
@@ -1840,7 +1841,7 @@ def set_fleet_holder(sid: str, holder: str, job: str | None = None) -> Path:
     """在用户级主机清单 [[fleet.servers]] 里把这一台的 holder 改掉（开机换人时），只改这一行，行尾注释与其余原样保留；
     job：平台作业名与名字不同时（同名作业已在跑，加了后缀）写一行 job，相同就去掉。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[fleet.servers]]"):
         if bid != sid:
             continue
@@ -1915,7 +1916,7 @@ def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None =
         raise ConfigError(f"改完的 {p} 解析不了，未写入：{e}") from e
     except ConfigError as e:
         raise ConfigError(f"改完的 {p} 校验不过，未写入：{e}") from e
-    old = p.read_text() if p.exists() else ""
+    old = p.read_text(encoding="utf-8") if p.exists() else ""
     write_atomic(p, text)
     note, ids = _diff_note(old, text)
     if note:
@@ -1963,7 +1964,7 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
 def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job: str | None = None) -> Path:
     """看板开了新服务器：在用户级主机清单最后一个 [[fleet.servers]] 块后面加一块（没有就加在文件末尾），其余原样保留。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     blocks = _blocks(lines, "[[fleet.servers]]")
     if any(b[2] == sid for b in blocks):
         raise ConfigError(f"{p} 的 [[fleet.servers]] 里已有 {sid}")
@@ -1980,7 +1981,7 @@ def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job:
 def remove_fleet_server(sid: str) -> Path:
     """在用户级主机清单里删掉这一台的 [[fleet.servers]] 块（连同它前面紧挨着的空行），其余原样保留。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[fleet.servers]]"):
         if bid == sid:
             while s > 0 and not lines[s - 1].strip():
@@ -2012,7 +2013,7 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False) -> Path:
     hid = str(entry.get("id") or "").strip()
     if not hid:
         raise ConfigError("主机 id 不能为空")
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     raw = _read_toml(p) if p.exists() else {}
@@ -2030,7 +2031,7 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False) -> Path:
 def edit_host(hid: str, updates: dict, why: str) -> Path:
     """修改用户级主机清单里指定 [[hosts]] 块的顶层键（值为 None 删掉该行），保留注释与其他块，过 _check_hosts_toml 后原子写入。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         if bid != hid:
             continue
@@ -2043,7 +2044,7 @@ def edit_host(hid: str, updates: dict, why: str) -> Path:
 def remove_host(hid: str, why: str) -> Path:
     """从用户级主机清单删掉指定 [[hosts]] 块（连同其上方紧邻空行），过 _check_hosts_toml 后原子写入。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         if bid != hid:
             continue
@@ -2109,7 +2110,7 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
     """改用户级主机清单 [fleet] 段的顶层键（如页面上认作保活时的 keepalive），sid 给了就改这一台的 [[fleet.servers]] 块
     （如保活守护的开关 guard、借用），host 给了就改这台自用主机的 [[hosts]] 块（如约定归还）；只动这几行，why 进记录。"""
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     b = [x for x in _blocks(lines, "[[fleet.servers]]") if x[2] == sid] if sid else \
         [x for x in _blocks(lines, "[[hosts]]") if x[2] == host] if host else _blocks(lines, "[fleet]")
     if not b:
@@ -2166,7 +2167,7 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
     merged = {**cur, **clean}
     if merged["force_renew_min"] > merged["force_warn_min"]:
         raise ConfigError(f"临期强续门槛（{merged['force_renew_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     b = _blocks(lines, "[fleet]")
     if b:
         s, end, _ = b[0]
@@ -2189,7 +2190,7 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
     （写了 platform_job 的，连同 worker、保活检查等）加一块，改 id、label、ssh、port、platform_job、platform_pool。返回 (文件, 主机 id)。"""
     from .fleet import host_holder, legacy_person                # fleet 在上层 import 本模块
     p = hosts_file()
-    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     raw = _read_toml(p) if p.exists() else {}
     hosts = raw.get("hosts", [])
     fleet = raw.get("fleet")
@@ -2322,7 +2323,7 @@ def set_project(path: str | Path, changes: dict, why: str | None = None, ev: dic
     出错抛的 ConfigError 带 field（出错的那一项），页面标到那一行。
     返回逐项说明（没变的不算）；什么都没变返回 []、不写。id、out_dir、[[hosts]]、[[queues]] 与写明计划项的归组规则不在这里改。"""
     p = Path(path).expanduser().resolve()
-    old = p.read_text()
+    old = p.read_text(encoding="utf-8")
     cfg = load(p, old)
     lines, said = old.splitlines(keepends=True), []
     if lines and not lines[-1].endswith("\n"):

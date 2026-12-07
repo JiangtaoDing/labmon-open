@@ -171,7 +171,7 @@ def begin(sid: str, until: float | None = None, projects=None, fetch=None, ssh=N
     kw = {p: w for w in a["work"] if w["kind"] == "keepalive" for p in w.get("gpids") or []}   # 认作保活的 GPU 进程 → 它那组负载
     remote = f"test -d {shlex.quote(h['data_root'])} || echo nodata; test -x {shlex.quote(h['python'])} || echo nopy"
     if ka and kw:      # 同一条 ssh 里逐个核对保活是不是 ka.sh 管的（fleet_guard.sh 的 kacheck，只读）：一个不是就借不了，worker 停不了它
-        rc, out, err = (ssh or F.ssh)(s, remote + "; bash -s -- " + shlex.join(["kacheck", ka, *map(str, sorted(kw))]), input=F.GUARD.read_text())
+        rc, out, err = (ssh or F.ssh)(s, remote + "; bash -s -- " + shlex.join(["kacheck", ka, *map(str, sorted(kw))]), input=F.GUARD.read_text(encoding="utf-8"))
     else:
         rc, out, err = (ssh or F.ssh)(s, remote)
     if rc == 255:

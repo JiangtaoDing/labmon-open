@@ -180,7 +180,7 @@ def has_valid_admin_token(now: float | None = None) -> bool:
         return False
     f = token_file(True)
     try:
-        if not f.read_text().strip():
+        if not f.read_text(encoding="utf-8").strip():
             return False
     except OSError:
         return False

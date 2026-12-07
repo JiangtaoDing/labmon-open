@@ -168,7 +168,7 @@ def backup_dir() -> Path:
 
 
 def token() -> str:
-    raw = os.environ.get("LABMON_TOKEN") or (TOKEN.expanduser().read_text().strip() if TOKEN.expanduser().is_file() else "")
+    raw = os.environ.get("LABMON_TOKEN") or (TOKEN.expanduser().read_text(encoding="utf-8").strip() if TOKEN.expanduser().is_file() else "")
     if not raw:
         raise ConfigError(f"没有令牌：在看板服务那台 labmon user token <名字> --scope backup --out 文件，把文件拷到这台的 {TOKEN}（600 权限）")
     return raw
@@ -262,9 +262,9 @@ def schedule(to: str | None, ca: str | None, at: str = "12:30", off: bool = Fals
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     svc.write_text(f"[Unit]\nDescription=labmon 冷备\n\n[Service]\nType=oneshot\nExecStart={' '.join(map(_sd_arg, _pull_args(to, ca)))}\n"
-                   f"StandardOutput=append:{log}\nStandardError=append:{log}\n")
+                   f"StandardOutput=append:{log}\nStandardError=append:{log}\n", encoding="utf-8")
     tmr.write_text(f"[Unit]\nDescription=labmon 冷备（每天）\n\n[Timer]\nOnCalendar=*-*-* {hh:02d}:{mm:02d}:00\nPersistent=true\n\n"
-                   "[Install]\nWantedBy=timers.target\n")
+                   "[Install]\nWantedBy=timers.target\n", encoding="utf-8")
     for step in (("daemon-reload",), ("enable", "--now", f"{UNIT}.timer")):
         r = _systemctl(*step)
         if r.returncode:
@@ -288,7 +288,7 @@ def restore(archive: str, t: float | None = None) -> str:
     root, hf = state_root(), hosts_file()
     me = LS.ident()                                  # 先取这台的身份（没有就生成），恢复后写回去
     keep = (root / "server.json").read_bytes() if (root / "server.json").is_file() else None
-    mine = hf.read_text() if hf.is_file() else ""
+    mine = hf.read_text(encoding="utf-8") if hf.is_file() else ""
     with tempfile.TemporaryDirectory() as stage_td:
         staged_db: Path | None = None
         with tarfile.open(src, "r:gz") as tf:        # 主机清单与 SQLite 备份均在挪动旧状态前先完成校验

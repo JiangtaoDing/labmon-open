@@ -597,7 +597,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 elif shared:
                     hit = _Q.mark_free(q, name, mk)
                 else:
-                    open(os.path.join(st, name + ".failed"), "w").close()
+                    open(os.path.join(st, name + ".failed"), "w", encoding="utf-8").close()
             except OSError:
                 hit = not shared
             if hit:

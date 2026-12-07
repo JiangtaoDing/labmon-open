@@ -71,7 +71,7 @@ def mark(cfg_path: str | Path, pid: str, ver: str) -> None:
     f.parent.mkdir(parents=True, exist_ok=True)
     gi = f.parent / ".gitignore"
     if not gi.exists():
-        gi.write_text("*\n")
+        gi.write_text("*\n", encoding="utf-8")
     save_json(f, {"id": pid, "ver": ver, "t": round(time.time())})
 
 
@@ -82,7 +82,7 @@ def base_of(cfg_path: str | Path, pid: str) -> str | None:
 
 def _local(cfg: dict) -> dict:
     """本地 done_when 用到的文件 {monitor.toml 里写的路径: 内容（没有为 None）}。cfg 是 config.brief 读的（done 是 {写的路径: 本地路径}）。"""
-    return {src: (Path(f).read_text() if Path(f).is_file() else None) for src, f in cfg["done"].items()}
+    return {src: (Path(f).read_text(encoding="utf-8") if Path(f).is_file() else None) for src, f in cfg["done"].items()}
 
 
 def _load(p: Path, text: str) -> dict:
@@ -98,7 +98,7 @@ def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
     """{state, id, local, server, base}。state：same 一样、files 只有 done_when 的文件要推、push 只本地改了、pull 只看板上改了、
     conflict 两边都改了（或项目目录里没有同步记录、两边又不一样）、unregistered 看板上没登记、archived 已归档。读不了本地配置抛 ConfigError。"""
     p = Path(cfg_path).expanduser().resolve()
-    text = p.read_text() if p.is_file() else None
+    text = p.read_text(encoding="utf-8") if p.is_file() else None
     if text is None:
         raise ConfigError(f"找不到配置文件 {p}")
     cfg = _load(p, text)
@@ -124,7 +124,7 @@ def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
 def push(cfg_path: str | Path, admin: bool = False) -> str:
     """推上去（labmon project push；--admin 用管理员令牌）：第一次推就是登记；看板上在上次同步之后改过的抛 projects.Refused（412），没有同步记录的已登记项目 428。返回一句说明。"""
     p = Path(cfg_path).expanduser().resolve()
-    text = p.read_text() if p.is_file() else None
+    text = p.read_text(encoding="utf-8") if p.is_file() else None
     if text is None:
         raise ConfigError(f"找不到配置文件 {p}")
     cfg = _load(p, text)
@@ -149,7 +149,7 @@ def push(cfg_path: str | Path, admin: bool = False) -> str:
 def pull(cfg_path: str | Path) -> str:
     """拉下来覆盖本地（labmon project pull）。本地有没同步的改动（与上次同步的版本不同）时先把本地那份存成 .labmon/<配置文件名>.mine。返回一句说明。"""
     p = Path(cfg_path).expanduser().resolve()
-    text = p.read_text() if p.is_file() else None
+    text = p.read_text(encoding="utf-8") if p.is_file() else None
     try:
         pid = _load(p, text)["id"] if text is not None else None
     except ConfigError:
@@ -160,7 +160,7 @@ def pull(cfg_path: str | Path) -> str:
     srv = _get(pid)
     if srv is None:
         raise ConfigError(f"看板上没有项目 {pid}：labmon project push 登记")
-    text = p.read_text() if p.is_file() else None       # 取看板上那份时本地可能又存了：按覆盖前这一刻的定要不要留 .mine
+    text = p.read_text(encoding="utf-8") if p.is_file() else None       # 取看板上那份时本地可能又存了：按覆盖前这一刻的定要不要留 .mine
     if text == srv["text"]:
         mark(p, pid, srv["ver"])
         return f"{pid} 本地与看板上一样，不用拉"
@@ -190,7 +190,7 @@ def sync(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
         return out
     if s == "pull":
         p = Path(cfg_path).expanduser().resolve()
-        if (p.read_text() if p.is_file() else None) != st["text"]:     # 比过之后本地又存了一版：照它重比，不覆盖
+        if (p.read_text(encoding="utf-8") if p.is_file() else None) != st["text"]:     # 比过之后本地又存了一版：照它重比，不覆盖
             return sync(cfg_path, patience)
         write_atomic(p, st["srv"]["text"])
         mark(cfg_path, pid, st["server"])

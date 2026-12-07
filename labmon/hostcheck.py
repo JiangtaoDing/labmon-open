@@ -159,7 +159,7 @@ def read_updates(t: float) -> dict:
 def _kv(path: Path) -> dict[str, int]:
     """/proc 下“名字[:] 数字”一行一项的文件。"""
     out = {}
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         m = re.match(r"(\w+):?\s+(\d+)", line)
         if m:
             out[m.group(1)] = int(m.group(2))

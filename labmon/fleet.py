@@ -338,7 +338,7 @@ def fetch(s: dict, scan: float | None = None, timeout: int = 60) -> tuple[str | 
     scan：顺带扫根盘这个时刻（开机）以后新写的路径（scan_due 定），探针最多多跑 SCAN_S 秒。"""
     env = f"LABMON_SCAN={int(scan)} LABMON_SCAN_S={SCAN_S} " if scan else ""
     try:
-        rc, out, err = ssh(s, env + "bash -s -- " + shlex.join((conf() or {}).get("keepalive", [])), PROBE.read_text(), timeout + (SCAN_S + 15 if scan else 0))
+        rc, out, err = ssh(s, env + "bash -s -- " + shlex.join((conf() or {}).get("keepalive", [])), PROBE.read_text(encoding="utf-8"), timeout + (SCAN_S + 15 if scan else 0))
     except UnicodeDecodeError as e:
         # 不替换探针中的路径、进程命令等结构字段；整份拒收，沿原失败记录推进轮询。
         return None, f"探针输出不是有效 UTF-8（字节位置 {e.start}–{e.end}），本次未采纳"
@@ -1133,7 +1133,7 @@ def _guard_run(s: dict, cfg: dict, args: list, ssh_fn=None) -> tuple[str, str]:
     cmd = ka_cmd(s, cfg)
     if not cmd:
         return "fail", "[fleet] 没写 keepalive_cmd"
-    rc, out, err = (ssh_fn or ssh)(s, "bash -s -- " + shlex.join([args[0], cmd, *map(str, args[1:])]), input=GUARD.read_text(), timeout=120)
+    rc, out, err = (ssh_fn or ssh)(s, "bash -s -- " + shlex.join([args[0], cmd, *map(str, args[1:])]), input=GUARD.read_text(encoding="utf-8"), timeout=120)
     res, note = ((out.strip().splitlines() or [""])[-1].split(None, 1) + ["", ""])[:2]
     if res in ("ok", "busy", "fail", "unmanaged", "gap", "no", "unsure"):
         return res, note

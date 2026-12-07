@@ -126,7 +126,7 @@ def _read() -> dict:
         sig = file_sig(p)
         c = _CACHE
         if c[0] != sig:
-            c[:] = [sig, _parse(p.read_text())]
+            c[:] = [sig, _parse(p.read_text(encoding="utf-8"))]
         return c[1]
     except OSError:
         return _blank()
@@ -141,7 +141,7 @@ def _edit(*, write=True):
         with open(p.with_suffix(".lock"), "w") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             try:
-                d = _parse(p.read_text())
+                d = _parse(p.read_text(encoding="utf-8"))
             except OSError:
                 d = _blank()
             yield d

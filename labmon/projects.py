@@ -689,7 +689,7 @@ def require(pid: str) -> None:
 def get_config(pid: str) -> dict:
     """看板上的配置：{id, ver, text, files {files/ 下的位置: 版本}, archived}。没登记抛 Refused(404)。"""
     require(pid)
-    text = cfg_file(pid).read_text()
+    text = cfg_file(pid).read_text(encoding="utf-8")
     return {"id": pid, "ver": ver_of(text), "text": text, "files": _files(pid), "archived": pid in archived()}
 
 
@@ -741,7 +741,7 @@ def _store(pid: str, text: str, files: dict, cfg: dict, owner: str | None, by: s
             if f.exists():
                 f.unlink()
                 did.append(f"删了 {src}（本地没有）")
-        elif not f.is_file() or f.read_text() != files[src]:
+        elif not f.is_file() or f.read_text(encoding="utf-8") != files[src]:
             write_atomic(f, files[src])
             did.append(f"更新了 {src}")
     if new:
@@ -749,7 +749,7 @@ def _store(pid: str, text: str, files: dict, cfg: dict, owner: str | None, by: s
         save_json(p.parent / "meta.json", {"since": round(time.time()), "owner": owner, "by": by})
         out_dir(pid).mkdir(parents=True, exist_ok=True)
         log_events([{"kind": "project", "msg": f"登记了项目 {pid}（{cfg.get('title') or pid}，{by}）"}])
-    elif p.read_text() != text:
+    elif p.read_text(encoding="utf-8") != text:
         _write_checked(p, text, f"推上来了 {pid} 的 monitor.toml（{by}）", check=lambda t: load(p, t, d))
         did.insert(0, "配置")
     return {"id": pid, "ver": ver_of(text), "created": new, "changed": did}
@@ -771,7 +771,7 @@ def put_config(pid: str, text: str, files: dict | None = None, base: str | None 
         if p.is_file():
             if gone:
                 raise Refused(409, archived_msg(pid) or f"项目 {pid} 已归档")
-            cur = ver_of(p.read_text())
+            cur = ver_of(p.read_text(encoding="utf-8"))
             if base is None:
                 raise Refused(428, f"看板上已有项目 {pid}：推要带上次同步的版本；项目目录里没有同步记录的，先 labmon project pull 再改、再推", cur)
             if base != cur:
@@ -779,7 +779,7 @@ def put_config(pid: str, text: str, files: dict | None = None, base: str | None 
         cfg = check_config(pid, text, files)
         if not p.is_file() and base is not None:
             raise Refused(412, f"看板上没有项目 {pid}：要重新登记，请去掉上次同步的版本再推")
-        if not ops and _guarded(text) != _guarded(p.read_text() if p.is_file() else ""):
+        if not ops and _guarded(text) != _guarded(p.read_text(encoding="utf-8") if p.is_file() else ""):
             raise Refused(403, "这次推改了 [[hosts]] 或 [[queues]]（连哪台主机、在主机上跑什么检查、读哪些文件）：普通用户无需在 monitor.toml 里写主机与队列，"
                                "删除 [[hosts]] / [[queues]] 后重推即可，看板会自动关联可用主机与算力池；管理员经接口改这两段需用 admin 令牌从内网入口推"
                                "（labmon login --admin 后 labmon project push --admin）；别的项照常能推")
@@ -804,14 +804,14 @@ def adopt(config: str) -> str | None:
     历史里「本机」一栏的 __local__ 行去掉、项目目录写同步记录（projsync.mark）、告诉那个项目的实验会话。已登记的不动，返回 None；做了返回说明。"""
     from .projsync import mark                         # projsync 在顶层 import 本模块
     c = Path(config).expanduser().resolve()
-    text = c.read_text()
+    text = c.read_text(encoding="utf-8")
     cfg = load(c)
     pid = cfg["id"]
     _valid(pid)
     if cfg_file(pid).is_file():
         return None
     local = {s: Path(_expand(s, c.parent)) for s in done_files(cfg)}
-    files = {s: (f.read_text() if f.is_file() else None) for s, f in local.items()}
+    files = {s: (f.read_text(encoding="utf-8") if f.is_file() else None) for s, f in local.items()}
     with _reg_locked():
         _store(pid, text, files, check_config(pid, text, files), None, "看板升级时从 launchd 的 -c 迁来")
     old = Path(_expand(str(tomllib.loads(text).get("out_dir") or f"~/labmon_out/{pid}"), c.parent))
