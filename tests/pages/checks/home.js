@@ -1208,14 +1208,14 @@ module.exports = function register(ctx) {
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
     has(el(C, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="false"', "点击收起时间线后应切换为折叠态");
     ok(run(C, "!TLH") && !el(C, "view").innerHTML.includes('id="tlbox"'), "折叠态不应渲染时间线 DOM 或构建 TLH");
-    ok(run(C, 'ST.get("homeTlOpen").d === false'), "宽屏时间线折叠态应持久化在 homeTlOpen.d");
+    ok(run(C, 'ST.get(homePrefsKey("d")).tlOpen === false && ST.get("homeTlOpen", null) === null'), "宽屏时间线折叠态应持久化在唯一 homePrefsKey(d)，不写旧键");
     clickOn(C, "[data-hact]", {hact: "tl-toggle"});
-    ok(run(C, "!!TLH") && run(C, 'ST.get("homeTlOpen").d === true'), "再次点击应重新展开并记住");
+    ok(run(C, "!!TLH") && run(C, 'ST.get(homePrefsKey("d")).tlOpen === true'), "再次点击应重新展开并记住");
 
     // 6. 主机概况：紧凑/卡片模式切换与按端形态记忆，池配置错误并入 #home-alerts 告警红框
     ok(run(C, 'homeHostMode() === "compact"'), "总览主机概况默认应为紧凑模式");
     clickOn(C, "[data-hact]", {hact: "host-mode", v: "card"});
-    ok(run(C, 'ST.get("homeHostMode").d === "card"'), "卡片模式应按桌面端记忆");
+    ok(run(C, 'ST.get(homePrefsKey("d")).hostMode === "card" && ST.get("homeHostMode", null) === null'), "卡片模式应按桌面端记入唯一 homePrefsKey(d)");
     has(el(C, "view").innerHTML, 'data-hcard="wall"', "切为卡片模式应渲染唯一 hostCard(wall)");
     const SErr = clone(S);
     SErr.pool = {error: "hosts.toml 中池配置冲突", pools: []};
@@ -1249,5 +1249,199 @@ module.exports = function register(ctx) {
     ok(tipOf(cardM) && tipOf(cardM) === tipOf(compM), "MPS 主机在卡片态与紧凑态悬停文案必须完全一致");
     has(compM, "MPS 1卡", "MPS 紧凑态须显示 MPS 卡数");
     has(compM, "统一内存", "MPS 紧凑态须显示统一内存文案");
+  });
+
+  t("overview", "#790 总览页轻量自定义：抽屉入口、3 档预设、模块显隐调序与 sortBind、安全硬保护、密度同源、旧键迁移与关注置顶", () => {
+    const S = clone(OV);
+    S.my_colab = {balance: 66.0, rate: 1.96, active: 1, updated: NOW - 120, expire_at: "2026-12-20"};
+    const C = accCtx(S, ADMIN_ME, "#/");
+    page(C, "#/");
+
+    // 1. 总览顶栏右侧「自定义」入口与抽屉实时渲染
+    const topHtml = el(C, "top").innerHTML;
+    has(topHtml, 'data-drw="#/home/custom"', "总览顶栏应包含自定义抽屉入口");
+    has(topHtml, ">自定义</span>", "桌面端按钮应含「自定义」文案");
+    const d0 = drw(C, "#/home/custom");
+    clean(d0, "#790 自定义总览抽屉");
+    has(d0, "自定义总览");
+    has(d0, "PC 与手机端布局独立保存");
+    has(d0, "恢复本端默认");
+    for (const pre of ["实验聚焦", "全局运维", "极简盯屏"]) has(d0, pre, `缺少场景预设：${pre}`);
+    has(d0, "告警与系统横幅", "抽屉应展示不可隐藏的安全保护行");
+    has(d0, "固定置顶 · 不可隐藏");
+    has(d0, 'data-hsort', "模块行应接入 sortBind 拖拽把手");
+    const rowMods = [...d0.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
+      "抽屉默认模块顺序应与 HOME_MOD_IDS 一致：" + JSON.stringify(rowMods));
+    ok(run(C, 'matchHomePreset(homePrefs()) === "focus" && isDefaultHomePrefs(homePrefs())'), "默认应命中「实验聚焦」预设");
+
+    // 2. 切换「全局运维」预设：主机概况前置、卡片模式、展开时间线，背后总览实时预览生效
+    run(C, 'homeCustomAct("preset", {id: "ops"})');
+    const vOps = el(C, "view").innerHTML;
+    ok(vOps.indexOf('id="hmod-hosts"') < vOps.indexOf('id="hmod-projects"'), "全局运维预设应把主机概况前置到项目与调度之前");
+    has(vOps, 'data-hcard="wall"', "全局运维预设应切为主机卡片模式");
+    has(vOps, 'data-hact="tl-toggle" aria-expanded="true"', "全局运维预设应展开时间线");
+    const savedOps = run(C, 'ST.get(homePrefsKey("d"))');
+    ok(savedOps.v === 1 && savedOps.hostMode === "card" && savedOps.tlOpen === true && savedOps.order[1] === "hosts",
+      "预设偏好应按 v:1 schema 存入桌面端键：" + JSON.stringify(savedOps));
+
+    // 3. 切换「极简盯屏」预设：隐藏 hosts/colab/svc/rec、折叠时间线；安全硬保护确保 #home-alerts 与隐藏 svc 异常提醒条自动露出
+    run(C, 'homeCustomAct("preset", {id: "minimal"})');
+    const vMin = el(C, "view").innerHTML;
+    ok(!vMin.includes('id="hmod-hosts"') && !vMin.includes('id="hmod-svc"') && !vMin.includes('id="hmod-rec"'),
+      "极简盯屏预设应隐藏低频与主机模块");
+    has(vMin, 'id="home-alerts"', "极简盯屏仍必须保留安全告警红框");
+    has(vMin, 'id="home-svc-alert"', "OV 默认含 hostcheck 异常提醒，隐藏 svc 后必须自动露出看板服务异常提醒条");
+    has(vMin, 'data-hact="svc-show"', "看板服务异常提醒条应附「显示看板服务」恢复按钮");
+    has(vMin, 'data-hact="tl-toggle" aria-expanded="false"', "极简盯屏应默认折叠时间线");
+
+    // 点「显示看板服务」一键取消隐藏，恢复显示 svc 卡且隐藏提醒条消失
+    clickOn(C, "[data-hact]", {hact: "svc-show"});
+    has(el(C, "view").innerHTML, 'id="hmod-svc"', "点击显示看板服务后应恢复渲染 svc 模块");
+    ok(!el(C, "view").innerHTML.includes('id="home-svc-alert"'), "svc 可见时不应重复渲染隐藏提醒条");
+
+    // 正常无异常的 hostcheck 隐藏后不应误露提醒条；体检停更超时（old）或报错（err）时应露出
+    run(C, 'homeCustomAct("vis", {id: "svc", on: false})');
+    const svcClean = clone(S.hostcheck);
+    svcClean.warn = {}; svcClean.err = {}; svcClean.maint = null;
+    C.__svc0 = svcClean;
+    ok(!run(C, '(() => { const old = D.hostcheck; D.hostcheck = __svc0; const h = home(); D.hostcheck = old; return h; })()').includes('id="home-svc-alert"'),
+      "看板服务正常无异常时隐藏不应露出提醒条");
+    const svcOld = {...clone(svcClean), t: NOW - 3600};
+    C.__svcOld = svcOld;
+    has(run(C, '(() => { const old = D.hostcheck; D.hostcheck = __svcOld; const h = home(); D.hostcheck = old; return h; })()'),
+      "体检停在", "体检停更超时且隐藏 svc 时应露出提醒条");
+    const svcErr = {...clone(svcClean), err: {wsl: "读状态失败"}};
+    C.__svcErr = svcErr;
+    has(run(C, '(() => { const old = D.hostcheck; D.hostcheck = __svcErr; const h = home(); D.hostcheck = old; return h; })()'),
+      "读不了 WSL：读状态失败", "宿主机体检报错且隐藏 svc 时应露出提醒条");
+
+    // 4. 全部 7 个模块都隐藏时：兜底空态防白屏，告警框与异常提醒条仍在
+    run(C, 'saveHomePrefs({...homePrefs(), hidden: [...HOME_MOD_IDS]}); render("keep")');
+    const vAllHid = el(C, "view").innerHTML;
+    has(vAllHid, 'id="home-alerts"', "全部模块隐藏时告警框仍不可隐藏");
+    has(vAllHid, 'class="card home-all-hidden"', "全部模块隐藏时应展示兜底引导卡防白屏");
+    has(vAllHid, 'data-hact="reset-prefs"', "兜底卡应提供恢复本端默认按钮");
+
+    // 5. 恢复本端默认 + 上下按钮调序 + sortBind 拖拽回调
+    run(C, 'homeCustomAct("reset")');
+    ok(run(C, 'isDefaultHomePrefs(homePrefs()) && ST.get(homePrefsKey("d"), null) === null'), "恢复默认应清除桌面端自定义键");
+    run(C, 'homeCustomAct("up", {id: "hosts"})');
+    ok(JSON.stringify(run(C, "homePrefs().order.slice(0, 4)")) === JSON.stringify(["kpi", "projects", "hosts", "tasks"]),
+      "上移 hosts 后顺序应为 kpi/projects/hosts/tasks");
+    // 模拟 sortBind drop(row, from=2(hosts), to=0)
+    run(C, 'SORTS.find(x => x.handle === ".hcust-hd[data-hsort]").drop({}, 2, 0)');
+    ok(run(C, "homePrefs().order[0] === 'hosts'"), "sortBind 拖拽 drop 应立刻更新模块顺序并重绘");
+
+    // 6. 密度开关双向同步且与总览卡片共享同一份键
+    run(C, 'homeCustomAct("host-mode", {v: "card"}); homeCustomAct("tl", {on: false})');
+    ok(run(C, 'homeHostMode() === "card" && homeTlOpen() === false'), "抽屉修改密度应同步反映在 homeHostMode/homeTlOpen");
+    clickOn(C, "[data-hact]", {hact: "tl-toggle"});
+    ok(run(C, 'homePrefs().tlOpen === true') && el(C, "drwp").innerHTML.includes('data-hcm="tl" checked'),
+      "点击任务卡按钮应与自定义抽屉实时双向同步");
+
+    // 7. 关注置顶（星标）：项目与主机均排最前，点击星标不误触跳转，抽屉展示并可取消/清空；不区分桌面与手机端
+    run(C, 'homeCustomAct("reset")');
+    const beforeProj = [...el(C, "view").innerHTML.matchAll(/data-pid="([^"]+)"/g)].map(m => m[1]);
+    ok(beforeProj[0] === "proj-a" && beforeProj[1] === "proj-b", "置顶前顺序应为 proj-a, proj-b：" + JSON.stringify(beforeProj));
+    run(C, 'globalThis.__pinNav = 0; const _np = nav; nav = (...a) => { globalThis.__pinNav++; return _np(...a); };');
+    const fakePin = {dataset: {hpin: "project", pinId: "proj-b"}, closest: sel => sel.includes("data-hpin") ? fakePin : sel.includes(".prow[data-go]") ? {dataset: {go: "#/p/proj-b"}} : null};
+    fire(C, "click", fakePin);
+    ok(run(C, "globalThis.__pinNav === 0"), "点击项目星标按钮不得误触 .prow[data-go] 跳页");
+    const afterProj = [...el(C, "view").innerHTML.matchAll(/data-pid="([^"]+)"/g)].map(m => m[1]);
+    ok(afterProj[0] === "proj-b" && afterProj[1] === "proj-a", "星标 proj-b 后应排在项目列表最前：" + JSON.stringify(afterProj));
+    run(C, 'toggleHomePin("host", "srv-b")');
+    const afterHost = [...el(C, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
+    ok(afterHost[0] === "srv-b", "星标 srv-b 后应排在主机列表最前：" + JSON.stringify(afterHost));
+    // 切到手机视口：星标置顶不区分端，仍然生效
+    C.innerWidth = 375;
+    run(C, 'render("keep")');
+    ok(run(C, 'homePins().projects.includes("proj-b") && homePins().hosts.includes("srv-b")'), "星标置顶应跨桌面/手机端共享");
+    const projBTitle = S.projects.find(p => p.id === "proj-b").title || "proj-b";
+    has(el(C, "drwp").innerHTML, `项目：${projBTitle}`, "抽屉关注置顶区应列出已置顶项目");
+    has(el(C, "drwp").innerHTML, "主机：", "抽屉关注置顶区应列出已置顶主机");
+    // 越权/不存在的旧置顶 ID 不应出现在抽屉中
+    run(C, 'saveHomePins({projects: ["proj-b", "secret-other-proj"], hosts: ["srv-b", "secret-host"]}); render("keep")');
+    ok(!el(C, "drwp").innerHTML.includes("secret-other-proj") && !el(C, "drwp").innerHTML.includes("secret-host"),
+      "抽屉不得渲染不可见或越权的置顶 ID");
+    run(C, 'homeCustomAct("clear-pins")');
+    ok(run(C, 'ST.get(homePinsKey(), null) === null'), "清空置顶应删除 homePins 存储键");
+    C.innerWidth = 1200;
+
+    // 8. 一次性平滑迁移 #789 临时单键（homeHostMode / homeTlOpen）并清盘旧键
+    const M = accCtx(S, ADMIN_ME, "#/");
+    run(M, 'ST.set("homeHostMode", {d: "card", m: "compact"}); ST.set("homeTlOpen", {d: false, m: true});');
+    const migD = run(M, 'homePrefs("d")'), migM = run(M, 'homePrefs("m")');
+    ok(migD.v === 1 && migD.hostMode === "card" && migD.tlOpen === false, "桌面端应无损迁入旧键：" + JSON.stringify(migD));
+    ok(migM.v === 1 && migM.hostMode === "compact" && migM.tlOpen === true, "手机端应无损迁入旧键：" + JSON.stringify(migM));
+    ok(run(M, 'ST.get("homeHostMode", null) === null && ST.get("homeTlOpen", null) === null'), "迁移完成后必须清除 #789 临时单键，杜绝双键");
+
+    // 9. 账号隔离（管理员与普通用户键名独立）与恶意快照零 XSS
+    const U = accCtx(ctx.OVU, ctx.OWNER_ME, "#/");
+    ok(run(U, 'homePrefsKey("d")') !== run(C, 'homePrefsKey("d")'), "不同角色/账号偏好键必须隔离");
+    const E = ovCtx(OVE, RRE, "#/");
+    clean(drw(E, "#/home/custom"), "#790 恶意快照自定义抽屉");
+
+    // 10. Codex 复审回归：
+    // (a) P1：默认场景预设「实验聚焦」必须复用 defaultHomePrefs，不得维护双份默认定义
+    ok(run(C, '(() => { let hits = 0; const orig = defaultHomePrefs; defaultHomePrefs = vp => { hits++; return orig(vp); }; const r = HOME_PRESETS.find(p => p.id === "focus").build("d"); defaultHomePrefs = orig; return hits === 1 && sameHomePrefs(r, defaultHomePrefs("d")); })()'),
+      "实验聚焦预设 build 必须调用 defaultHomePrefs 唯一生成入口");
+
+    // (b) P2：隐藏 tasks / projects 时，点击指向隐藏模块的 KPI 应先自动恢复模块再定位，悬停提示同步说明
+    run(C, 'saveHomePrefs({...defaultHomePrefs("d"), hidden: ["tasks", "projects"]}); render("keep")');
+    const vHidKpi = el(C, "view").innerHTML;
+    ok(!vHidKpi.includes('id="hmod-tasks"') && !vHidKpi.includes('id="hmod-projects"'), "隐藏后不应渲染 tasks 与 projects");
+    has(vHidKpi, "点击显示并定位到任务列表", "tasks 隐藏时 KPI 悬停应提示点击显示并定位");
+    has(vHidKpi, "点击显示并定位到项目与调度", "projects 隐藏时 KPI 悬停应提示点击显示并定位");
+    for (const mod of ["tasks", "projects"]) {
+      const fakeKpi = {dataset: {hjump: `hmod-${mod}`}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
+      fire(C, "click", fakeKpi);
+      ok(!run(C, "homePrefs().hidden").includes(mod) && el(C, "view").innerHTML.includes(`id="hmod-${mod}"`),
+        `点击指向隐藏模块 ${mod} 的 KPI 应自动恢复显示该模块`);
+    }
+
+    // (c) P2：可置顶重排列表项（.prow / .hrow / .hc / .hpool / .hcust-chip）均须带基于实体 ID 的稳定 data-mk，morphKids 重排保持节点与焦点实体一致
+    run(C, 'homeCustomAct("reset"); toggleHomePin("project", "proj-b"); toggleHomePin("host", "srv-b");');
+    const vMk = el(C, "view").innerHTML;
+    has(vMk, 'data-pid="proj-b" data-mk="p:proj-b"', "项目行须带稳定 data-mk");
+    has(vMk, 'data-hid="srv-b" data-mk="hr:srv-b"', "紧凑主机行须带稳定 data-mk");
+    run(C, 'setHomeHostMode("card"); render("keep")');
+    has(el(C, "view").innerHTML, 'data-hcard="wall" data-mk="hc:srv-b"', "卡片主机须带稳定 data-mk");
+    const dMk = drw(C, "#/home/custom");
+    has(dMk, 'class="hcust-chip" data-mk="pin:p:proj-b"', "置顶项目芯片须带稳定 data-mk");
+    has(dMk, 'class="hcust-chip" data-mk="pin:h:srv-b"', "置顶主机芯片须带稳定 data-mk");
+    // 用最小 DOM 树直接喂 morphKids 验证：置顶 proj-b 后，原聚焦在 proj-b 按钮上的节点随行挪到首位，data-pin-id 不被改写成 proj-a
+    const movedOk = run(C, `(() => {
+      class N {
+        constructor(tag, a = {}, k = []) {
+          this.nodeType = 1; this.nodeName = tag.toUpperCase(); this._a = new Map(Object.entries(a));
+          this.parentNode = null; this.kids = [];
+          for (const c of k) { c.parentNode = this; this.kids.push(c); }
+        }
+        get id() { return this._a.get("id") || ""; }
+        get attributes() { return [...this._a].map(([name, value]) => ({name, value})); }
+        hasAttribute(n) { return this._a.has(n); }
+        getAttribute(n) { return this._a.has(n) ? this._a.get(n) : null; }
+        setAttribute(n, v) { this._a.set(n, String(v)); }
+        removeAttribute(n) { this._a.delete(n); }
+        get firstChild() { return this.kids[0] || null; }
+        get nextSibling() { const p = this.parentNode; return p ? p.kids[p.kids.indexOf(this) + 1] || null : null; }
+        insertBefore(n, ref) {
+          if (n.parentNode) n.parentNode.kids.splice(n.parentNode.kids.indexOf(n), 1);
+          n.parentNode = this;
+          this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, n);
+          return n;
+        }
+        removeChild(n) { this.kids.splice(this.kids.indexOf(n), 1); n.parentNode = null; return n; }
+      }
+      const mkRow = (id, on) => new N("div", {class: on ? "prow pinned" : "prow", "data-pid": id, "data-mk": "p:" + id},
+        [new N("button", {class: on ? "pin-btn on" : "pin-btn", "data-hpin": "project", "data-pin-id": id})]);
+      const from = new N("div", {class: "prows"}, [mkRow("proj-a", false), mkRow("proj-b", false)]);
+      const focusedBtn = from.kids[1].kids[0];
+      const to = new N("div", {class: "prows"}, [mkRow("proj-b", true), mkRow("proj-a", false)]);
+      morphKids(from, to);
+      return from.kids[0].kids[0] === focusedBtn && focusedBtn.getAttribute("data-pin-id") === "proj-b";
+    })()`);
+    ok(movedOk, "morphKids 置顶重排后，原焦点按钮节点必须随 proj-b 移动到首位且保持 data-pin-id=proj-b");
   });
 };

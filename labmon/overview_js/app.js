@@ -191,7 +191,7 @@ function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; } 
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
-  if (k === "proj" || k === "arch" || k === "newproj" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
+  if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -211,9 +211,10 @@ function drawer(r) {
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
+    delete el.dataset.dk;
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) { pane.innerHTML = ""; if (typeof helpPruneShadows === "function") helpPruneShadows(); } }, 320);
-    const i = k.indexOf(":"), h = DH[k.slice(0, i)](k.slice(i + 1));
+    const i = k.indexOf(":"), dk = k.slice(0, i), h = dk === "homecust" ? DH.homeCustom() : DH[dk](k.slice(i + 1));
     if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #view [data-go="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
     return;
   }
@@ -225,7 +226,8 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
   if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+  el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (key !== DKEY || section !== previous) {           // 换了抽屉或抽屉里的选项卡：整块换，从顶上看
@@ -282,6 +284,8 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
+  if (d.hcm === "vis" && d.id) return homeCustomAct("vis", {id: d.id, on: t.checked});
+  if (d.hcm === "tl") return homeCustomAct("tl", {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
@@ -516,29 +520,38 @@ document.addEventListener("click", e => {
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
+  const hpin = e.target.closest?.("button[data-hpin]");
+  if (hpin) { e.preventDefault(); e.stopPropagation(); return toggleHomePin(hpin.dataset.hpin, hpin.dataset.pinId); }
+  const hcm = e.target.closest?.("button[data-hcm]");
+  if (hcm && !hcm.disabled) return homeCustomAct(hcm.dataset.hcm, hcm.dataset);
   const ha = e.target.closest?.("[data-hact]");
   if (ha) {
-    const act = ha.dataset.hact, vp = homeViewportKind();
+    const act = ha.dataset.hact;
     if (act === "tl-toggle") {
-      const m = {...(ST.get("homeTlOpen", null) || {})};
-      m[vp] = !homeTlOpen();
-      ST.set("homeTlOpen", m);
+      setHomeTlOpen(!homeTlOpen());
       return render(false);
     }
     if (act === "host-mode") {
       const v = ha.dataset.v === "card" ? "card" : "compact";
-      const m = {...(ST.get("homeHostMode", null) || {})};
-      if (m[vp] === v && homeHostMode() === v) return;
-      m[vp] = v;
-      ST.set("homeHostMode", m);
+      if (homeHostMode() === v) return;
+      setHomeHostMode(v);
       return render(false);
     }
     if (act === "hosts-more") { HOME_HOSTS_ALL = !HOME_HOSTS_ALL; return render(false); }
+    if (act === "svc-show") return homeCustomAct("vis", {id: "svc", on: true});
+    if (act === "reset-prefs") return homeCustomAct("reset", {});
     return;
   }
   const hj = e.target.closest?.("[data-hjump]");
   if (hj && !e.target.closest("a, button, input, .popw") && !selecting()) {
-    const target = document.getElementById(hj.dataset.hjump);
+    const jumpId = hj.dataset.hjump || "";
+    if (jumpId.startsWith("hmod-")) {
+      const modId = jumpId.slice(5);
+      if (HOME_MOD_IDS.includes(modId) && homePrefs().hidden.includes(modId)) {
+        homeCustomAct("vis", {id: modId, on: true});
+      }
+    }
+    const target = document.getElementById(jumpId);
     if (target) {
       target.scrollIntoView?.({behavior: "smooth", block: "start"});
       target.classList?.remove("jump-hi");

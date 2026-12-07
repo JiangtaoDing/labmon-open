@@ -1544,7 +1544,7 @@ module.exports = function register(ctx) {
     has(aAll, 'data-go="#/host-drw/mac-admin"');
     ok(!aAll.includes('data-drw="#/host-drw/mac-admin"'), "全部主机卡片点击主区已打开抽屉，不应再渲染冗余「详情」按钮");
     page(A, "#/");
-    run(A, 'ST.set("homeHostMode", {d: "card", m: "card"}); render(false)');
+    run(A, 'setHomeHostMode("card"); render(false)');
     await new Promise(r => setTimeout(r, 0));
     const aHome = el(A, "view").innerHTML;
     clean(aHome, "#448/#723 管理员总览独立主机（卡片模式）");
@@ -1600,7 +1600,7 @@ module.exports = function register(ctx) {
     clean(emptyCustom, "#775 0 台独立主机空态");
     has(emptyCustom, 'class="hosts-empty"'); has(emptyCustom, "尚未接入独立主机"); has(emptyCustom, 'data-drw="#/ext/new"');
     page(U, "#/");
-    run(U, 'ST.set("homeHostMode", {d: "card", m: "card"}); render(false)');
+    run(U, 'setHomeHostMode("card"); render(false)');
     await new Promise(r => setTimeout(r, 0));
     const uHome = el(U, "view").innerHTML;
     clean(uHome, "#448/#723 普通用户总览独立主机（卡片模式）");

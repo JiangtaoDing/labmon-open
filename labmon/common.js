@@ -362,10 +362,11 @@ function toLogin() {
   const p = w.location.pathname, m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);       // 项目页在 p/<id>/ 下，登录页在看板根
   w.location.href = new URL((m ? "../../" : "") + "login?next=" + encodeURIComponent(m ? m[1] : ""), w.location.href).href + w.location.hash;
 }
-/* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v)。工作台 ST（labmon:），项目页 SS / LS（labmon:<标题>，分 session 与 local） ---------- */
+/* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v) / del(k)。工作台 ST（labmon:），项目页 SS / LS（labmon:<标题>，分 session 与 local） ---------- */
 const mkStore = (prefix, sto = localStorage) => ({
   get(k, d) { try { const v = sto.getItem(prefix + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { sto.setItem(prefix + k, JSON.stringify(v)); } catch (e) {} },
+  del(k) { try { sto.removeItem(prefix + k); } catch (e) {} },
 });
 
 /* ---------- 前端版本指纹与安全自动刷新（#559，工作台、项目页、单机视图共用唯一实现）：

@@ -347,6 +347,7 @@ module.exports = function register(ctx) {
     ok(run(C, 'dBackLabel("#/help/faq")') === "使用说明", "dBackLabel 应覆盖 help");
     ok(run(C, 'dBackLabel("#/ext/new")') === "接入主机", "dBackLabel 应覆盖接入主机");
     ok(run(C, 'dBackLabel(DH.extShare("h1"))') === "共享设置", "dBackLabel 应覆盖共享设置");
+    ok(run(C, 'dBackLabel(DH.homeCustom())') === "自定义总览", "dBackLabel 应覆盖自定义总览");
   });
 
   t("help", "#769 Codex P2 回归：iframe 可见视口 viewBand() 定位与 HELP_SHADOWS 卸载释放", () => {

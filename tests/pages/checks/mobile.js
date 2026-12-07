@@ -484,7 +484,7 @@ module.exports = function register(ctx) {
     assertAllTablesInScroll(usrDisk, "#768 usrDisk");
   });
 
-  t("mobile", "#789 375px 手机端首屏优化：告警前 3 条折叠、时间线默认折叠并记忆、超 4 台主机按异常/快到期/在跑优先级露前 4 台", () => {
+  t("mobile", "#789/#790 375px 手机端首屏优化：告警前 3 条折叠、时间线默认保留展开并支持按端折叠记忆、超 4 台主机按异常/快到期/在跑优先级露前 4 台", () => {
     const {ovSrc, ADMIN_ME, accCtx, clickOn} = ctx;
     const S = clone(OV);
     S.projects[0].alert_msgs = ["告警 A", "告警 B", "告警 C", "告警 D"];
@@ -516,12 +516,16 @@ module.exports = function register(ctx) {
     has(mh, "展开其余 ", "窄屏超过 3 条告警应提供展开按钮");
     has(ovHtml, ".alerts:not(.al-open) .al-dsk { display: none; }", "窄屏 CSS 应默认折叠第 4 条起的告警");
 
-    // 2. 手机端时间线默认折叠，不阻塞运行中/等待中任务列表，点击展开后按手机端 m 独立记忆
-    has(mh, 'data-hact="tl-toggle" aria-expanded="false"', "375px 手机端时间线应默认折叠");
-    ok(run(M, "!TLH") && !mh.includes('id="tlbox"'), "手机端默认折叠时间线不应渲染时间线绘图区");
+    // 2. 手机端时间线默认保留展开（#790 维护者反馈），点击可一键折叠并按手机端 m 独立记忆，不污染桌面端
+    has(mh, 'data-hact="tl-toggle" aria-expanded="true"', "375px 手机端空 localStorage 默认应保留展开时间线");
+    ok(run(M, "!!TLH") && mh.includes('id="tlbox"'), "手机端默认展开时间线应构建 TLH 并渲染时间线绘图区");
     clickOn(M, "[data-hact]", {hact: "tl-toggle"});
-    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="true"', "点击展开后手机端应显示时间线");
-    ok(run(M, "!!TLH") && run(M, 'ST.get("homeTlOpen").m === true'), "手机端时间线展开态应记在 homeTlOpen.m，不污染桌面端");
+    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="false"', "点击收起后手机端应切换为折叠态");
+    ok(run(M, "!TLH") && !el(M, "view").innerHTML.includes('id="tlbox"'), "折叠后不应渲染时间线绘图区");
+    ok(run(M, 'ST.get(homePrefsKey("m")).tlOpen === false && ST.get(homePrefsKey("d"), null) === null'), "手机端时间线折叠态应记在 homePrefsKey(m)，不污染桌面端");
+    clickOn(M, "[data-hact]", {hact: "tl-toggle"});
+    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="true"', "再次点击应重新展开时间线");
+    ok(run(M, "!!TLH") && run(M, 'ST.get(homePrefsKey("m")).tlOpen === true'), "再次点击展开后手机端应记住 tlOpen=true");
 
     // 3. 超过 4 台主机时默认露前 4 台，且优先展示：掉线异常 > 快到期 > 在跑 > 空闲1；空闲2/空闲3 折起
     const shownIds = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
@@ -553,5 +557,56 @@ module.exports = function register(ctx) {
     ok(mixRes.scOom === 3 && mixRes.scDue === 2, `临期+内存异常应为 3 分、仅临期应为 2 分，实际 ${JSON.stringify(mixRes)}`);
     ok(mixRes.picked[0] === "h-due-oom" && mixRes.picked.length === 4,
       "同时临期且有其他异常的主机须排在仅临期主机之前，不得被挤出前 4：" + JSON.stringify(mixRes.picked));
+  });
+
+  t("mobile", "#790 375px 手机端置顶主机始终优先露出（含超 4 台置顶）、PC/手机独立布局与触屏防粘滞悬停", () => {
+    const {ovSrc, ADMIN_ME} = ctx;
+    // 1. 悬停高亮全部限定在精确指针媒体查询内，防止移动端粘滞高亮
+    for (const sel of [".pin-btn:hover", ".hcust-pre:hover", ".hcust-hd[data-hsort]:hover", ".hcust-x:hover"]) {
+      ok(new RegExp(`@media\\s*\\(hover:\\s*hover\\)\\s*and\\s*\\(pointer:\\s*fine\\)\\s*\\{[\\s\\S]*?${sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(ovHtml),
+        `${sel} 须限定在 @media (hover: hover) and (pointer: fine) 内`);
+    }
+
+    const S = clone(OV);
+    const base = clone(OV.hosts[0]);
+    const mk = (id, label, mut) => {
+      const h = clone(base);
+      h.id = id; h.label = label; h.error = null; h.worker_up = true; h.lease_end = NOW + 10 * 86400;
+      h.status.running = []; h.status.waiting = []; h.status.external = []; h.status.throttle = null;
+      if (mut) mut(h);
+      return h;
+    };
+    S.hosts = [
+      mk("h-idle-1", "空闲1"),
+      mk("h-idle-2", "空闲2"),
+      mk("h-run", "在跑机", h => { h.status.running = [clone(base.status.running[0])]; }),
+      mk("h-due", "快到期机", h => { h.lease_end = NOW + 3 * 3600; }),
+      mk("h-down", "掉线机", h => { h.worker_up = false; h.error = "ssh timeout"; h.health = {state: "down", since: NOW - 600, why: "连不上"}; }),
+      mk("h-idle-3", "空闲3"),
+    ];
+    const M = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    M.innerWidth = 375;
+    run(M, "render(true)");
+
+    // 2. 置顶原本被折叠的空闲3：折叠态前 4 台首位必须是 h-idle-3，紧随掉线/快到期/在跑
+    run(M, 'toggleHomePin("host", "h-idle-3")');
+    const p1 = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(p1) === JSON.stringify(["h-idle-3", "h-down", "h-due", "h-run"]),
+      "置顶 1 台空闲主机时，折叠态应排首位且按优先级补足 4 台：" + JSON.stringify(p1));
+
+    // 3. 置顶 5 台主机（超过默认 4 台限制）：全部 5 台置顶主机必须始终露出，仅剩余 1 台折叠
+    run(M, 'saveHomePins({projects: [], hosts: ["h-idle-1", "h-idle-2", "h-idle-3", "h-run", "h-due"]}); render("keep")');
+    const p5 = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
+    ok(p5.length === 5 && ["h-idle-1", "h-idle-2", "h-idle-3", "h-run", "h-due"].every(id => p5.includes(id)),
+      "置顶 5 台主机时折叠态须全部露出这 5 台：" + JSON.stringify(p5));
+    has(el(M, "view").innerHTML, "展开其余 1 台主机");
+
+    // 4. 手机端切「极简盯屏」预设只影响 m 端，切回桌面 1200px 仍保持桌面 d 端独立默认布局
+    run(M, 'homeCustomAct("preset", {id: "minimal"})');
+    ok(!el(M, "view").innerHTML.includes('id="hmod-hosts"'), "手机端切极简盯屏应隐藏 hosts");
+    M.innerWidth = 1200;
+    run(M, 'render(false)');
+    has(el(M, "view").innerHTML, 'id="hmod-hosts"', "切回桌面端仍应保持桌面端独立布局（hosts 可见）");
+    ok(run(M, 'homeTlOpen("d") === true && homeTlOpen("m") === false'), "桌面与手机端偏好应完全独立");
   });
 };

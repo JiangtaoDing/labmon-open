@@ -41,6 +41,7 @@ function parseDrw(h) {
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
+  if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
   if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
@@ -290,6 +291,9 @@ const ICONS = {
   cloud: '<path d="M6.66 18.6C4.1 18.6 2 16.6 2 14.1c0-2.4 2.1-4.4 4.66-4.4.4-1.92 1.86-3.48 3.84-4.1 1.97-.62 4.15-.2 5.7 1.1 1.55 1.3 2.24 3.25 1.8 5.13h1c1.93 0 3.5 1.57 3.5 3.5s-1.57 3.5-3.5 3.5H6.66z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   help: '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 17v.01M12 13.5a1.5 1.5 0 0 1 1-1.5a2.6 2.6 0 1 0-3-4"/>',
+  sliders: '<path d="M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 6h8M16 6h4M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 12h2M10 12h10M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 18h11M19 18h1"/>',
+  star: '<path d="M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.9-1l3.086-6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z"/>',
+  starf: '<path d="M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.9-1l3.086-6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z" fill="currentColor"/>',
 };
 const icon = k => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg>`;
 // Logo：卡上三个任务占位，右上角的点是还能放
@@ -680,7 +684,9 @@ function topbar(r) {
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
   let title = "调度总览", crumbs = null, extra = "", rightAct = "";
-  if (r.kind === "hosts") {
+  if (r.kind === "home") {
+    rightAct = `<button type="button" class="btn home-cust-btn" data-drw="${esc(DH.homeCustom())}" ${tip("自定义总览模块顺序、显隐、展示密度与置顶")} aria-label="自定义总览">${icon("sliders")}<span class="dsk">自定义</span></button>`;
+  } else if (r.kind === "hosts") {
     title = "主机";
     extra = hostsTabs(r.tab);
     if (canAddHost()) {
