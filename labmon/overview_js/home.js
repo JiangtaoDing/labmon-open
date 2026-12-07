@@ -389,15 +389,15 @@ const homePrefsKey = (vp = homeViewportKind()) => `homePrefs:${homeScopeKey()}:$
 const homePinsKey = () => `homePins:${homeScopeKey()}`;
 let HOME_HOSTS_ALL = false;            // 窄屏主机超过 4 台时是否临时展开全部
 function defaultHomePrefs(vp = homeViewportKind()) {
-  return {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: true};
+  return {v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: true, taskListOpen: true};
 }
 const HOME_PRESETS = [
   {id: "focus", name: "实验聚焦", desc: "项目与任务优先，日常跑实验默认",
     build: vp => defaultHomePrefs(vp)},
   {id: "ops", name: "全局运维", desc: "主机概况前置、卡片展示，适合盯机运维",
-    build: vp => ({...defaultHomePrefs(vp), order: ["kpi", "hosts", "tasks", "projects", "svc", "rec", "colab"], hostMode: "card", tlOpen: true})},
+    build: vp => ({...defaultHomePrefs(vp), order: ["kpi", "hosts", "tasks", "projects", "svc", "rec", "colab"], hostMode: "card", tlOpen: true, taskListOpen: true})},
   {id: "minimal", name: "极简盯屏", desc: "仅留指标、项目与任务，折叠时间线与低频区",
-    build: vp => ({...defaultHomePrefs(vp), hidden: ["hosts", "colab", "svc", "rec"], tlOpen: false})},
+    build: vp => ({...defaultHomePrefs(vp), hidden: ["hosts", "colab", "svc", "rec"], tlOpen: false, taskListOpen: true})},
 ];
 function normHomePrefs(raw, vp = homeViewportKind()) {
   const def = defaultHomePrefs(vp);
@@ -407,11 +407,12 @@ function normHomePrefs(raw, vp = homeViewportKind()) {
   const hidden = [...new Set((Array.isArray(raw.hidden) ? raw.hidden : []).filter(id => HOME_MOD_IDS.includes(id)))];
   const hostMode = raw.hostMode === "card" || raw.hostMode === "compact" ? raw.hostMode : def.hostMode;
   const tlOpen = typeof raw.tlOpen === "boolean" ? raw.tlOpen : def.tlOpen;
-  return {v: HOME_PREFS_VER, order, hidden, hostMode, tlOpen};
+  const taskListOpen = typeof raw.taskListOpen === "boolean" ? raw.taskListOpen : def.taskListOpen;
+  return {v: HOME_PREFS_VER, order, hidden, hostMode, tlOpen, taskListOpen};
 }
 function sameHomePrefs(a, b) {
   if (!a || !b) return false;
-  if (a.hostMode !== b.hostMode || a.tlOpen !== b.tlOpen) return false;
+  if (a.hostMode !== b.hostMode || a.tlOpen !== b.tlOpen || a.taskListOpen !== b.taskListOpen) return false;
   if (a.order.length !== b.order.length || a.order.some((x, i) => x !== b.order[i])) return false;
   const ha = new Set(a.hidden), hb = new Set(b.hidden);
   return ha.size === hb.size && [...ha].every(x => hb.has(x));
@@ -453,8 +454,10 @@ function resetHomePrefs(vp = homeViewportKind()) {
 }
 const homeHostMode = (vp = homeViewportKind()) => homePrefs(vp).hostMode;
 const homeTlOpen = (vp = homeViewportKind()) => homePrefs(vp).tlOpen;
+const homeTaskListOpen = (vp = homeViewportKind()) => homePrefs(vp).taskListOpen;
 const setHomeHostMode = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), hostMode: v === "card" ? "card" : "compact"}, vp);
 const setHomeTlOpen = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), tlOpen: !!v}, vp);
+const setHomeTaskListOpen = (v, vp = homeViewportKind()) => saveHomePrefs({...homePrefs(vp), taskListOpen: !!v}, vp);
 function matchHomePreset(prefs, vp = homeViewportKind()) {
   const hit = HOME_PRESETS.find(p => sameHomePrefs(prefs, p.build(vp)));
   return hit ? hit.id : "";
@@ -839,11 +842,13 @@ function home(opts = {}) {
   const prefs = homePrefs();
   const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
   const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
+  const effTaskListOpen = opts.taskListOpen != null ? !!opts.taskListOpen : prefs.taskListOpen;
   const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
   const order = [...new Set([...srcOrder.filter(id => HOME_MOD_IDS.includes(id)), ...HOME_MOD_IDS])];
   const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
+  const tasksOff = hidden.has("tasks") || (!effTlOpen && !effTaskListOpen);
   const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(hidden.has("tasks") ? "点击显示并定位到任务列表" : "点击定位到任务列表")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
     ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
     <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip(hidden.has("projects") ? "点击显示并定位到项目与调度" : "点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
@@ -882,7 +887,7 @@ function home(opts = {}) {
   const renderMod = {
     kpi: () => kpiHtml,
     projects: () => projectsSchedCard(),
-    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen}),
+    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen}),
     hosts: () => homeHostsCard({hostMode: effHostMode}),
     colab: () => homeColabCard(),
     svc: () => svcCard(),
@@ -939,14 +944,19 @@ function homeCustomDrawer() {
   const densityHtml = `<div class="hcust-dens">`
     + `<div class="hcust-drow"><div class="hcust-dl"><b>主机概况展示</b><span class="sm mut">与总览主机卡右上角切换同步</span></div>`
     + `<div class="seg" role="group" aria-label="主机概况展示模式"><button type="button" data-hcm="host-mode" data-v="compact" class="${prefs.hostMode === "compact" ? "on" : ""}" aria-pressed="${prefs.hostMode === "compact"}">紧凑</button><button type="button" data-hcm="host-mode" data-v="card" class="${prefs.hostMode === "card" ? "on" : ""}" aria-pressed="${prefs.hostMode === "card"}">卡片</button></div></div>`
-    + `<label class="hcust-drow hcust-dsw"><div class="hcust-dl"><b>任务时间线默认展开</b><span class="sm mut">与任务卡「展开/收起时间线」同步</span></div>`
-    + `<span class="sw"><input type="checkbox" data-hcm="tl" ${prefs.tlOpen ? "checked" : ""} aria-label="任务时间线默认展开"><i></i></span></label>`
+    + `<label class="hcust-drow hcust-dsw"><div class="hcust-dl"><b>占用时间线</b><span class="sm mut">与任务卡「展开/收起时间线」同步</span></div>`
+    + `<span class="sw"><input type="checkbox" data-hcm="tl" ${prefs.tlOpen ? "checked" : ""} aria-label="显示占用时间线"><i></i></span></label>`
+    + `<label class="hcust-drow hcust-dsw"><div class="hcust-dl"><b>任务列表（在跑/等待）</b><span class="sm mut">与任务卡「展开/收起列表」同步；两项均关时自动隐藏任务卡</span></div>`
+    + `<span class="sw"><input type="checkbox" data-hcm="task-list" ${prefs.taskListOpen ? "checked" : ""} aria-label="显示任务列表（在跑/等待）"><i></i></span></label>`
     + `</div>`;
   const lockedRow = `<div class="hcust-lock">${icon("lock")}<div class="hcust-info"><b>告警与系统横幅</b><span class="sm mut">固定置顶 · 不可隐藏</span></div><span class="badge b-mute">安全保护</span></div>`;
   const n = prefs.order.length;
   const modRows = prefs.order.map((id, i) => {
     const m = HOME_MOD_META[id], on = !hid.has(id), hasData = !m.avail || m.avail();
-    const note = !hasData ? `<span class="badge b-mute tag-sm">当前无数据</span>` : m.note ? `<span class="sm mut hcust-note">${esc(m.note)}</span>` : "";
+    const bothTasksOff = id === "tasks" && on && !prefs.tlOpen && !prefs.taskListOpen;
+    const note = !hasData ? `<span class="badge b-mute tag-sm">当前无数据</span>`
+      : bothTasksOff ? `<span class="badge b-mute tag-sm">时间线与列表均已关</span>`
+      : m.note ? `<span class="sm mut hcust-note">${esc(m.note)}</span>` : "";
     return `<div class="hcust-row${on ? "" : " off"}" data-hmod-row="${id}" data-mk="hcm:${id}">`
       + `<span class="gp-hd hcust-hd" data-hsort ${tip("按住拖动调顺序")} aria-hidden="true">⋮⋮</span>`
       + `<div class="hcust-info"><div class="hcust-nm"><b>${esc(m.name)}</b>${note}</div><span class="sm mut">${esc(m.desc)}</span></div>`
@@ -996,14 +1006,22 @@ function homeCustomAct(act, d = {}) {
     saveHomePrefs({...p, hostMode: v}, vp);
     return render("keep");
   }
-  if (act === "tl") {
-    saveHomePrefs({...p, tlOpen: !!d.on}, vp);
+  if (act === "tl" || act === "task-list") {
+    const field = act === "tl" ? "tlOpen" : "taskListOpen";
+    const on = !!d.on;
+    const hidden = on ? p.hidden.filter(x => x !== "tasks") : p.hidden;
+    saveHomePrefs({...p, [field]: on, hidden}, vp);
     return render("keep");
   }
   if (act === "vis" && HOME_MOD_IDS.includes(d.id)) {
     const hid = new Set(p.hidden);
     if (d.on) hid.delete(d.id); else hid.add(d.id);
-    saveHomePrefs({...p, hidden: [...hid]}, vp);
+    const next = {...p, hidden: [...hid]};
+    if (d.id === "tasks" && d.on && !next.tlOpen && !next.taskListOpen) {
+      next.tlOpen = true;
+      next.taskListOpen = true;
+    }
+    saveHomePrefs(next, vp);
     return render("keep");
   }
   if ((act === "up" || act === "down") && HOME_MOD_IDS.includes(d.id)) {
@@ -1097,8 +1115,14 @@ const stuckWhy = x => planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "s
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
-// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；总览支持一键折叠并按端形态记忆时间线（#789）
+// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；总览支持时间线与任务列表分别独立开关并按端形态记忆（#789、#836）
 function tasksCard(hs, jobs, allw, showHost, opts = {}) {
+  const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
+  const listOpen = !showHost ? true : (opts.taskListOpen != null ? !!opts.taskListOpen : homeTaskListOpen());
+  if (showHost && !tlOpen && !listOpen) {
+    TLH = null;
+    return "";
+  }
   // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
   const waits = allw.filter(w => w.name);
@@ -1110,15 +1134,19 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
   const hasTl = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
-  const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
   TLH = hasTl && tlOpen ? {hs, showHost} : null;
   const tlToggleBtn = showHost && hasTl
     ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tl-toggle" aria-expanded="${tlOpen}">${tlOpen ? "收起时间线 ▴" : "展开时间线 ▾"}</button>` : "";
+  const listToggleBtn = showHost
+    ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tasklist-toggle" aria-expanded="${listOpen}">${listOpen ? "收起列表 ▴" : "展开列表 ▾"}</button>` : "";
+  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
+  const listHtml = listOpen
+    ? `${jobsTable(jobs, showHost, hs.length > 1)}${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}`
+    : (!TLH ? `<div class="empty">当前没有可展示的占用时间线。</div>` : "");
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
-      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${tlToggleBtn}</div>
-    ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost, hs.length > 1)}
-    ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}</div>`;
+      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${tlToggleBtn}${listToggleBtn}</div>
+    ${tlHtml}${listHtml}</div>`;
 }
 // 总览任务卡的行数上限（#605）：等待表每台主机先列排位最前的 TK_WAIT 条，在跑表超过 TK_RUN 行时先列前 TK_RUN 行（按主机顺序）；
 // 要人看的行一直列（tkPinW、tkPinJ）。其余折成一行「还有 M 条」，点「展开」才拼（展开记在 cardOpen 的 tk:…，同收起）；只多藏一行时不折。

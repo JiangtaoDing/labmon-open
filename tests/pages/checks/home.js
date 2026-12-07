@@ -1588,4 +1588,115 @@ module.exports = function register(ctx) {
     })()`);
     ok(movedOk, "morphKids 置顶重排后，原焦点按钮节点必须随 proj-b 移动到首位且保持 data-pin-id=proj-b");
   });
+
+  t("overview", "#836 总览「任务」模块：占用时间线与任务列表独立开关（四组合、向后兼容、抽屉/卡头双向同步、KPI 恢复与主机页隔离）", () => {
+    const S = clone(OV);
+    const C = accCtx(S, ADMIN_ME, "#/");
+    page(C, "#/");
+
+    // 1. 组合一（默认两开）：时间线与运行/等待任务列表同时渲染，卡头带双快捷按钮
+    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true"), "默认偏好应同时开启 tlOpen 与 taskListOpen");
+    const vBoth = el(C, "view").innerHTML;
+    has(vBoth, 'id="hmod-tasks"', "两开态应渲染任务模块");
+    has(vBoth, 'id="tlbox"', "两开态应渲染时间线绘图区");
+    has(vBoth, 'data-hact="tl-toggle" aria-expanded="true"', "两开态应展示收起时间线按钮");
+    has(vBoth, 'data-hact="tasklist-toggle" aria-expanded="true"', "两开态应展示收起列表按钮");
+    has(vBoth, 'data-job="', "两开态应渲染运行中任务表");
+    has(vBoth, '<div class="sub">等待</div>', "两开态应渲染等待中任务表");
+    ok(run(C, "!!TLH"), "两开态应构建 TLH");
+
+    // 2. 组合二（仅开时间线、关闭任务列表）：不渲染运行/等待表，保留时间线与卡头快捷按钮，且仅写入唯一 homePrefsKey
+    clickOn(C, "[data-hact]", {hact: "tasklist-toggle"});
+    const vTlOnly = el(C, "view").innerHTML;
+    has(vTlOnly, 'id="hmod-tasks"', "仅时间线态应保留任务模块");
+    has(vTlOnly, 'id="tlbox"', "仅时间线态应渲染时间线绘图区");
+    ok(run(C, "!!TLH"), "仅时间线态应构建 TLH");
+    has(vTlOnly, 'data-hact="tasklist-toggle" aria-expanded="false"', "仅时间线态按钮应切换为展开列表");
+    ok(!vTlOnly.includes('data-job="') && !vTlOnly.includes('<div class="sub">等待</div>'),
+      "关闭任务列表后不得渲染运行中或等待中任务表");
+    ok(run(C, 'ST.get(homePrefsKey("d")).taskListOpen === false && ST.get(homePrefsKey("d")).tlOpen === true'),
+      "仅时间线态应持久化在唯一 homePrefsKey(d)");
+    has(vTlOnly, "点击定位到任务时间线", "仅开时间线时 KPI 悬停提示应准确指向任务时间线");
+
+    // 3. 组合四（两项均关）：自动隐藏任务卡防空框，TLH 清空，抽屉同步反映状态
+    clickOn(C, "[data-hact]", {hact: "tl-toggle"});
+    const vNone = el(C, "view").innerHTML;
+    ok(!vNone.includes('id="hmod-tasks"') && !vNone.includes('id="tlbox"') && !vNone.includes('data-job="'),
+      "时间线与列表均关闭时应自动隐藏任务卡防空框");
+    ok(run(C, "!TLH && homeTlOpen() === false && homeTaskListOpen() === false"), "两关态 TLH 必须为空且偏好双 false");
+    has(vNone, "点击显示并定位到任务列表", "两子项全关时 KPI 悬停应提示点击显示并定位");
+
+    // 打开自定义抽屉：确认独立双开关与任务模块行「时间线与列表均已关」标注
+    const dNone = drw(C, "#/home/custom");
+    clean(dNone, "#836 自定义总览抽屉两关态");
+    has(dNone, 'data-hcm="tl"', "抽屉应提供占用时间线开关");
+    has(dNone, 'data-hcm="task-list"', "抽屉应提供任务列表（在跑/等待）开关");
+    has(dNone, "时间线与列表均已关", "两子项全关且任务模块未隐藏时应在模块行给出提示");
+    ok(!dNone.includes('data-hcm="tl" checked') && !dNone.includes('data-hcm="task-list" checked'),
+      "两关态抽屉两个开关均应处于关闭状态");
+
+    // 4. 组合三（仅开任务列表、关闭时间线）：抽屉打开 task-list，实时预览仅渲染列表并跳过时间线 DOM/TLH
+    run(C, 'homeCustomAct("task-list", {on: true})');
+    const vListOnly = el(C, "view").innerHTML;
+    has(vListOnly, 'id="hmod-tasks"', "仅列表态应渲染任务模块");
+    ok(!vListOnly.includes('id="tlbox"') && run(C, "!TLH"), "仅列表态必须跳过时间线 DOM 与 TLH");
+    has(vListOnly, 'data-job="', "仅列表态应渲染运行中任务表");
+    has(vListOnly, '<div class="sub">等待</div>', "仅列表态应渲染等待中任务表");
+    has(vListOnly, 'data-hact="tl-toggle" aria-expanded="false"', "仅列表态应展示展开时间线按钮");
+    has(vListOnly, 'data-hact="tasklist-toggle" aria-expanded="true"', "仅列表态应展示收起列表按钮");
+    has(el(C, "drwp").innerHTML, 'data-hcm="task-list" checked', "抽屉任务列表开关应同步为勾选");
+
+    // 5. KPI 点击恢复：两子项全关时点运行/等待 KPI 应经唯一 homeCustomAct("vis") 自动恢复两项并重新渲染 #hmod-tasks
+    run(C, 'homeCustomAct("task-list", {on: false})');
+    ok(!el(C, "view").innerHTML.includes('id="hmod-tasks"'), "再次两关后应隐藏任务卡");
+    run(C, 'globalThis.__hcmVis836 = []; const _hcmOrig = homeCustomAct; homeCustomAct = (a, d) => { globalThis.__hcmVis836.push([a, d]); return _hcmOrig(a, d); };');
+    const fakeKpi = {dataset: {hjump: "hmod-tasks"}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
+    fire(C, "click", fakeKpi);
+    const visCalls = run(C, 'const r = globalThis.__hcmVis836; homeCustomAct = _hcmOrig; r');
+    ok(visCalls.length === 1 && visCalls[0][0] === "vis" && visCalls[0][1]?.id === "tasks" && visCalls[0][1]?.on === true,
+      "KPI 恢复任务卡必须复用唯一 homeCustomAct(\"vis\", {id: \"tasks\", on: true})：" + JSON.stringify(visCalls));
+    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true") && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
+      "两子项全关时点击运行/等待 KPI 应自动恢复显示任务卡");
+
+    // 6. 模块联动：隐藏 tasks 后打开任一子开关应自动取消隐藏；或两关+隐藏后点开 tasks 模块应恢复两项
+    run(C, 'homeCustomAct("vis", {id: "tasks", on: false})');
+    ok(run(C, 'homePrefs().hidden.includes("tasks")'), "tasks 应进入 hidden");
+    run(C, 'homeCustomAct("task-list", {on: true})');
+    ok(!run(C, 'homePrefs().hidden.includes("tasks")') && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
+      "在抽屉开启任务列表开关时应自动取消 tasks 隐藏以实时预览");
+    run(C, 'saveHomePrefs({...homePrefs(), hidden: ["tasks"], tlOpen: false, taskListOpen: false}); render("keep")');
+    run(C, 'homeCustomAct("vis", {id: "tasks", on: true})');
+    ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true") && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
+      "重新打开 tasks 模块且两子项全关时应自动恢复双开防空框");
+
+    // 7. 3 档预设与「恢复本端默认」均同步覆盖 taskListOpen
+    run(C, 'homeCustomAct("task-list", {on: false})');
+    ok(run(C, 'matchHomePreset(homePrefs()) === ""'), "关闭任务列表后不应再命中默认预设");
+    run(C, 'homeCustomAct("preset", {id: "ops"})');
+    ok(run(C, 'homePrefs().taskListOpen === true && homePrefs().tlOpen === true'), "全局运维预设应同步恢复 taskListOpen=true");
+    run(C, 'homeCustomAct("task-list", {on: false})');
+    run(C, 'homeCustomAct("preset", {id: "minimal"})');
+    ok(run(C, 'homePrefs().taskListOpen === true && homePrefs().tlOpen === false'), "极简盯屏预设应同步恢复 taskListOpen=true 且 tlOpen=false");
+    run(C, 'homeCustomAct("task-list", {on: false})');
+    run(C, 'homeCustomAct("reset")');
+    ok(run(C, 'isDefaultHomePrefs(homePrefs()) && homePrefs().taskListOpen === true && homePrefs().tlOpen === true'),
+      "恢复本端默认应同步恢复 taskListOpen=true");
+
+    // 8. 向后兼容缺 taskListOpen 的存量 localStorage，且 PC/手机端按 860px 断点独立保存
+    run(C, 'ST.set(homePrefsKey("d"), {v: 1, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: false});');
+    ok(run(C, 'homePrefs("d").tlOpen === false && homePrefs("d").taskListOpen === true'),
+      "旧 localStorage 缺 taskListOpen 时必须缺省回落为 true");
+    C.innerWidth = 375;
+    run(C, 'setHomeTaskListOpen(false); render("keep")');
+    ok(run(C, 'homePrefs("m").taskListOpen === false && homePrefs("d").taskListOpen === true'),
+      "手机端关闭任务列表不得污染桌面端偏好");
+    C.innerWidth = 1200;
+
+    // 9. 主机详情页（showHost=false）不受总览 taskListOpen/tlOpen 隐藏影响
+    run(C, 'saveHomePrefs({...defaultHomePrefs("d"), tlOpen: false, taskListOpen: false});');
+    const hostHtml = page(C, "#/host/srv-a");
+    has(hostHtml, 'id="tlbox"', "主机详情页不受总览 tlOpen=false 影响，应始终展示时间线");
+    has(hostHtml, 'data-job="', "主机详情页不受总览 taskListOpen=false 影响，应始终展示任务列表");
+    ok(!hostHtml.includes('data-hact="tasklist-toggle"'), "主机详情页不应渲染总览专属收起列表按钮");
+  });
 };
