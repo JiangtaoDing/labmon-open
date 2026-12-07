@@ -505,9 +505,8 @@ def event_clock(now, tick, ev=(), end=None):
 
 
 def event_sched(now, lists, step, ev=(), end=None):
-    """“最早空出的领下一行”按离散事件推进（Graham 列表调度）的唯一实现（复用 event_clock）：
-    算力池/域共享清单的积压推演（forecast.backlog_sched，#671）与常规 worker 离散事件调度共用。
-    与调 par 提示的单时刻轮流放行（forecast.par_more，end=now）共用；worker 本机的推演（forecast.simulate）直接复用 event_clock。
+    """“按固定清单顺序轮流领一行”离散事件推进（Graham 列表调度）的唯一实现（复用 event_clock）：
+    供调 par 提示的单时刻轮流放行（forecast.par_more，end=now）等场景使用；worker 本机推演（forecast.simulate）与算力池积压推演（forecast.backlog_sched，#799）均直接复用 event_clock。
     时钟从 now 起只停在事件时刻（堆里，同一时刻只停一次）：每个时刻按 lists 的顺序轮流让各条领一行（step(L, t, push) 领到返回 True），
     直到这一时刻谁都领不到，再跳到下一个事件；push(时刻) 登记以后要再看的时刻（领到的那行跑完、依赖满足、资源空出）。
     ev：开始时已知的事件时刻（在跑的跑完、各台空出）。lists 各项的 left 为还没排的（空了不再让它领）；都排完、没有事件或下一个超过 end 为止。"""
