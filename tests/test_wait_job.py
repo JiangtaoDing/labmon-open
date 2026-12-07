@@ -330,8 +330,8 @@ class CmdWaitJobTest(_Base):
         commit = "b" * 40
         config = str(self.d / "m.toml")
         bin_path = self.d / commit / "bin" / "labmon"
-        polls = [{"watch": watch, "commit": commit, "client_status": "outdated", "jobs": [{"name": "x", "text": "运行中"}]},
-                 {"done": True, "jobs": [{"name": "x", "st": "done", "text": "完成"}]}]
+        polls = [{"watch": watch, "commit": commit, "client_status": "outdated", "board_urls": {}, "jobs": [{"name": "x", "text": "运行中"}]},
+                 {"done": True, "board_urls": {}, "jobs": [{"name": "x", "st": "done", "text": "完成"}]}]
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", side_effect=polls) as http, \
              mock.patch.object(M.dist, "installed", return_value=True), mock.patch.object(M.client, "install_update", return_value=(commit, M.dist.Installed(bin_path, bin_path, None, []))), \
              mock.patch.object(M.os, "execve", side_effect=InterruptedError) as execute, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -352,7 +352,7 @@ class CmdWaitJobTest(_Base):
             (pkg / "skills/lab-experiments").mkdir(parents=True)
             (pkg / "skills/lab-experiments/SKILL.md").write_text(text)
         bin_path = self.d / commit / "bin" / "labmon"
-        polls = [{"commit": commit, "client_status": "outdated"}, {"done": True, "jobs": []}]
+        polls = [{"commit": commit, "client_status": "outdated", "board_urls": {}}, {"done": True, "board_urls": {}, "jobs": []}]
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", side_effect=polls), \
              mock.patch.object(M.dist, "HERE", old), mock.patch.object(M.dist, "version", return_value="a" * 40), \
              mock.patch.object(M.dist, "installed", return_value=True), mock.patch.object(M.client, "install_update", return_value=(commit, M.dist.Installed(bin_path, bin_path, None, []))), \
@@ -481,7 +481,7 @@ class CmdWaitJobTest(_Base):
 
     def test_session_and_take(self):
         # 每轮带会话标识（#142）；--take 只在第一轮带上；别的会话在等（409）时以 3 退出、打出看板的说法
-        polls = [{"new": {}}, {"new": {"a": "一"}}]
+        polls = [{"new": {}, "board_urls": {}}, {"new": {"a": "一"}, "board_urls": {}}]
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", side_effect=polls) as http, \
              mock.patch.object(M.client, "session_id", return_value="s1"), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(M.cmd_wait(str(self.d / "m.toml"), take=True), 1)
@@ -502,7 +502,7 @@ class CmdWaitJobTest(_Base):
     def test_plain_wait_wid_stable_and_survives_update(self):
         # 普通 wait 每轮（含断网重试、自动更新 exec）保持同一 wid，不自踢；wait --job 不带 wid（#165）
         config = str(self.d / "m.toml")
-        polls = [{"new": {}}, M.client.Unreachable("断网"), {"new": {"a": "一"}}]
+        polls = [{"new": {}, "board_urls": {}}, M.client.Unreachable("断网"), {"new": {"a": "一"}, "board_urls": {}}]
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", side_effect=polls) as http, \
              mock.patch.object(M.time, "sleep"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(M.cmd_wait(config), 1)
@@ -511,7 +511,7 @@ class CmdWaitJobTest(_Base):
         self.assertEqual(len(set(wids)), 1)
         # wait --job 不带 wid
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), \
-             mock.patch.object(M.client, "call", return_value={"done": True, "jobs": [{"name": "x", "st": "done", "text": "完成"}]}) as http, \
+             mock.patch.object(M.client, "call", return_value={"done": True, "board_urls": {}, "jobs": [{"name": "x", "st": "done", "text": "完成"}]}) as http, \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(M.cmd_wait(config, ["x"]), 0)
         self.assertIsNone(http.call_args.args[2]["wid"])
@@ -519,7 +519,7 @@ class CmdWaitJobTest(_Base):
         commit = "b" * 40
         bin_path = self.d / commit / "bin" / "labmon"
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), \
-             mock.patch.object(M.client, "call", side_effect=[{"commit": commit, "client_status": "outdated"}, {"new": {"a": "一"}}]) as http, \
+             mock.patch.object(M.client, "call", side_effect=[{"commit": commit, "client_status": "outdated", "board_urls": {}}, {"new": {"a": "一"}, "board_urls": {}}]) as http, \
              mock.patch.object(M.dist, "installed", return_value=True), \
              mock.patch.object(M.client, "install_update", return_value=(commit, M.dist.Installed(bin_path, bin_path, None, []))), \
              mock.patch.object(M.os, "execve", side_effect=InterruptedError) as execute, mock.patch.object(M.time, "sleep"), \
@@ -529,7 +529,7 @@ class CmdWaitJobTest(_Base):
         env = execute.call_args.args[2]
         self.assertEqual(json.loads(env[M.WAIT_RESUME])["wid"], orig_wid)
         with mock.patch.dict(os.environ, {M.WAIT_RESUME: env[M.WAIT_RESUME]}), mock.patch.object(M, "_sync", return_value={"act": "same"}), \
-             mock.patch.object(M.client, "call", return_value={"new": {"a": "二"}}) as http2, contextlib.redirect_stdout(io.StringIO()):
+             mock.patch.object(M.client, "call", return_value={"new": {"a": "二"}, "board_urls": {}}) as http2, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(M.cmd_wait(config), 1)
         self.assertEqual(http2.call_args.args[2]["wid"], orig_wid)
         # 426 强制更新时同样保留 wid
@@ -578,7 +578,7 @@ class CmdWaitJobTest(_Base):
               {"name": "j5", "st": "queued", "text": "排队"},
               {"name": "j6", "st": "blocked", "text": "队首依赖失败"}]
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.time, "sleep"), \
-             mock.patch.object(M.client, "call", side_effect=[{"done": False, "jobs": r1}, {"done": False, "new": {"disk:p1": "涨得快"}, "jobs": r2}]), \
+             mock.patch.object(M.client, "call", side_effect=[{"done": False, "board_urls": {}, "jobs": r1}, {"done": False, "board_urls": {}, "new": {"disk:p1": "涨得快"}, "jobs": r2}]), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(M.cmd_wait(cfg, [x["name"] for x in r1]), 1)
         out_mid = buf.getvalue()

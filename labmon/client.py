@@ -50,6 +50,7 @@ SKILL_CHANGED_HEADER = config.SKILL_CHANGED_HEADER
 
 _STALE_HINTED = False          # 同一进程内经响应头自动提示客户端/skill 落后最多打印一次（#432）
 _SUPPRESS_STALE = 0            # wait / check / update 等显式处理更新提示的入口嵌套抑制计数
+_LAST_SERVER: str | None = None   # 最近一次 call() / _download_wheel() 成功响应 2xx 的入口 URL（由主节点调用方读取以绑定 /api/me，零路由硬编码，#867）
 
 CLIENT_OUTDATED = 426
 CLIENT_OUTDATED_RC = 5
@@ -299,6 +300,8 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
     only：只发到 client.toml 里这一个地址（调用方自己轮换入口时用，如 colab relay 的心跳交给 EphemeralTracker 轮换，#577）。
     auth_token：显式覆盖本次请求的 Bearer 令牌（如临时 Agent 预注册失败回滚时使用绑定单实例的 agent_token），绝不打印、不落盘。"""
     idem = method == "GET" if idem is None else idem
+    global _LAST_SERVER
+    _LAST_SERVER = None
     hd = dict(headers or {})
     if auth_token is None and admin and token_path is None and not os.environ.get("LABMON_TOKEN"):
         if expired := admin_expired_hint():
@@ -339,6 +342,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 why[s["url"]] = f"HTTP {code}" + (f"：{js.get('error')}" if isinstance(js, dict) and js.get("error") else "")
                 continue
             if 200 <= code < 300:
+                _LAST_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
             msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
@@ -468,6 +472,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _download_wheel() -> tuple[str, bytes, str]:
     """从首个能用的入口读取更新包。备用入口回 409 standby 时接着试。"""
+    global _LAST_SERVER
+    _LAST_SERVER = None
     try:
         srvs = servers()
     except (config.ConfigError, OSError) as e:
@@ -484,6 +490,7 @@ def _download_wheel() -> tuple[str, bytes, str]:
                 commit = r.headers.get(COMMIT_HEADER) or ""
                 if not dist.wheel_name_ok(name, commit):
                     raise Failed(0, "看板给的更新包文件名或版本不对")
+                _LAST_SERVER = srv["url"]
                 return name, r.read(), commit
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -499,6 +506,8 @@ def _download_wheel() -> tuple[str, bytes, str]:
 def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False) -> tuple[str, dist.Installed | None]:
     """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait 共用）。
     auto（wait 的自动更新）：这一版最近装不上、还没到再试的时候（dist.failed_wait），不下载、抛 Unavailable（#18）。装不上记下、装成清掉。"""
+    global _LAST_SERVER
+    _LAST_SERVER = None
     if auto and (why := dist.failed_wait(expected)):
         raise dist.Unavailable(why)
     name, data, commit = _download_wheel()
@@ -519,10 +528,12 @@ def install_update(expected: str | None = None, auto: bool = False, *, force_ski
 
 
 def update(*, force_skill: bool = False) -> int:
-    """从看板取更新包。只在新版本安装成功后切换命令，并在结尾显式打印各客户端 skill 入口体检结果。"""
+    """从看板取更新包。只在新版本安装成功后切换命令，并在结尾显式打印各客户端 skill 入口体检结果并自动同步精确公网入口（#867）。"""
     if not dist.installed():
         print("[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
+    global _LAST_SERVER
+    _LAST_SERVER = None
     with suppress_stale_hint():
         try:
             commit, got = install_update(force_skill=force_skill)
@@ -535,23 +546,24 @@ def update(*, force_skill: bool = False) -> int:
         except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
             print(f"[labmon] 安装更新失败：{e}", file=sys.stderr)
             return 3
+    wheel_srv = _LAST_SERVER
     if got is None:
         print(f"[labmon] 已是看板的版本（{dist.short(commit)}）")
         for note in dist.ensure_skill(force=force_skill):       # 补齐缺失/修断链；--force-skill 一键覆盖旧副本
             print(f"[labmon] {note}")
-        for line in dist.skill_status_lines():
-            print(f"[labmon] {line}")
-        return 0
-    print(f"[labmon] 已安装看板的版本 {dist.short(commit)}")
-    for note in got.notes:
-        print(f"[labmon] {note}")
-    mine = dist.skill_of(dist.HERE)
-    if got.skill and mine.is_dir() and (changes := dist.skill_changes(mine, got.skill)):
-        print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait')}")
-    if not dist.path_entry_points_to_fixed(got.path_entry, got.fixed):
-        print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
+    else:
+        print(f"[labmon] 已安装看板的版本 {dist.short(commit)}")
+        for note in got.notes:
+            print(f"[labmon] {note}")
+        mine = dist.skill_of(dist.HERE)
+        if got.skill and mine.is_dir() and (changes := dist.skill_changes(mine, got.skill)):
+            print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait')}")
+        if not dist.path_entry_points_to_fixed(got.path_entry, got.fixed):
+            print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")
+    if note := public_sync_note(sync_public_server_from_board(only=wheel_srv)):
+        print(f"[labmon] {note}")
     return 0
 
 
@@ -609,18 +621,73 @@ def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:
 
 
 def _has_same_host_prefixed(pub: str, local_urls: list[str]) -> bool:
-    """判断 local_urls 中是否已有与 pub 同 scheme + 同 (host, port) 且带非空路径前缀的入口（#863）。"""
-    sp_pub = urlsplit(pub)
-    if sp_pub.path:
-        return False
-    pub_hp = config.host_pair(sp_pub.netloc, 443)
-    if pub_hp is None:
+    """判断 local_urls 中是否已有与 pub 同 scheme + 同 (host, port) 且带非空路径前缀的入口（复用 dist.server_url_key，#863、#867）。"""
+    pub_k = dist.server_url_key(pub)
+    if pub_k is None or pub_k[2]:
         return False
     for u in local_urls:
-        sp = urlsplit(u)
-        if sp.scheme == sp_pub.scheme and sp.path and config.host_pair(sp.netloc, 443) == pub_hp:
+        k = dist.server_url_key(u)
+        if k is not None and k[0] == pub_k[0] and k[1] == pub_k[1] and k[2]:
             return True
     return False
+
+
+def sync_public_server(board_urls: object, *, path: Path | None = None) -> tuple[str, str] | None:
+    """将已认证主看板返回的精确公网入口无损同步到本地 client.toml（安全门槛层；读写、URL 归一、残缺升级与双重校验统一复用 dist.merge_client_servers，#867）。
+    安全边界：仅信任 board_urls.public_exact is True 且通过 _clean_push_url(..., require_public=True) 的合法公网 https:// 地址；
+    仅当目标 client.toml 已存在且含 [[servers]] 时更新（绝不为宿主机新建文件）；异常一律静默降级返回 None。"""
+    if not isinstance(board_urls, dict) or board_urls.get("public_exact") is not True:
+        return None
+    pub = _clean_push_url(board_urls.get("public"), require_public=True)
+    if pub is None:
+        return None
+    f = conf_file() if path is None else Path(path)
+    try:
+        actions = dist.merge_client_servers(
+            f, [(pub, None)],
+            create=False, upgrade_bare=True, backup=False, require_existing_servers=True,
+        )
+    except (dist.Unavailable, OSError, UnicodeError):
+        return None
+    for act, url, _ in actions:
+        if act in ("added", "upgraded"):
+            return act, url
+    return None
+
+
+def public_sync_note(res: tuple[str, str] | None, *, path: Path | None = None) -> str | None:
+    """生成脱敏的本地公网入口同步提示（仅输出文件路径，不回显带路径前缀的公网 URL）。"""
+    if not res:
+        return None
+    f = conf_file() if path is None else Path(path)
+    verb = "更新" if res[0] == "upgraded" else "补齐"
+    return f"已自动{verb}公网入口到 {f}"
+
+
+def sync_public_server_from_board(*, timeout: float = 3, path: Path | None = None, only: str | None = None) -> tuple[str, str] | None:
+    """短超时（patience=0）拉取一次主看板 GET /api/me?primary=1 并同步精确公网入口到本地 client.toml（update 与旧看板 wait 共用，#867）。
+    - 新版看板对 GET /api/me?primary=1 在备用节点回 409 standby，自动轮转至主节点；
+    - 配合调用方传入 only（来自刚响应 /api/wait 或 /api/client/wheel 的主节点 URL），即使面对忽略查询串的旧版看板也能精准绑定主节点；
+    - 本机无 client.toml 或无令牌直接短路不发请求；网络/鉴权/写盘失败静默降级返回 None。"""
+    f = conf_file() if path is None else Path(path)
+    try:
+        if not f.is_file() or not token():
+            return None
+    except OSError:
+        return None
+    target = only
+    if target is not None:
+        try:
+            if not any(s["url"] == target for s in servers()):
+                target = None
+        except (config.ConfigError, OSError):
+            return None
+    with suppress_stale_hint():
+        try:
+            me = call("GET", "/api/me?primary=1", timeout=timeout, patience=0, only=target)
+        except (Unreachable, Failed):
+            return None
+    return sync_public_server(me.get("board_urls") if isinstance(me, dict) else None, path=f)
 
 
 def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:

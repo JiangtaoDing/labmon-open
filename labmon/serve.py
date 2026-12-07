@@ -888,8 +888,8 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
 
 
 def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
-    """看板内网/公网双入口根地址与 CA 状态（唯一实现，#822、#852）：
-    供 GET /api/me、GET /api/users 与离线安装脚本（_client_dist）共用，只含公开入口地址与布尔标志，绝不含凭据或私钥路径。"""
+    """看板内网/公网双入口根地址与 CA 状态（唯一实现，#822、#852、#867）：
+    供 GET /api/me、POST /api/wait、GET /api/users 与离线安装脚本（_client_dist）共用，只含公开入口地址与布尔标志，绝不含凭据或私钥路径。"""
     conf = conf or {}
     lan_hosts = conf.get("lan_hosts") or []
     pub_hosts = conf.get("public_hosts") or []
@@ -1312,7 +1312,8 @@ class Handler(BaseHTTPRequestHandler):
         if who.cookie:                                   # 会话续了期：重发 Cookie，浏览器里的过期时刻跟着往后挪
             self.cookies.append(self._cookie(who.cookie))
         # 备用的项目与主机权限可能落后于主看板，先让客户端切换入口。
-        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)))
+        me_primary = (m == "GET" and path == "/api/me" and parse_qs(urlsplit(self.path).query).get("primary") == ["1"])
+        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)) or me_primary)
         if needs_primary and self._standby(path):
             return False
         minimum = self.board.min_client_commit
@@ -1890,6 +1891,13 @@ class Handler(BaseHTTPRequestHandler):
         st = DI.client_status(cli, running, self.board.min_client_commit)
         return DI.skill_diff_commits(cli, running) if st in ("outdated", "below_minimum") else []
 
+    def _board_urls_info(self) -> dict:
+        """读取当前看板双入口与 CA 状态（复用唯一 serve.board_urls，配置异常时安全降级）。"""
+        try:
+            return board_urls(server_conf(), lan_secure=self.board.secure)
+        except ConfigError:
+            return {"lan": None, "public": None, "public_exact": False, "has_ca": False}
+
     def _me(self, who: U.Ident) -> dict:
         """GET /api/me 与页面上的 ME：users.me 加上在跑的代码是哪个提交、何时启动（deploy.RUNNING；部署脚本等它换成新提交，#164）。"""
         out = U.me(who, self.entry) | {"commit": DP.RUNNING["commit"], "started": DP.RUNNING["started"]}
@@ -1904,10 +1912,7 @@ class Handler(BaseHTTPRequestHandler):
             out["push"] = S.push_view(who.name, admin=out["admin"])
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
-        try:
-            b_urls = board_urls(server_conf(), lan_secure=self.board.secure)
-        except ConfigError:
-            b_urls = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
+        b_urls = self._board_urls_info()
         out["has_ca"] = b_urls["has_ca"]                          # 是否配置了内网自签 CA 公钥（#477，不含路径）
         out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}   # 内网/公网双入口根地址（#822、#852，不含凭据）
         return out
@@ -3011,7 +3016,9 @@ class Handler(BaseHTTPRequestHandler):
             cli = self.headers.get(CLIENT_HEADER)
             status = DI.client_status(cli, running, self.board.min_client_commit)
             extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
-            return 200, {**r, "commit": running, "client_status": status, **extra_skill}
+            b_urls = self._board_urls_info()
+            pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
+            return 200, {**r, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill}
         m = re.fullmatch(r"project/([^/]+)/check", act)
         if m:
             may = lambda hid: U.may_host(who, hid)

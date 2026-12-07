@@ -491,7 +491,7 @@ const HELP_TIPS = {
     pts: [
       "内网自签 HTTPS 时请先在当前已登录浏览器下载 ca.crt，再直接运行下方已附带 --ca-file / -CaFile 的命令（配置双入口与完整公网地址时，AI 提示词与安装命令均已自动带齐内网与公网双入口）。",
       "如账号下有实验室 SSH 主机，AI 提示词默认附带首选入口的安全配置步骤（绝不粘贴或读取私钥内容），也可切换主机或在手动安装区展开「手动配置 SSH 命令」。",
-      "不用手工编辑配置文件；看板升级后提示版本过旧时跑 labmon update，后续新装 AI 客户端（Claude Code / Codex / Gemini / Cursor）跑 labmon skill sync。",
+      "不用手工编辑配置文件；看板升级后提示版本过旧时跑 labmon update（若看板配了完整公网地址，labmon update 与 labmon wait 连上主看板时会自动补齐或升级本地 client.toml 的公网入口，校外免手动改配），后续新装 AI 客户端（Claude Code / Codex / Gemini / Cursor）跑 labmon skill sync。",
     ],
     sec: "quickstart",
     deep: "quick",

@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit
 
-from .config import COMMIT_RE, fmt_time
+from .config import COMMIT_RE, ConfigError, _blocks, _set_keys, _toml_val, fmt_time, host_pair
 from .state import load_json, save_json, write_atomic
 from .worker import osutil
 from .workerctl import DEPLOY_REF
@@ -218,8 +218,24 @@ def ca_cert(pem: bytes) -> bytes:
     return pem
 
 
+def server_url_key(raw: object) -> tuple[str, tuple[str, int], str] | None:
+    """将 client.toml 入口根地址规范为 (scheme, (host, port), path)（全仓唯一 URL 等价与同主机匹配口径，#867）。
+    主机名不区分大小写、默认端口归一（https->443、http->80）、去除尾斜杠、保留路径大小写；拒绝含 userinfo/query/fragment 或非法主机/端口。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    u = raw.strip().rstrip("/")
+    sp = urlsplit(u)
+    scheme = sp.scheme.lower()
+    if scheme not in ("http", "https") or sp.username is not None or sp.password is not None or sp.query or sp.fragment:
+        return None
+    hp = host_pair(sp.netloc, 443 if scheme == "https" else 80)
+    if hp is None or not (1 <= hp[1] <= 65535):
+        return None
+    return scheme, hp, sp.path
+
+
 def _server_entries(base: str, public: bool, peer_base: str | None = None) -> list[tuple[str, bool]]:
-    """把当前入口与可选另一入口排成 [(url, is_public), ...]：内网在前、公网在后，按规范化地址去重。"""
+    """把当前入口与可选另一入口排成 [(url, is_public), ...]：内网在前、公网在后，按唯一 server_url_key 去重。"""
     if not parse_base(base) or (public and not base.startswith("https://")):
         raise Unavailable("看板的根地址不对")
     cur = base.rstrip("/")
@@ -229,7 +245,8 @@ def _server_entries(base: str, public: bool, peer_base: str | None = None) -> li
         if not parse_base(peer_base) or (peer_public and not peer_base.startswith("https://")):
             raise Unavailable("看板的另一入口地址不对")
         peer = peer_base.rstrip("/")
-        if peer.lower() != cur.lower():
+        cur_k, peer_k = server_url_key(cur), server_url_key(peer)
+        if cur_k is None or peer_k is None or peer_k != cur_k:
             out = [(peer, False), (cur, True)] if public else [(cur, False), (peer, True)]
     return out
 
@@ -1144,10 +1161,155 @@ echo "[labmon] 安装完成（提交 {short(commit)}）。下一步：labmon log
     return "labmon-install.sh", sh
 
 
+def _upgrade_client_server_url(old_text: str, old_servers: list, pub: str, target_idx: int, path: Path) -> str | None:
+    """在保留目标块其他字段、行尾注释、原换行风格与其他 [[servers]] 条目的前提下，将 target_idx 对应块的 url 原地升级为 pub。"""
+    lines = old_text.splitlines(keepends=True)
+    blocks = _blocks(lines, "[[servers]]")
+    if len(blocks) != len(old_servers):
+        return None
+    s, end, _ = blocks[target_idx]
+    try:
+        blk_parsed = tomllib.loads("".join(lines[s:end]))
+    except tomllib.TOMLDecodeError:
+        return None
+    blk_srvs = blk_parsed.get("servers")
+    if not isinstance(blk_srvs, list) or len(blk_srvs) != 1 or blk_srvs[0] != old_servers[target_idx]:
+        return None
+    body = lines[s + 1:end]
+    top = next((i for i, ln in enumerate(body) if ln.lstrip().startswith("[")), len(body))
+    url_line = next((ln for ln in body[:top] if re.match(r"\s*url\s*=", ln)), None)
+    if url_line is None or url_line.split("=", 1)[1].lstrip().startswith(('"""', "'''")):
+        return None
+    eol = "\r\n" if "\r\n" in old_text else "\n"
+    norm_body = [ln.replace("\r\n", "\n") for ln in body]
+    try:
+        updated_body = _set_keys(norm_body, {"url": pub}, path)
+    except (ConfigError, AttributeError):
+        return None
+    if eol == "\r\n":
+        updated_body = [ln[:-1] + "\r\n" if ln.endswith("\n") and not ln.endswith("\r\n") else ln for ln in updated_body]
+    return "".join(lines[:s + 1] + updated_body + lines[end:])
+
+
+def _client_toml_intact(old_parsed: dict, new_text: str, expected_servers: list) -> bool:
+    """写盘前双重校验：确保新文本经 tomllib.loads 合法解析，且顶层非 servers 键与全部 [[servers]] 条目严格符合预期。"""
+    try:
+        new_parsed = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    new_srvs = new_parsed.get("servers")
+    if not isinstance(new_srvs, list) or new_srvs != expected_servers:
+        return False
+    return {k: v for k, v in new_parsed.items() if k != "servers"} == {k: v for k, v in old_parsed.items() if k != "servers"}
+
+
+def merge_client_servers(path: Path, entries: list[tuple[str, str | None]], *, create: bool = False, source: str = "install",
+                         upgrade_bare: bool = False, backup: bool = False, require_existing_servers: bool = False) -> list[tuple[str, str, str | None]]:
+    """全仓唯一的 client.toml 增量编辑核心（upsert_client_toml 与 client.sync_public_server 共用，#867）：
+    - 统一按 server_url_key() 做 URL 等价去重（主机小写、默认端口归一、去尾斜杠、保留路径大小写）；
+    - create=False 时绝不为不存在的 client.toml 新建文件；
+    - upgrade_bare=True 且无 ca 变更时，对同主机（同 scheme + host_pair）且无路径前缀的残缺条目原地升级并保留其他字段、注释与 CRLF；
+    - 写盘前经 tomllib.loads + 条目完整度双重校验，0o600 原子写入；返回 [(act, url, ca), ...]，act 为 created/added/upgraded/skipped。"""
+    deduped: list[tuple[str, str | None, tuple[str, tuple[str, int], str]]] = []
+    seen_in: set[tuple[str, tuple[str, int], str]] = set()
+    for raw_u, ca_p in entries:
+        u = str(raw_u or "").strip().rstrip("/")
+        key = server_url_key(u)
+        if not u or key is None or key in seen_in:
+            continue
+        seen_in.add(key)
+        deduped.append((u, ca_p, key))
+    if not deduped:
+        return []
+
+    target = path.expanduser()
+    if not target.is_file():
+        if not create or target.exists():
+            return []
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"# labmon 命令行看板配置（由 {source} 生成）"]
+        for i, (u, ca_p, _) in enumerate(deduped):
+            if i:
+                lines.append("")
+            lines += ["[[servers]]", f"url = {_toml_val(u)}"]
+            if ca_p:
+                lines.append(f"ca = {_toml_val(ca_p)}")
+        text = "\n".join(lines) + "\n"
+        write_atomic(target, text.encode("utf-8"), mode=0o600)
+        return [("created", u, ca_p) for u, ca_p, _ in deduped]
+
+    old_text = target.read_bytes().decode("utf-8")
+    try:
+        old_parsed = tomllib.loads(old_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise Unavailable(f"现有配置 {target} 解析失败（未改动）：{exc}") from exc
+    raw_servers = old_parsed.get("servers")
+    if raw_servers is None:
+        if require_existing_servers:
+            return []
+        old_servers: list = []
+    elif isinstance(raw_servers, list):
+        if require_existing_servers and not raw_servers:
+            return []
+        old_servers = list(raw_servers)
+    else:
+        return []
+
+    eol = "\r\n" if "\r\n" in old_text else "\n"
+    cur_text = old_text
+    cur_servers = [dict(s) if isinstance(s, dict) else s for s in old_servers]
+    actions: list[tuple[str, str, str | None]] = []
+    changed = False
+
+    for u, ca_p, key in deduped:
+        existing_keys = {server_url_key(s.get("url")) for s in cur_servers if isinstance(s, dict)}
+        if key in existing_keys:
+            actions.append(("skipped", u, ca_p))
+            continue
+        bare_key = (key[0], key[1], "")
+        bare_idx = (
+            next((i for i, s in enumerate(cur_servers) if isinstance(s, dict) and server_url_key(s.get("url")) == bare_key), None)
+            if (upgrade_bare and ca_p is None and key[2]) else None
+        )
+        if bare_idx is not None:
+            cand = _upgrade_client_server_url(cur_text, cur_servers, u, bare_idx, target)
+            exp = [({**s, "url": u} if i == bare_idx else s) for i, s in enumerate(cur_servers)]
+            if cand is None or not _client_toml_intact(old_parsed, cand, exp):
+                continue
+            cur_text, cur_servers = cand, exp
+            actions.append(("upgraded", u, ca_p))
+            changed = True
+            continue
+        blk = ["[[servers]]", f"url = {_toml_val(u)}"]
+        if ca_p:
+            blk.append(f"ca = {_toml_val(ca_p)}")
+        if not cur_text:
+            prefix = ""
+        elif cur_text.endswith(eol + eol) or cur_text.endswith("\n\n"):
+            prefix = ""
+        elif cur_text.endswith("\n"):
+            prefix = eol
+        else:
+            prefix = eol + eol
+        cand = cur_text + prefix + eol.join(blk) + eol
+        exp = [*cur_servers, {"url": u, **({"ca": ca_p} if ca_p else {})}]
+        if not _client_toml_intact(old_parsed, cand, exp):
+            continue
+        cur_text, cur_servers = cand, exp
+        actions.append(("added", u, ca_p))
+        changed = True
+
+    if changed:
+        if backup:
+            write_atomic(target.with_name(target.name + ".bak"), old_text.encode("utf-8"), mode=0o600)
+        write_atomic(target, cur_text.encode("utf-8"), mode=0o600)
+    return actions
+
+
 def upsert_client_toml(*, url: str = "", public_url: str = "", ca_file: str = "",
                        conf_path: Path | None = None, source: str = "install") -> list[str]:
-    """唯一客户端增量配置写入（install.sh / install.ps1 共用）：复用 parse_base、ca_cert、_ca_name 与 write_atomic，
-    不覆盖已有证书/私钥及其他 [[servers]] 条目，按规范化 URL 去重。"""
+    """唯一客户端安装增量配置写入（install.sh / install.ps1 共用）：复用 parse_base、ca_cert、_ca_name 与 merge_client_servers，
+    不覆盖已有证书/私钥及其他 [[servers]] 条目，按唯一 server_url_key 去重并自动升级同主机无前缀残缺条目。"""
     board_url = str(url or "").strip()
     pub_url = str(public_url or "").strip()
     ca_arg = str(ca_file or "").strip()
@@ -1171,53 +1333,25 @@ def upsert_client_toml(*, url: str = "", public_url: str = "", ca_file: str = ""
         write_atomic(ca_dest, pem.decode("ascii"), mode=0o600)
         notes.append(f"已保存 CA 公钥证书：{ca_dest}")
 
-    def _norm(u: str) -> str:
-        return u.strip().rstrip("/")
-
     new_items: list[tuple[str, str | None]] = []
     if board_url:
-        new_items.append((_norm(board_url), str(ca_dest) if (ca_dest and board_url.startswith("https://")) else None))
-    if pub_url and _norm(pub_url).lower() != _norm(board_url).lower():
-        new_items.append((_norm(pub_url), None))
+        new_items.append((board_url.rstrip("/"), str(ca_dest) if (ca_dest and board_url.startswith("https://")) else None))
+    if pub_url:
+        new_items.append((pub_url.rstrip("/"), None))
 
-    if not target.exists():
-        lines = [f"# labmon 命令行看板配置（由 {source} 生成）"]
-        for i, (u, ca_p) in enumerate(new_items):
-            if i:
-                lines.append("")
-            lines += ["[[servers]]", f"url = {json.dumps(u)}"]
-            if ca_p:
-                lines.append(f"ca = {json.dumps(ca_p)}")
-        write_atomic(target, "\n".join(lines) + "\n", mode=0o600)
+    actions = merge_client_servers(target, new_items, create=True, source=source, upgrade_bare=True, backup=True)
+    if any(act == "created" for act, _, _ in actions):
         notes.append(f"已写入客户端配置：{target}")
         return notes
-
-    raw = target.read_text(encoding="utf-8")
-    try:
-        parsed = tomllib.loads(raw)
-    except tomllib.TOMLDecodeError as exc:
-        raise Unavailable(f"现有配置 {target} 解析失败（未改动）：{exc}") from exc
-    existing = parsed.get("servers") or []
-    existing_urls = {_norm(str(s.get("url") or "")).lower() for s in existing if isinstance(s, dict)}
-    add_blocks: list[str] = []
-    for u, ca_p in new_items:
-        if u.lower() in existing_urls:
+    for act, u, ca_p in actions:
+        if act == "skipped":
             if ca_p:
                 notes.append(f"提示：{target} 已包含 {u}；如需启用新 CA，请确认该段 ca = {json.dumps(ca_p)}")
             else:
                 notes.append(f"客户端配置已包含 {u}，保留现有配置（未覆盖证书/私钥）。")
-            continue
-        blk = ["[[servers]]", f"url = {json.dumps(u)}"]
-        if ca_p:
-            blk.append(f"ca = {json.dumps(ca_p)}")
-        add_blocks.append("\n".join(blk))
-    if not add_blocks:
-        return notes
-    bak = target.with_name(target.name + ".bak")
-    write_atomic(bak, raw, mode=0o600)
-    merged = raw.rstrip("\n") + "\n\n" + "\n\n".join(add_blocks) + "\n"
-    write_atomic(target, merged, mode=0o600)
-    notes.append(f"已增量更新客户端配置：{target}（原配置已备份至 {bak}，未覆盖已有条目）")
+    if any(act in ("added", "upgraded") for act, _, _ in actions):
+        bak = target.with_name(target.name + ".bak")
+        notes.append(f"已增量更新客户端配置：{target}（原配置已备份至 {bak}，未覆盖已有条目）")
     return notes
 
 

@@ -669,7 +669,8 @@ def _wait_resume(cfg_path: str, jobs: list[str]) -> dict:
     return saved
 
 
-def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, take: bool = False, wid: str | None = None) -> str | None:
+def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, take: bool = False, wid: str | None = None,
+                 pub_synced: tuple[str, bool] | None = None) -> str | None:
     """装好才 exec（不返回）。commit：要装的版本（刚收到的看板回话给的；None 时取看板发的那份）。take：--take 还没生效（还没收到过回话），新版本接着带上（#142）。
     wid：普通 wait 的实例标识，exec 后原样带回（#165）。已是看板的版本返回 None；更新失败返回原因，由调用处决定继续等（可更新时）还是退出（426）。"""
     try:
@@ -685,6 +686,8 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
             resume["wid"] = wid
         if (dist.skill_of(dist.HERE) / "SKILL.md").is_file():         # 新版本拿它与自己那份比，skill 改了就叫醒会话（_skill_woke，#57）
             resume["skill"] = [str(dist.skill_of(dist.HERE)), dist.version()]
+        if pub_synced is not None:
+            resume["pub_synced"] = [pub_synced[0], pub_synced[1]]
         env[WAIT_RESUME] = json.dumps(resume, separators=(",", ":"))
         args = [str(inst.fixed), "wait", "-c", cfg_path]
         for job in jobs:
@@ -751,6 +754,13 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     wid = None if jobs else (saved.get("wid") if isinstance(saved.get("wid"), str) and saved.get("wid") else uuid.uuid4().hex[:16])
     rid, down, back, sess, told = uuid.uuid4().hex, None, 1.0, client.session_id(), False
     retry_commit, retry_at, hinted, skill_drift_warned = None, 0.0, False, None
+    saved_pub = saved.get("pub_synced")
+    pub_synced: tuple[str, bool] | None = (
+        (saved_pub[0], bool(saved_pub[1]))
+        if isinstance(saved_pub, list) and len(saved_pub) == 2 and isinstance(saved_pub[0], str)
+        else None
+    )
+    pub_fallback_tried = pub_synced is not None
     shown_st: dict[str, str | None] = {}
     while True:
         try:
@@ -770,8 +780,10 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
                     b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
                     limit = stale_limit(b["interval"], b["stale_min"])
                 extra = {r["key"]: r["msg"]} if r.get("key") else {}
+                client._LAST_SERVER = None
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
                                                         "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
+                wait_srv = client._LAST_SERVER
         except client.Failed as e:
             if e.code == client.CLIENT_OUTDATED:
                 return _wait_outdated(e.msg, e.data.get("commit"), cfg_path, jobs, watch, take, wid)
@@ -797,6 +809,19 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
             new = {"server_back": f"看板服务又连上了：{fmt_time(down)} 到 {fmt_time(now)} 连不上（{(now - down) / 60:.0f} 分钟）。这期间出现又消失的告警不会再报，"
                                   "用 labmon status、labmon check 看看有没有错过的事（任务失败、借到卡、页面上的改动）", **new}
         down, back, rid, take, told = None, 1.0, uuid.uuid4().hex, False, False
+        b_urls = res.get("board_urls")
+        if isinstance(b_urls, dict):
+            pub_sig = (str(b_urls.get("public") or ""), b_urls.get("public_exact") is True)
+            if pub_sig != pub_synced:
+                pub_synced = pub_sig
+                if note := client.public_sync_note(client.sync_public_server(b_urls)):
+                    print(f"[labmon] {note}", flush=True)
+        elif not pub_fallback_tried:
+            pub_fallback_tried = True
+            if pub_res := client.sync_public_server_from_board(only=wait_srv):
+                pub_synced = (pub_res[1], True)
+                if note := client.public_sync_note(pub_res):
+                    print(f"[labmon] {note}", flush=True)
         if res.get("client_status") == "unknown" and not hinted:       # 比不出先后（比看板新、分支上跑）：不拦、不换包，提示一次（#17）
             hinted = True
             print(f"[labmon] 看板认不出这个命令行的版本（{dist.short(dist.version())}，看板在跑 {dist.short(res.get('commit'))}）："
@@ -809,7 +834,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
             changes = res.get("skill_changes")
             if res.get("client_status") == "outdated" and isinstance(commit, str) and dist.installed():
                 if commit != retry_commit or time.monotonic() >= retry_at:
-                    if err := _wait_update(commit, cfg_path, jobs, watch, wid=wid):
+                    if err := _wait_update(commit, cfg_path, jobs, watch, wid=wid, pub_synced=pub_synced):
                         print(f"[labmon] 暂时更新不了，继续等待：{err}", file=sys.stderr, flush=True)
                     retry_commit, retry_at = commit, time.monotonic() + WAIT_UPDATE_RETRY_S
             if changes and isinstance(commit, str) and commit != skill_drift_warned:

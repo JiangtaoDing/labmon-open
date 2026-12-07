@@ -1032,5 +1032,471 @@ class EphemeralUrlsTest(unittest.TestCase):
         self.assertIn("仍指向原来的安装", out2.getvalue())
 
 
+class SyncPublicServerTest(unittest.TestCase):
+    """#867：client.sync_public_server 与 wait/update 自动无损同步精确公网入口到本地 client.toml（含真实上游集成断言）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self.hosts_path = self.d / "hosts.toml"
+        self.hosts_path.write_text("", encoding="utf-8")
+        self.client_path = self.d / "client.toml"
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_HOSTS": str(self.hosts_path),
+            "LABMON_LAN": "on",
+            "LABMON_CLIENT": str(self.client_path),
+            "LABMON_TOKEN": "tok",
+        })
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _mode(self, p: Path) -> int:
+        return p.stat().st_mode & 0o777
+
+    def test_append_idempotent_preserve_comments_ca_and_600(self):
+        """首次追加精确公网入口：保留内网入口在前、ca、自定义 Tunnel 与注释、0o600 权限，等价地址幂等不刷盘。"""
+        orig = (
+            "# 客户端入口配置\n"
+            "[[servers]]\n"
+            'url = "https://10.0.0.5:8443"   # 内网主入口\n'
+            'ca = "~/.config/labmon/ca.crt"\n'
+            "\n"
+            "[[servers]]\n"
+            'url = "https://tunnel.example.net/custom"   # 自建隧道\n'
+        )
+        self.client_path.write_text(orig, encoding="utf-8")
+        os.chmod(self.client_path, 0o644)
+
+        b_urls = {"lan": "https://10.0.0.5:8443", "public": "https://board.example.com/pfx/", "public_exact": True}
+        res = client.sync_public_server(b_urls)
+        self.assertEqual(res, ("added", "https://board.example.com/pfx"))
+        if os.name != "nt":
+            self.assertEqual(self._mode(self.client_path), 0o600)
+
+        text = self.client_path.read_text(encoding="utf-8")
+        self.assertIn("# 客户端入口配置", text)
+        self.assertIn("# 内网主入口", text)
+        self.assertIn('ca = "~/.config/labmon/ca.crt"', text)
+        self.assertIn("# 自建隧道", text)
+        # servers() 无缓存，立即可读到内网在前、新增公网在末尾
+        with mock.patch.object(config, "pinned", return_value=None):
+            srvs = client.servers()
+        self.assertEqual(
+            [s["url"] for s in srvs],
+            ["https://10.0.0.5:8443", "https://tunnel.example.net/custom", "https://board.example.com/pfx"],
+        )
+
+        # 幂等：精确相同 / 尾斜杠 / 主机大小写 / 显式 :443 均不写盘
+        from labmon import dist
+        before_stat = self.client_path.stat()
+        with mock.patch.object(dist, "write_atomic", side_effect=AssertionError("幂等命中不应写盘")):
+            for same in (
+                "https://board.example.com/pfx",
+                "https://board.example.com/pfx/",
+                "https://Board.Example.Com/pfx",
+                "https://board.example.com:443/pfx/",
+            ):
+                self.assertIsNone(client.sync_public_server({"public": same, "public_exact": True}))
+        self.assertEqual(self.client_path.read_text(encoding="utf-8"), text)
+        self.assertEqual(self.client_path.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+    def test_upgrade_bare_same_host_preserves_fields_comments_and_crlf(self):
+        """同主机无路径前缀残缺条目原地升级，保留 cert/key/行尾注释/CRLF/其他条目，不覆盖已有其他自定义前缀。"""
+        orig = (
+            "# 头部注释\r\n"
+            "[[servers]]\r\n"
+            'url = "https://10.0.0.5:8443"\r\n'
+            'ca = "~/.config/labmon/ca.crt"\r\n'
+            "\r\n"
+            "[[servers]]\r\n"
+            'url = "https://203.0.113.10/"   # 旧残缺公网\r\n'
+            'cert = "~/.config/labmon/client.crt"\r\n'
+            'key = "~/.config/labmon/client.key"\r\n'
+        )
+        self.client_path.write_bytes(orig.encode("utf-8"))
+
+        res = client.sync_public_server({"public": "https://203.0.113.10/labmon-pfx/", "public_exact": True})
+        self.assertEqual(res, ("upgraded", "https://203.0.113.10/labmon-pfx"))
+        if os.name != "nt":
+            self.assertEqual(self._mode(self.client_path), 0o600)
+
+        raw_bytes = self.client_path.read_bytes()
+        text = raw_bytes.decode("utf-8")
+        self.assertIn("\r\n", text)
+        self.assertNotIn("\n\n", text.replace("\r\n", ""))
+        self.assertIn("# 头部注释", text)
+        self.assertIn('url = "https://203.0.113.10/labmon-pfx"   # 旧残缺公网', text)
+        self.assertIn('cert = "~/.config/labmon/client.crt"', text)
+        self.assertIn('key = "~/.config/labmon/client.key"', text)
+        self.assertEqual(text.count("[[servers]]"), 2)
+        # 二次调用幂等
+        self.assertIsNone(client.sync_public_server({"public": "https://203.0.113.10/labmon-pfx", "public_exact": True}))
+
+        # 同主机已有其他非空路径前缀时：绝不覆盖，走末尾追加
+        self.client_path.write_text(
+            '[[servers]]\nurl = "https://10.0.0.5:8443"\n\n[[servers]]\nurl = "https://board.example.com/custom"\n',
+            encoding="utf-8",
+        )
+        res2 = client.sync_public_server({"public": "https://board.example.com/official", "public_exact": True})
+        self.assertEqual(res2, ("added", "https://board.example.com/official"))
+        with mock.patch.object(config, "pinned", return_value=None):
+            self.assertEqual(
+                [s["url"] for s in client.servers()],
+                ["https://10.0.0.5:8443", "https://board.example.com/custom", "https://board.example.com/official"],
+            )
+
+    def test_reject_inexact_private_http_missing_file_and_unsafe_toml(self):
+        """安全边界：public_exact 非 True、私网/回环/HTTP/非法 URL、无 client.toml、非法/非标 TOML 与写盘失败均安全拒收或降级。"""
+        # 1. 无 client.toml 绝不新建，且 from_board 短路零请求
+        self.assertFalse(self.client_path.exists())
+        self.assertIsNone(client.sync_public_server({"public": "https://board.example.com/pfx", "public_exact": True}))
+        self.assertFalse(self.client_path.exists())
+        with mock.patch.object(client, "call", side_effect=AssertionError("无 client.toml 不应请求 /api/me")):
+            self.assertIsNone(client.sync_public_server_from_board())
+
+        # 2. public_exact 必须严格为 True，且 URL 必须为合法公网 https://
+        base = '[[servers]]\nurl = "https://10.0.0.5:8443"\n'
+        self.client_path.write_text(base, encoding="utf-8")
+        bad_payloads = [
+            None,
+            "https://board.example.com/pfx",
+            {"public": "https://board.example.com/pfx", "public_exact": False},
+            {"public": "https://board.example.com/pfx"},
+            {"public": "https://board.example.com/pfx", "public_exact": 1},
+            {"public": "https://board.example.com/pfx", "public_exact": "true"},
+            {"public": "http://board.example.com/pfx", "public_exact": True},
+            {"public": "https://127.0.0.1:8443/pfx", "public_exact": True},
+            {"public": "https://10.0.0.8/pfx", "public_exact": True},
+            {"public": "https://192.168.1.9/pfx", "public_exact": True},
+            {"public": "https://172.16.0.1/pfx", "public_exact": True},
+            {"public": "https://100.64.0.2/pfx", "public_exact": True},
+            {"public": "https://[::1]/pfx", "public_exact": True},
+            {"public": "https://localhost/pfx", "public_exact": True},
+            {"public": "https://board/pfx", "public_exact": True},
+            {"public": "https://board.local/pfx", "public_exact": True},
+            {"public": "https://user:pw@board.example.com/pfx", "public_exact": True},
+            {"public": "https://board.example.com/pfx?a=1", "public_exact": True},
+            {"public": "https://board.example.com/pfx#h", "public_exact": True},
+            {"public": "https://board.example.com/../etc", "public_exact": True},
+        ]
+        for payload in bad_payloads:
+            self.assertIsNone(client.sync_public_server(payload), f"应拒绝：{payload!r}")
+        self.assertEqual(self.client_path.read_text(encoding="utf-8"), base)
+
+        # 3. 罕见内联数组 / 多行三引号 / 损坏 TOML：双重校验拦下，绝不改坏原文件
+        for tricky in (
+            'servers = [{ url = "https://203.0.113.10" }]\n',
+            '[[servers]]\nurl = """https://203.0.113.10"""\n',
+            '[[servers]]\nurl = "unterminated\n',
+            '# 空配置\n',
+        ):
+            self.client_path.write_text(tricky, encoding="utf-8")
+            self.assertIsNone(client.sync_public_server({"public": "https://203.0.113.10/pfx", "public_exact": True}))
+            self.assertEqual(self.client_path.read_text(encoding="utf-8"), tricky)
+
+        # 4. 写盘失败（只读文件系统/权限错）静默降级不抛异常
+        from labmon import dist
+        self.client_path.write_text(base, encoding="utf-8")
+        with mock.patch.object(dist, "write_atomic", side_effect=PermissionError("read-only")):
+            self.assertIsNone(client.sync_public_server({"public": "https://board.example.com/pfx", "public_exact": True}))
+        self.assertEqual(self.client_path.read_text(encoding="utf-8"), base)
+
+    def test_upstream_board_urls_update_and_wait_e2e(self):
+        """真实上游集成断言：serve.board_urls() / users.me() / serve.Server 驱动 labmon update 与 labmon wait 自动同步公网入口。"""
+        from labmon import dist, serve as SV, users as U
+
+        # 1. 真实 serve.board_urls() 与 users.me() 构造器集成断言
+        self.client_path.write_text('[[servers]]\nurl = "https://10.0.0.5:8443"\n', encoding="utf-8")
+        inexact_b = SV.board_urls({"lan_hosts": ["10.0.0.5:8443"], "public_hosts": ["board.example.com"]}, lan_secure=True)
+        self.assertFalse(inexact_b["public_exact"])
+        self.assertIsNone(client.sync_public_server(inexact_b))
+        exact_b = SV.board_urls(
+            {"lan_hosts": ["10.0.0.5:8443"], "public_hosts": ["board.example.com"], "public_url": "https://board.example.com/pfx/"},
+            lan_secure=True,
+        )
+        self.assertTrue(exact_b["public_exact"])
+        self.assertEqual(client.sync_public_server(exact_b), ("added", "https://board.example.com/pfx"))
+        # 核对真实 users.me() 结构与 serve._me 合并口径
+        me_base = U.me(U.Ident("alice", "user", frozenset({"read", "project"}), "tok", None, "t1"), "lan")
+        self.assertEqual(me_base["name"], "alice")
+
+        # 2. 真实 serve.Server 端到端测试 labmon update（已是最新版 + 新版安装 + 写盘失败降级）
+        self.hosts_path.write_text(
+            '[server]\n'
+            'lan_hosts = ["127.0.0.1"]\n'
+            'public_hosts = ["board.example.com"]\n'
+            'public_url = "https://board.example.com/pfx/"\n',
+            encoding="utf-8",
+        )
+        board(self, scopes=("read", "project"), name="alice", role="user")
+        cf = client.conf_file()
+        lan_only = cf.read_text(encoding="utf-8")
+        out_u, err_u = io.StringIO(), io.StringIO()
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(client, "install_update", return_value=("a" * 40, None)),
+              mock.patch.object(dist, "ensure_skill", return_value=[]),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              contextlib.redirect_stdout(out_u), contextlib.redirect_stderr(err_u)):
+            self.assertEqual(client.update(), 0)
+        self.assertIn(f"已自动补齐公网入口到 {cf}", out_u.getvalue())
+        self.assertNotIn("board.example.com/pfx", out_u.getvalue())   # 输出脱敏，不回显带前缀公网 URL
+        self.assertEqual(err_u.getvalue(), "")
+        self.assertIn("https://board.example.com/pfx", [s["url"] for s in client.servers()])
+
+        # update 写盘失败或 /api/me 失败时退出码仍为 0
+        cf.write_text(lan_only, encoding="utf-8")
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(client, "install_update", return_value=("a" * 40, None)),
+              mock.patch.object(dist, "ensure_skill", return_value=[]),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              mock.patch.object(dist, "write_atomic", side_effect=OSError("disk full")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(client.update(), 0)
+
+        # 3. 真实 serve.Server 端到端测试 labmon wait（首轮连上主看板经 /api/wait 直推同步且后续轮询去重）
+        cf.write_text(lan_only, encoding="utf-8")
+        proj_cfg = self.d / "monitor.toml"
+        proj_cfg.write_text('id = "p867"\ninterval = 60\n', encoding="utf-8")
+        PJ.put_config("p867", proj_cfg.read_text(encoding="utf-8"), {}, owner="alice")
+        out_dir = PJ.out_dir("p867")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        save_json(out_dir / "snapshot.json", {"id": "p867", "generated": time.time(), "alerts": []})
+        polls_n = [0]
+
+        def step_sleep(_s):
+            polls_n[0] += 1
+            if polls_n[0] >= 2:
+                save_json(out_dir / "snapshot.json", {
+                    "id": "p867", "generated": time.time(),
+                    "alerts": [{"key": "a1", "msg": "测试告警", "to": "both"}],
+                })
+
+        sync_calls = []
+        orig_sync = client.sync_public_server
+
+        def spy_sync(*a, **kw):
+            sync_calls.append(a[0])
+            return orig_sync(*a, **kw)
+
+        out_w, err_w = io.StringIO(), io.StringIO()
+        with (mock.patch.object(M, "HOLD_MAX", 0),
+              mock.patch.object(M.time, "sleep", side_effect=step_sleep),
+              mock.patch.object(client, "sync_public_server", side_effect=spy_sync),
+              contextlib.redirect_stdout(out_w), contextlib.redirect_stderr(err_w)):
+            rc = M.cmd_wait(str(proj_cfg))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(sync_calls), 1)                           # 进程内去重：3 轮轮询只同步 1 次
+        self.assertIn(f"已自动补齐公网入口到 {cf}", out_w.getvalue())
+        self.assertNotIn("board.example.com/pfx", out_w.getvalue())
+        self.assertEqual([s["url"] for s in client.servers()][-1], "https://board.example.com/pfx")
+
+        # 4. 兼容旧看板（/api/wait 响应不含 board_urls）：进程内兜底调一次 GET /api/me，后续轮询不再重复调
+        cf.write_text(lan_only, encoding="utf-8")
+        calls_seen = []
+
+        def legacy_call(method, path, *a, **kw):
+            calls_seen.append((method, path))
+            if path.startswith("/api/me"):
+                return {"board_urls": {"lan": "http://127.0.0.1:8765", "public": "https://board.example.com/legacy", "public_exact": True}}
+            return {"new": {}} if len([p for _, p in calls_seen if p == "/api/wait"]) == 1 else {"new": {"k1": "收尾"}}
+
+        out_l = io.StringIO()
+        with (mock.patch.object(M, "_sync", return_value={"act": "same"}),
+              mock.patch.object(M.client, "call", side_effect=legacy_call),
+              mock.patch.object(M.time, "sleep"),
+              contextlib.redirect_stdout(out_l), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(M.cmd_wait(str(proj_cfg)), 1)
+        self.assertEqual(calls_seen.count(("GET", "/api/me?primary=1")), 1)
+        self.assertIn("https://board.example.com/legacy", [s["url"] for s in client.servers()])
+
+        # 5. update 新版本安装成功分支同样触发同步
+        cf.write_text(lan_only, encoding="utf-8")
+        fixed_bin = self.d / "bin" / "labmon"
+        fixed_bin.parent.mkdir(parents=True, exist_ok=True)
+        fixed_bin.write_text("bin", encoding="utf-8")
+        got_new = dist.Installed(fixed=fixed_bin, path_entry=fixed_bin, skill=None, notes=[])
+        out_u2, err_u2 = io.StringIO(), io.StringIO()
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(client, "install_update", return_value=("b" * 40, got_new)),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              contextlib.redirect_stdout(out_u2), contextlib.redirect_stderr(err_u2)):
+            self.assertEqual(client.update(), 0)
+        self.assertIn(f"已自动补齐公网入口到 {cf}", out_u2.getvalue())
+        self.assertEqual(err_u2.getvalue(), "")
+        self.assertIn("https://board.example.com/pfx", [s["url"] for s in client.servers()])
+
+        # 6. wait 自动更新成功路径：execve 前已完成同步并通过 WAIT_RESUME 传递 pub_synced，新进程不再重复写盘
+        cf.write_text(lan_only, encoding="utf-8")
+        commit_new = "c" * 40
+        bin_new = self.d / commit_new / "bin" / "labmon"
+        pub_payload = {"lan": "http://127.0.0.1:8765", "public": "https://board.example.com/auto", "public_exact": True}
+        with (mock.patch.object(M, "_sync", return_value={"act": "same"}),
+              mock.patch.object(M.client, "call", side_effect=[
+                  {"commit": commit_new, "client_status": "outdated", "board_urls": pub_payload},
+                  {"new": {"done_k": "ok"}, "board_urls": pub_payload},
+              ]),
+              mock.patch.object(M.dist, "installed", return_value=True),
+              mock.patch.object(M.client, "install_update", return_value=(commit_new, dist.Installed(bin_new, bin_new, None, []))),
+              mock.patch.object(M.os, "execve", side_effect=InterruptedError) as exec_mock,
+              mock.patch.object(M.time, "sleep"),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(M.cmd_wait(str(proj_cfg)), 1)
+        self.assertIn("https://board.example.com/auto", [s["url"] for s in client.servers()])
+        resume_env = exec_mock.call_args.args[2][M.WAIT_RESUME]
+        self.assertEqual(json.loads(resume_env)["pub_synced"], ["https://board.example.com/auto", True])
+        # 新进程拿到相同 pub_synced 时不再重复调用 sync_public_server
+        with (mock.patch.dict(os.environ, {M.WAIT_RESUME: resume_env}),
+              mock.patch.object(M, "_sync", return_value={"act": "same"}),
+              mock.patch.object(M.client, "call", return_value={"new": {"a": "二"}, "board_urls": pub_payload}),
+              mock.patch.object(M.client, "sync_public_server", side_effect=AssertionError("相同 pub_synced 不应重复同步")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(M.cmd_wait(str(proj_cfg)), 1)
+
+    def test_upsert_and_sync_share_same_url_equivalence(self):
+        """#867 Codex P1 回归：dist.upsert_client_toml 与 client.sync_public_server 共用 dist.merge_client_servers / dist.server_url_key。"""
+        from labmon import dist
+
+        # 1. 默认端口 :443 + 主机大小写等价去重；路径大小写严格保留不被折叠
+        self.client_path.write_text('[[servers]]\nurl = "https://Board.Example.Com:443/SecretPfx/"\n', encoding="utf-8")
+        notes_same = dist.upsert_client_toml(public_url="https://board.example.com/SecretPfx", conf_path=self.client_path)
+        self.assertTrue(any("已包含" in n for n in notes_same), notes_same)
+        self.assertEqual(len(client.servers()), 1)
+        self.assertIsNone(client.sync_public_server({"public": "https://board.example.com/SecretPfx", "public_exact": True}))
+
+        # 不同路径大小写视为不同入口，两侧口径完全一致
+        notes_case = dist.upsert_client_toml(public_url="https://board.example.com/secretpfx", conf_path=self.client_path)
+        self.assertTrue(any("已增量更新" in n for n in notes_case), notes_case)
+        self.assertEqual(
+            [s["url"] for s in client.servers()],
+            ["https://Board.Example.Com:443/SecretPfx", "https://board.example.com/secretpfx"],
+        )
+
+        # 2. 同主机无路径前缀残缺条目：upsert_client_toml 同样走唯一核心原地升级并保留 cert 字段
+        self.client_path.write_text(
+            '[[servers]]\nurl = "https://203.0.113.10"\ncert = "~/.config/labmon/tx.crt"\n',
+            encoding="utf-8",
+        )
+        dist.upsert_client_toml(public_url="https://203.0.113.10/pfx/", conf_path=self.client_path)
+        updated = self.client_path.read_text(encoding="utf-8")
+        self.assertIn('url = "https://203.0.113.10/pfx"', updated)
+        self.assertIn('cert = "~/.config/labmon/tx.crt"', updated)
+        self.assertEqual(updated.count("[[servers]]"), 1)
+
+    def test_standby_first_binds_primary_for_legacy_wait_and_me_primary(self):
+        """#867 Codex P2 回归：client.toml 备节点在前、主节点在后时，旧看板 wait 兜底与新版 /api/me?primary=1 均绝不读取备用节点配置。"""
+        from labmon import lease as LS
+
+        standby_hits: list[tuple[str, str]] = []
+        primary_hits: list[tuple[str, str]] = []
+
+        def make_node(hits: list, *, is_standby: bool):
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def _handle(self):
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        self.rfile.read(n)
+                    hits.append((self.command, self.path))
+                    if self.path == "/api/wait":
+                        code, body = (
+                            (409, {"error": "备用看板", "standby": True})
+                            if is_standby
+                            else (200, {"new": {"a1": "到齐"}, "watch": None})  # 模拟旧版主看板：不含 board_urls
+                        )
+                    elif self.path.startswith("/api/me"):
+                        # 模拟旧版备/主看板：均忽略 ?primary=1 并返回 200（备节点故意给出陈旧错误公网地址）
+                        pub = "https://stale-standby.example.com/old" if is_standby else "https://primary-board.example.com/pfx"
+                        code, body = 200, {"board_urls": {"lan": "http://127.0.0.1:8765", "public": pub, "public_exact": True}}
+                    else:
+                        code, body = 404, {"error": "not found"}
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                do_GET = do_POST = _handle
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return f"http://127.0.0.1:{srv.server_address[1]}"
+
+        # 1. 旧版双看板：client.toml 中备节点排在第 1 位、主节点排在第 2 位
+        standby_url = make_node(standby_hits, is_standby=True)
+        primary_url = make_node(primary_hits, is_standby=False)
+        self.client_path.write_text(
+            f'[[servers]]\nurl = "{standby_url}"\n\n[[servers]]\nurl = "{primary_url}"\n',
+            encoding="utf-8",
+        )
+        proj_cfg = self.d / "m_standby.toml"
+        proj_cfg.write_text('id = "p_sb"\ninterval = 60\n', encoding="utf-8")
+        with mock.patch.object(M, "_sync", return_value={"act": "same"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(M.cmd_wait(str(proj_cfg)), 1)
+        # 备节点只收到过被拒的 /api/wait，绝不应收到 /api/me；主节点收到 /api/wait 与 /api/me?primary=1
+        self.assertFalse(any(p.startswith("/api/me") for _, p in standby_hits), standby_hits)
+        self.assertIn(("GET", "/api/me?primary=1"), primary_hits)
+        urls_now = [s["url"] for s in client.servers()]
+        self.assertIn("https://primary-board.example.com/pfx", urls_now)
+        self.assertNotIn("https://stale-standby.example.com/old", urls_now)
+
+        # 1b. 同理验证 labmon update（_download_wheel 跳过备节点 409、命中主节点 200 后，只向主节点查 /api/me?primary=1）
+        from labmon import dist
+        standby_hits.clear()
+        primary_hits.clear()
+        self.client_path.write_text(
+            f'[[servers]]\nurl = "{standby_url}"\n\n[[servers]]\nurl = "{primary_url}"\n',
+            encoding="utf-8",
+        )
+        wheel_commit = "e" * 40
+
+        def fake_wheel_download():
+            client._LAST_SERVER = primary_url
+            return f"labmon-0.1.0+g{wheel_commit[:7]}-py3-none-any.whl", b"", wheel_commit
+
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(dist, "version", return_value=wheel_commit),
+              mock.patch.object(dist, "ensure_skill", return_value=[]),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              mock.patch.object(client, "_download_wheel", side_effect=fake_wheel_download),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(client.update(), 0)
+        self.assertFalse(any(p.startswith("/api/me") for _, p in standby_hits), standby_hits)
+        self.assertIn(("GET", "/api/me?primary=1"), primary_hits)
+        urls_u = [s["url"] for s in client.servers()]
+        self.assertIn("https://primary-board.example.com/pfx", urls_u)
+        self.assertNotIn("https://stale-standby.example.com/old", urls_u)
+
+        # 2. 真实新版 serve.Server 备用态集成断言：GET /api/me 仍返回 200（页面正常），GET /api/me?primary=1 返回 409 standby
+        self.hosts_path.write_text(
+            '[server]\n'
+            'lan_hosts = ["127.0.0.1"]\n'
+            'public_hosts = ["board.example.com"]\n'
+            'public_url = "https://board.example.com/real-standby"\n',
+            encoding="utf-8",
+        )
+        board(self, scopes=("read", "project"), name="alice", role="user")
+        cf = client.conf_file()
+        before_cf = cf.read_text(encoding="utf-8")
+        with mock.patch.object(LS, "primary", return_value=False):
+            me_ok = client.call("GET", "/api/me", patience=0)
+            self.assertEqual(me_ok["name"], "alice")
+            with self.assertRaises(client.Failed) as cm:
+                client.call("GET", "/api/me?primary=1", patience=0)
+            self.assertEqual(cm.exception.code, 409)
+            self.assertTrue(cm.exception.data.get("standby"))
+            self.assertIsNone(client.sync_public_server_from_board())
+        self.assertEqual(cf.read_text(encoding="utf-8"), before_cf)
+
+
 if __name__ == "__main__":
     unittest.main()
