@@ -43,7 +43,7 @@ from . import caps as CP
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
@@ -1118,6 +1118,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
     t = time.time() if t is None else t
     d = _read()
     from . import pool as PO
+    from . import queuectl as QC
     out, host_error = [], None
     try:
         hs = user_hosts()
@@ -1129,6 +1130,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         pm = pools()
     except ConfigError:
         pm = {}
+    hs_by_id = {str(h["id"]): h for h in hs if h.get("id")}
     owners = {pid: owner_of(pid, d["users"]) for pid in PJ.registered()}
     arch_by_owner: dict[str, list[dict]] = {}
     for pid, e in PJ.archived().items():
@@ -1143,20 +1145,86 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         setup_until = (u.get("setup") or {}).get("until")
         u_ident = Ident(name=k, role=u.get("role") or "user", scopes=frozenset(), via="", key="")
+        u_hosts = [str(h["id"]) for h in hs if not is_personal_host(h) and k.lower() in host_users(h)] if u.get("role") != "admin" else None
+        u_pools_map = PO.user_pools(u_ident, pm)
+        root_prefixes: list[dict] = []
+        if u.get("role") != "admin":
+            seen_rp: set[tuple[str, str]] = set()
+            for pid, pcfg in u_pools_map.items():
+                pref, _, req_child = QC.user_root_prefix_for(u_ident, pool_cfg=pcfg)
+                if pref:
+                    rp_key = (str(pcfg.get("host_id") or pid), pref)
+                    if rp_key not in seen_rp:
+                        seen_rp.add(rp_key)
+                        root_prefixes.append({
+                            "target": str(pcfg.get("host_id") or pid),
+                            "label": str(pcfg.get("label") or pid),
+                            "prefix": pref,
+                            "require_child": bool(req_child),
+                        })
+            for hid in u_hosts or []:
+                hc = hs_by_id.get(hid)
+                if not hc:
+                    continue
+                pref, _, req_child = QC.user_root_prefix_for(u_ident, host_cfg=hc, hid=hid)
+                if pref:
+                    rp_key = (hid, pref)
+                    if rp_key not in seen_rp:
+                        seen_rp.add(rp_key)
+                        root_prefixes.append({
+                            "target": hid,
+                            "label": str(hc.get("label") or hid),
+                            "prefix": pref,
+                            "require_child": bool(req_child),
+                        })
         out.append({"name": k, "role": u.get("role"), "public_ops": u.get("public_ops") is True, "t": u.get("t"), "by": u.get("by"), "pw": bool(u.get("pw")),
                     "avatar_v": u.get("avatar_v"),
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
                     "seen": max([x["seen"] or 0 for x in ss + ts] or [0]) or None,
                     "sessions": sorted(ss, key=lambda x: -(x["seen"] or 0)), "tokens": sorted(ts, key=lambda x: -(x["t"] or 0)),
                     # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479/#481；排除所有个人主机与自动接入组员服务器，避免暴露私有机或分配保存时误改他人共享）
-                    "hosts": [str(h["id"]) for h in hs if not is_personal_host(h) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
+                    "hosts": u_hosts,
                     "member_hosts": [str(h["id"]) for h in hs if CP.host_caps(h).source == "member" and k.lower() in host_users(h)],
-                    "pools": list(PO.user_pools(u_ident, pm)),
+                    "pools": list(u_pools_map),
+                    "root_prefixes": root_prefixes,
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
             for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_personal_host(h)]
-    result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick}
+    active_ids = {str(h["id"]) for h in hs if h.get("id") and not h.get("returned")}
+    pool_summary = {
+        pid: {
+            "id": pid,
+            "host_id": str(pcfg.get("host_id") or (pid if pid == "pool" else f"pool:{pid}")),
+            "label": str(pcfg.get("label") or pid),
+            "hosts": [str(hid) for hid in (pcfg.get("hosts") or []) if str(hid) in active_ids],
+        }
+        for pid, pcfg in pm.items()
+    }
+    ssh_hosts = []
+    for h in hs:
+        hid = str(h.get("id") or "")
+        ssh_str = str(h.get("ssh") or "").strip()
+        if not hid or not ssh_str or h.get("returned") or h.get("borrow") or is_personal_host(h):
+            continue
+        hcaps = CP.host_caps(h, pool_map=pm)
+        if hcaps.link != "ssh" or hcaps.tenancy in ("personal", "owner_shared", "borrowed", "ephemeral"):
+            continue
+        try:
+            port = int(h.get("port") or 22)
+        except (TypeError, ValueError):
+            port = 22
+        ssh_hosts.append({
+            "id": hid,
+            "label": str(h.get("label") or hid),
+            "ssh": ssh_str,
+            "port": port,
+            "pool": hcaps.pool,
+            "member_owner": member_owner(h) if hcaps.source == "member" else None,
+            "shared": hcaps.home[0] == "shared",
+        })
+    result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick,
+              "pools": pool_summary, "ssh_hosts": ssh_hosts}
     if directory:
         from . import fleet as F
         roster = set(F.registered_people())

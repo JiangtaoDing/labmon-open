@@ -99,7 +99,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /login`、`GET /healthz`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
 | `GET /assets/<name>`（带内容哈希的静态 JS/CSS 白名单资源，#460） | `read`（须登录，未登录回 401，不匿名暴露；仅查内存白名单，绝不访问任意文件系统路径） |
 | `GET /intro.html`（按需图文版架构与算法介绍，#757、#769） | `read`（须登录，未登录照常跳转 `/login`；供帮助抽屉按需原地拉取并以 Shadow DOM 隔离渲染，按需读取仓库 `docs/intro.html`，绝不内联进主页，文件缺失返回 404） |
-| `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`，#458、#487） |
+| `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/me` 另透出内网/公网双入口根地址 `board_urls: {"lan", "public"}` 与 `has_ca`，不含凭据，#822；`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`，#458、#487） |
 | `GET /api/host/<id>/series.json`、`GET /api/overview/occ.json?days=N`、`GET /api/disk/detail.json`（总览重字段按需只读接口，#528） | `read`（内外网登录态均可读，全部复走 `users.py` 唯一可见性与脱敏口径：`series.json` 对无权或不存在的主机统一回 `404` 防枚举；`occ.json` 的 `days` 钳位 `[1, 7]` 缺省 7 并经 `users.clean_occ` 脱敏他人项目；`disk/detail.json` 管理员返回完整 `owners[].units` 与 30 天 `hist`，普通用户严格经 `disk.person_storage` 仅返本人明细；均走签名 LRU 缓存与强 `ETag`/`304`，快照缺失回 `503`） |
 | `GET /fleet/<id>.json`（单台服务器 7 天曲线，#211） | `read`；管理员全部可读，普通用户仅本人持有的服务器可读（`own="fleet_srv"`，核 `users.need_holder`；他人或不存在统一 403） |
 | `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员 |
@@ -135,7 +135,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/override/(drain\|undrain)` | 双路径鉴权（`own="drain"`，#481、#739）：常驻主机仅给具备 `admin` 作用域的管理员（个人主机另核 `users.need_host_manage` 严格仅放行机主本人）；在线临时 Agent 主机允许有该项目写权限的成员（含普通用户，凭 `project` 令牌或浏览器会话）排空/恢复接新，他人项目一律 403 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可；`/api/host/(return\|restore)` 对个人主机经 `users.need_host_manage` 严格仅放行机主本人（#481） |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写，#458） |
-| `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口（#17）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
+| `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口（#17）；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "has_ca"}`、各成员按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes`、活跃池摘要 `pools` 与排除个人私有机的活跃 SSH 入口候选 `ssh_hosts`（供接入指引预选，绝不含私钥，#822）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
 | 没登记的路径 | GET 按 `read`，POST、PUT 按 `admin` 且只给管理员（新写路由忘了登记时从严） |
 
 备用的看板服务（[服务租约](deploy.md#主与备用服务租约)）上，除登录、账号（`/api/login|setup|logout|password|tokens/add|revoke`、`/api/users/…`）与部署（`POST /api/admin/deploy`）外的写请求一律回 409，原因写主是谁、何时能接管，带 `"standby": true`（命令行据此接着试 `client.toml` 里的下一个地址，`serve.standby_ok`）；GET 照答（命令行读的 `GET /api/hosts`、`GET /api/disk`、`GET /api/project/<id>/config`、`GET /api/project/<id>/(status|disk|records)`、`GET /api/client/wheel` 除外：同样回 409 `standby`，备用上的登记是旧的，`serve.CLI_READS`），`/` 与 `/overview.json` 的 `server` 换成此刻的主备。

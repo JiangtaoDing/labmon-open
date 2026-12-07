@@ -63,13 +63,18 @@ let D = /*__DATA__*/null;
 /*__JS:common.js__*/
 // 登录页的数据由看板服务填（serve.Handler._login_page）：有没有账号、哪个入口、口令下限、锁定规则、登录后回哪（next，已按 safe_next 核过）
 D = D || {empty: false, entry: "lan", entry_name: "内网入口", pw_min: 8, lock_min: 15, fails: 5, next: ""};
-let MODE = new URLSearchParams(location.search).get("setup") != null || D.empty ? "setup" : "login";
+const QS = new URLSearchParams(location.search);
+let MODE = QS.get("setup") != null || D.empty ? "setup" : "login";
+const PREFILL_NAME = (QS.get("name") || "").trim();
+let NAME_SEEDED = false;
 const LOGO = `<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#378ADD"/><rect x="7" y="15" width="4.5" height="10" rx="1.5" fill="#fff"/><rect x="13.75" y="10" width="4.5" height="15" rx="1.5" fill="#fff"/><rect x="20.5" y="18" width="4.5" height="7" rx="1.5" fill="#fff" opacity=".55"/><circle cx="22.75" cy="10" r="2.6" fill="#5DCAA5"/></svg>`;
 const field = (id, lab, attrs) => `<label for="${id}">${lab}</label><input id="${id}" ${attrs}>`;
 
 function render(msg = "", cls = "bad") {
   const keep = {};
   for (const el of document.querySelectorAll("#app input")) keep[el.id] = el.value;
+  if (!NAME_SEEDED && PREFILL_NAME && !keep.name) keep.name = PREFILL_NAME;
+  NAME_SEEDED = true;
   const login = MODE === "login";
   document.getElementById("app").innerHTML = `
     <div class="brand">${LOGO}<div><b>labmon 看板</b><span>${esc(D.entry_name)}</span></div></div>
@@ -80,7 +85,7 @@ function render(msg = "", cls = "bad") {
       </div>
       ${D.empty ? `<div class="empty">还没有账号。在跑看板的这台机器的终端里先登记组内人员，再开通第一个管理员：<br><code>labmon user person &lt;人员名&gt;</code>，再用 <code>labmon user add &lt;账号&gt; --person &lt;人员名&gt; --admin</code><br>把它打出的设置码填到下面，设好口令就登录了。</div>` : ""}
       <form id="f" method="post" autocomplete="on" novalidate>
-        ${field("name", "名字", `name="username" autocomplete="username" autocapitalize="off" spellcheck="false" required`)}
+        ${field("name", "登录名", `name="username" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="管理员给的英文登录名" required`)}
         ${login ? field("pw", "口令", `name="password" type="password" autocomplete="current-password" required`)
                 : field("code", "设置码", `class="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" required`)
                   + field("pw", "新口令", `name="password" type="password" autocomplete="new-password" minlength="${D.pw_min}" required`)
@@ -110,7 +115,7 @@ document.addEventListener("submit", async e => {
   const v = id => document.getElementById(id)?.value || "";
   const say = (m, c = "bad") => { const el = document.getElementById("msg"); el.className = "msg " + c; el.textContent = m; };
   const name = v("name").trim();
-  if (!name) return say("要填名字");
+  if (!name) return say("要填登录名");
   if (MODE === "login" && !v("pw")) return say("要填口令");
   if (MODE === "setup") {
     if (!v("code").trim()) return say("要填设置码");

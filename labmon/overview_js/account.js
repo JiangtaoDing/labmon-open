@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false, guideHost: {},
              colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
@@ -18,7 +18,7 @@ function accLeave(r) {
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.sess = ACC.av = null;
   if (POP?.k.startsWith("acc-")) popClose();
-  if (!directory) delete ACC.at.users;
+  if (!directory) { delete ACC.at.users; ACC.guideHost = {}; }
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
     ACC.tokOpen = false;
@@ -383,28 +383,302 @@ async function accAct(act, d = {}) {
   if (act === "prestore" && d.p) return projPost("project/restore", {project: d.p});
   if (act === "pdelgo" && popIs("acc-pdel", d.p)) return projPost("project/delete", {project: d.p, revision: POP.rev || d.rev || ""});
 }
-// 管理员发给新成员的接入指引（不含设置码本身，动态取当前看板网址，绝不硬编码真实域名）；说法取 help.js 的 ONBOARD（#655）
-function setupGuideText(name, base) {
-  const url = String(base || (typeof location !== "undefined" ? new URL(".", location.href).href : "")).trim().replace(/\/+$/, "");
-  return [
+// 解析 SSH 地址（user@host / host / [ipv6]）与端口，生成跨平台 SSH 配置与清 HostKey 所需的干净字段（#822）
+function parseSshTarget(ssh, port = 22, id = "") {
+  const raw = String(ssh || "").trim();
+  if (!raw) return null;
+  const at = raw.lastIndexOf("@");
+  const user = at > 0 ? raw.slice(0, at).trim() : "";
+  const hostRaw = (at >= 0 ? raw.slice(at + 1) : raw).trim();
+  const host = hostRaw.replace(/^\[|\]$/g, "");
+  if (!host) return null;
+  const pNum = Number(port);
+  const p = Number.isInteger(pNum) && pNum >= 1 && pNum <= 65535 ? pNum : 22;
+  const alias = (String(id || host).trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")) || "lab-gpu";
+  const keyFile = `lab_${alias}`;
+  const hostKeySpec = p === 22 ? host : `[${host}]:${p}`;
+  return {user, host, port: p, alias, keyFile, hostKeySpec, raw};
+}
+// 汇总管理员可见的活跃 SSH 入口候选主机，并按「所属共有池 → 已分配/本人主机 → 其他实验室主机 → 其他 SSH 主机」自动预选（#822）
+// 所有数据来源（L.ssh_hosts / D.fleet.mine / D.fleet.servers / D.hosts）统一经 isEligible 门禁过滤，绝不回填借用中、已归还、关机、个人私有机、出站 Agent 或他人未开放组内服务器
+function guideSshCandidates(u, L) {
+  const byId = new Map();
+  const snapById = new Map((D.hosts || []).map(h => [String(h.id), h]));
+  const returnedIds = new Set([
+    ...(L?.hosts || []).filter(h => h?.id && h.returned).map(h => String(h.id)),
+    ...(D.hosts || []).filter(h => h?.id && h.returned).map(h => String(h.id)),
+  ]);
+  const uPerson = u?.fleet_person ? String(u.fleet_person) : "";
+  const isEligible = (id, item, snap) => {
+    if (!id || !item?.ssh) return false;
+    if (returnedIds.has(id) || item.returned || snap?.returned) return false;
+    if (item.borrow || snap?.borrow) return false;
+    if (item.state === "off") return false;
+    const kind = item.host_kind || snap?.host_kind;
+    if (kind === "personal" || kind === "owner_shared") return false;
+    if (item.transport === "agent" || snap?.transport === "agent") return false;
+    if (snap && typeof isEphemeralHost === "function" && isEphemeralHost(snap)) return false;
+    if (snap?.caps) {
+      if (snap.caps.link && snap.caps.link !== "ssh") return false;
+      if (["personal", "owner_shared", "borrowed", "ephemeral"].includes(snap.caps.tenancy)) return false;
+    }
+    return true;
+  };
+  const addCand = item => {
+    if (!item?.id) return;
+    const id = String(item.id);
+    const snap = snapById.get(id);
+    if (!isEligible(id, item, snap)) return;
+    const parsed = parseSshTarget(item.ssh, item.port, id);
+    if (!parsed) return;
+    if (byId.has(id)) {
+      const prev = byId.get(id);
+      if (!prev.holder && item.holder) prev.holder = item.holder;
+      if (!prev.pool && item.pool) prev.pool = item.pool;
+      return;
+    }
+    const online = item.online != null ? !!item.online : !!(snap && snap.worker_up && !snap.error);
+    const isShared = item.shared != null ? !!item.shared
+      : (snap ? (snap.caps ? snap.caps.home?.[0] === "shared" : !snap.standalone) : false);
+    byId.set(id, {
+      id,
+      label: String(item.label || snap?.label || id),
+      ssh: parsed.raw,
+      port: parsed.port,
+      pool: item.pool || snap?.pool_id || null,
+      member_owner: item.member_owner || snap?.member_account || null,
+      holder: item.holder || null,
+      shared: isShared,
+      online,
+    });
+  };
+  for (const h of L?.ssh_hosts || []) addCand(h);
+  for (const x of D.fleet?.mine || []) {
+    if (!x?.id || !x.ssh || !x.port) continue;
+    addCand({
+      ...x,
+      label: x.label || x.id,
+      online: x.state ? (x.state !== "down" && x.state !== "off") : undefined,
+    });
+  }
+  // 组内他人服务器只读，仅在属于当前目标成员本人持有（且非借用/非归还）时才补充回填
+  for (const x of D.fleet?.servers || []) {
+    if (!x?.id || !x.ssh || !x.port || !uPerson || x.holder !== uPerson) continue;
+    addCand({
+      ...x,
+      label: x.label || x.id,
+      online: x.state ? (x.state !== "down" && x.state !== "off") : undefined,
+    });
+  }
+  for (const h of D.hosts || []) {
+    if (!h?.id || !h.ssh || !h.port) continue;
+    addCand({
+      ...h,
+      label: h.label || h.id,
+      pool: h.pool_id || null,
+      member_owner: h.member_account || null,
+      online: !!(h.worker_up && !h.error),
+    });
+  }
+  const uPools = new Set((u?.pools || []).map(p => String(p).replace(/^pool:/, "")));
+  const poolHostIds = new Set();
+  for (const pid of uPools) {
+    for (const hid of L?.pools?.[pid]?.hosts || []) poolHostIds.add(String(hid));
+    const sp = (D.pool?.pools || []).find(x => x.id === pid || x.host_id === `pool:${pid}` || x.host_id === pid);
+    for (const ph of sp?.hosts || []) if (ph?.id && !ph.returned) poolHostIds.add(String(ph.id));
+  }
+  const uHosts = new Set((u?.hosts || []).map(String));
+  const uMemHosts = new Set((u?.member_hosts || []).map(String));
+  const uNameLow = String(u?.name || "").toLowerCase();
+  const list = [...byId.values()].map(c => {
+    const inPool = poolHostIds.has(c.id) || (c.pool && uPools.has(String(c.pool).replace(/^pool:/, "")));
+    const isMine = uHosts.has(c.id) || uMemHosts.has(c.id)
+      || (uNameLow && c.member_owner && String(c.member_owner).toLowerCase() === uNameLow)
+      || (uPerson && c.holder && c.holder === uPerson);
+    const tier = inPool ? 0 : isMine ? 1 : c.shared ? 2 : 3;
+    const tag = inPool ? "所属算力池" : isMine ? "可用主机" : c.shared ? "实验室主机" : "SSH 主机";
+    return {...c, tier, tag};
+  });
+  list.sort((a, b) => (a.tier - b.tier) || ((a.online ? 0 : 1) - (b.online ? 0 : 1)) || a.id.localeCompare(b.id));
+  return {list, defaultId: list.length ? list[0].id : ""};
+}
+function guideSelectedSsh(name, u, L) {
+  const {list, defaultId} = guideSshCandidates(u, L);
+  const key = String(name || "");
+  const hasPick = Object.prototype.hasOwnProperty.call(ACC.guideHost, key);
+  const picked = hasPick ? ACC.guideHost[key] : defaultId;
+  if (!picked) return {list, selectedId: "", selected: null};
+  const found = list.find(c => c.id === picked) || (!hasPick ? list.find(c => c.id === defaultId) : null) || null;
+  return {list, selectedId: found ? found.id : "", selected: found};
+}
+function guideBoardUrls(base, opts = {}) {
+  const explicitBase = base != null && String(base).trim() !== "";
+  const curUrl = String(explicitBase ? base : _boardBaseUrl()).trim().replace(/\/+$/, "");
+  const board = opts.board || opts.listing?.board || (!explicitBase && ME?.board_urls ? {lan: ME.board_urls.lan, public: ME.board_urls.public, has_ca: ME.has_ca} : null);
+  let lanUrl = String(board?.lan || "").trim().replace(/\/+$/, "");
+  let pubUrl = String(board?.public || "").trim().replace(/\/+$/, "");
+  if (curUrl) {
+    if (ME?.entry === "public" && pubUrl && curUrl.startsWith(pubUrl + "/")) pubUrl = curUrl;
+    if (!lanUrl && !pubUrl) {
+      if (ME?.entry === "public" && !explicitBase) pubUrl = curUrl;
+      else lanUrl = curUrl;
+    } else if (!lanUrl && ME?.entry === "lan" && !explicitBase && curUrl !== pubUrl) {
+      lanUrl = curUrl;
+    } else if (!pubUrl && ME?.entry === "public" && !explicitBase && curUrl !== lanUrl) {
+      pubUrl = curUrl;
+    }
+  }
+  const hasCa = board ? !!board.has_ca : (opts.hasCa ?? (!explicitBase && ME?.entry !== "public" && ME?.has_ca !== false));
+  const primary = lanUrl || pubUrl || curUrl;
+  return {lanUrl, pubUrl, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
+}
+function guideAccessSummary(u, L) {
+  if (!u) return {pools: [], hosts: [], rootPrefixes: []};
+  const pools = (u.pools || []).map(pid => {
+    const cleanId = String(pid).replace(/^pool:/, "");
+    const p = L?.pools?.[cleanId] || (D.pool?.pools || []).find(x => x.id === cleanId || x.host_id === pid || x.host_id === `pool:${cleanId}`);
+    const entry = p?.host_id || (cleanId === "pool" ? "pool" : `pool:${cleanId}`);
+    return p?.label && p.label !== entry ? `${p.label}（${entry}）` : entry;
+  });
+  const hosts = u.role === "admin" ? [] : [...new Set([...(u.hosts || []), ...(u.member_hosts || [])])];
+  const rootPrefixes = Array.isArray(u.root_prefixes) ? u.root_prefixes.filter(x => x && x.prefix) : [];
+  return {pools, hosts, rootPrefixes};
+}
+const setupLoginUrl = (baseUrl, name) => baseUrl ? `${baseUrl.replace(/\/+$/, "")}/login?setup&name=${encodeURIComponent(name)}` : "";
+// 管理员发给新成员的接入指引（绝不含设置码与私钥，动态取双入口网址、成员分配池/目录围栏与所选 SSH 入口跨平台配置）；说法取 help.js 的 ONBOARD（#655、#822）
+function setupGuideText(name, base, opts = {}) {
+  const urls = guideBoardUrls(base, opts);
+  const u = opts.user || null;
+  const L = opts.listing || null;
+  const sum = guideAccessSummary(u, L);
+  const sshHost = opts.sshHost || null;
+  const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
+  const caBrowserNote = urls.hasCa ? "（首次在浏览器打开若出现自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
+  const loginLines = [];
+  if (urls.dual) {
+    loginLines.push(`   - 校内（内网）：${setupLoginUrl(urls.lanUrl, name)}${caBrowserNote}`);
+    loginLines.push(`   - 校外（公网）：${setupLoginUrl(urls.pubUrl, name)}（如管理员另告知公网路径前缀，请补在域名后）`);
+  } else if (urls.primary) {
+    const needWarn = urls.hasCa && urls.primary.startsWith("https://") && urls.primary === urls.lanUrl;
+    loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : ""}`);
+  } else {
+    loginLines.push(`   - 打开 看板网址/login?setup&name=${encodeURIComponent(name)}`);
+  }
+  loginLines.push(`   页面会自动切到「用设置码设口令」并预填登录名 ${name}，填入管理员另发的设置码（24 小时内有效，用一次就作废）和新口令即可。`);
+
+  const lines = [
     `labmon 账号接入指引（登录名：${name}）：`,
-    `1. 登录看板：打开 ${url || "看板网址"}，在登录页点「用设置码设口令」，填登录名 ${name}、管理员另发的设置码（24 小时内有效，用一次就作废）和新口令。`,
-    `2. ${ONBOARD.ssh}。`,
+    "1. 登录看板并设口令：",
+    ...loginLines,
+  ];
+
+  const resLines = [];
+  if (sum.pools.length) resLines.push(`   - 共有算力池：${sum.pools.join("、")}`);
+  if (sum.hosts.length) resLines.push(`   - 可用主机：${sum.hosts.join("、")}`);
+  if (sum.rootPrefixes.length) {
+    const rpTxt = sum.rootPrefixes.map(r => `${r.label || r.target} → ${r.prefix}${r.require_child ? "/<项目>/" : "/"}`).join("；");
+    resLines.push(`   - 目录围栏（user_root_prefix）：${rpTxt}（项目代码与任务清单请放在此目录内）`);
+  }
+  if (resLines.length) {
+    lines.push("已开通算力与目录围栏：", ...resLines);
+  }
+
+  lines.push(`2. ${ONBOARD.ssh}。`);
+  if (sshInfo) {
+    const userLines = sshInfo.user ? [`           User ${sshInfo.user}`] : [];
+    const unixCfg = [
+      `       Host ${sshInfo.alias}`,
+      `           HostName ${sshInfo.host}`,
+      `           Port ${sshInfo.port}`,
+      ...userLines,
+      `           IdentityFile ~/.ssh/${sshInfo.keyFile}`,
+      "           IdentitiesOnly yes",
+      "           ServerAliveInterval 60",
+      "           ControlMaster auto",
+      "           ControlPath ~/.ssh/cm-%r@%h:%p",
+      "           ControlPersist 15m",
+    ];
+    const winCfg = [
+      `       Host ${sshInfo.alias}`,
+      `           HostName ${sshInfo.host}`,
+      `           Port ${sshInfo.port}`,
+      ...userLines,
+      `           IdentityFile ~/.ssh/${sshInfo.keyFile}`,
+      "           IdentitiesOnly yes",
+      "           ServerAliveInterval 60",
+    ];
+    lines.push(
+      `   推荐 SSH 入口：${sshHost.label || sshHost.id}（${sshInfo.raw}，端口 ${sshInfo.port}，别名 ${sshInfo.alias}）`,
+      "   - 保存私钥并设权限（私钥由管理员私下另发，绝不存入看板、不放进本指引，也绝不发给 AI）：",
+      "     · macOS / Linux：",
+      "       mkdir -p ~/.ssh && chmod 700 ~/.ssh",
+      `       # 将管理员私下另发的私钥保存为 ~/.ssh/${sshInfo.keyFile} 后执行：`,
+      `       chmod 600 ~/.ssh/${sshInfo.keyFile}`,
+      "     · 原生 Windows（PowerShell）：",
+      '       New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null',
+      `       # 将管理员私下另发的私钥保存为 $env:USERPROFILE\\.ssh\\${sshInfo.keyFile} 后执行（去除继承并仅本人只读）：`,
+      `       icacls "$env:USERPROFILE\\.ssh\\${sshInfo.keyFile}" /inheritance:r /grant:r "$($env:USERNAME):(R)"`,
+      "   - 写入本机 SSH 配置（~/.ssh/config）：",
+      "     · macOS / Linux（支持连接复用）：",
+      ...unixCfg,
+      "     · 原生 Windows（%USERPROFILE%\\.ssh\\config — 重要：Windows 严禁写 ControlMaster / ControlPath / ControlPersist，Win32-OpenSSH 不支持会导致连不上或卡死）：",
+      ...winCfg,
+      `   - 首次连通测试：ssh ${sshInfo.alias} "echo ok"（看到 ok 即连通）`,
+      `   - 若服务器续租/重启换了容器报 REMOTE HOST IDENTIFICATION HAS CHANGED，清理旧 HostKey 后重试（跨平台通用）：`,
+      `     ssh-keygen -R "${sshInfo.hostKeySpec}"`,
+    );
+  }
+
+  const aiPrompt = aiOnboardPrompt(urls.primary, urls.lanUrl ? "lan" : "public", {
+    kind: "setup",
+    lanUrl: urls.lanUrl,
+    publicUrl: urls.pubUrl,
+    hasCa: urls.hasCa,
+    pools: sum.pools,
+    hosts: sum.hosts,
+    rootPrefixes: sum.rootPrefixes,
+    sshAlias: sshInfo?.alias || "",
+  });
+  lines.push(
     "3. 交给 AI：",
     ...ONBOARD.ai.map(x => `   - ${x}。`),
+    "   登录后也可直接把下面这段现成提示词粘贴给 AI 助手直接开工：",
+    "   ---",
+    ...aiPrompt.split("\n").map(l => (l ? `   ${l}` : "")),
+    "   ---",
     ONBOARD.never,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
-// 只显示这一次的令牌原文、设置码：复制、知道了
+function setupGuideSshSelect(name, list, selectedId, where = "sec") {
+  if (!list.length) return "";
+  const idAttr = `gssh-${where}-${name.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const opts = [
+    ...list.map(c => `<option value="${esc(c.id)}"${c.id === selectedId ? " selected" : ""}>${esc(c.label)}（${esc(c.ssh)}:${c.port} · ${esc(c.tag)}）</option>`),
+    `<option value=""${!selectedId ? " selected" : ""}>不附 SSH 入口（仅自有电脑 / 外部机 / 已有 SSH）</option>`,
+  ].join("");
+  return `<div class="guide-ssh-row"><label class="sm mut guide-ssh-lbl" for="${esc(idAttr)}">SSH 入口</label>`
+    + `<select id="${esc(idAttr)}" class="ain sm-sel guide-ssh-sel" data-guide-ssh="${esc(name)}" aria-label="接入指引 SSH 入口">${opts}</select></div>`;
+}
+// 只显示这一次的令牌原文、设置码：复制、知道了；设置码面板同时提供轻量 SSH 入口切换与「复制接入指引」（#822）
 function accShow(k, where, name) {
   const S = ACC.show;
   if (S?.k !== k || (where && S.where !== where) || (name && S.name !== name)) return "";
   const tok = k === "tok";
+  let guideBtn = "", sshRow = "";
+  if (!tok) {
+    const L = ACC.users;
+    const u = L?.users?.find(x => x.name === S.name) || {name: S.name, fleet_person: S.subject || null};
+    const {list, selectedId, selected} = guideSelectedSsh(S.name, u, L);
+    const guide = setupGuideText(S.name, undefined, {user: u, listing: L, sshHost: selected, board: L?.board});
+    guideBtn = `<button class="btn mini-btn" data-copy="${esc(guide)}">复制接入指引</button>`;
+    sshRow = setupGuideSshSelect(S.name, list, selectedId, `show-${where || S.where || "code"}`);
+  }
   return `<div class="secret" role="status"><div class="row wrap"><b>${tok ? `令牌「${esc(S.name)}」` : `${esc(S.name)} 的设置码`}</b><span class="sp"></span>
-      <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${tok ? "" : `<button class="btn mini-btn" data-copy="${esc(setupGuideText(S.name))}">复制接入指引</button>`}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
-    <code class="v">${esc(S.v)}</code>
+      <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
+    <code class="v">${esc(S.v)}</code>${sshRow}
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，接入指引里写了怎么登录、还要什么、怎么交给 AI。另外记得给这人开通能用的服务器或共有算力池，并把这人的 SSH 公钥加到上传代码用的服务器上。`}</div></div>`;
+      : `24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人（接入指引不含设置码与私钥）。如给实验室服务器，记得把这人的 SSH 公钥加到目标机，或私下另发私钥。`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
@@ -796,12 +1070,20 @@ const AI_HOST_SCENES = {
 };
 const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
 
-// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）与登记新项目（project）；
+// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）与登记新项目（project）；
 // 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
 function aiOnboardPrompt(base, entry, opts = {}) {
   const b = String(base || "").trim().replace(/\/+$/, "");
-  const urlPart = b ? `（看板地址：${b}）` : "";
-  const caPart = entry === "public" ? "" : "；内网自签 HTTPS 时按需配置本地 CA 公钥证书";
+  const lanUrl = String(opts?.lanUrl || "").trim().replace(/\/+$/, "");
+  const pubUrl = String(opts?.publicUrl || "").trim().replace(/\/+$/, "");
+  const hasDual = !!(lanUrl && pubUrl && lanUrl !== pubUrl);
+  const urlPart = hasDual
+    ? `（看板内网：${lanUrl}；公网：${pubUrl}）`
+    : (b ? `（看板地址：${b}）` : "");
+  const hasCa = opts?.hasCa != null ? !!opts.hasCa : (entry !== "public");
+  const caPart = hasCa ? "；内网自签 HTTPS 时按需配置本地 CA 公钥证书" : "";
+  const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
+    ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
   const kind = opts?.kind || "setup";
 
   if (kind === "project") {
@@ -833,12 +1115,24 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     ].join("\n");
   }
 
+  const extraBits = [];
+  const pools = Array.isArray(opts?.pools) ? opts.pools.filter(Boolean) : [];
+  const hosts = Array.isArray(opts?.hosts) ? opts.hosts.filter(Boolean) : [];
+  const rps = Array.isArray(opts?.rootPrefixes) ? opts.rootPrefixes.filter(x => x?.prefix) : [];
+  if (pools.length) extraBits.push(`已开通共有算力池：${pools.join("、")}`);
+  if (hosts.length) extraBits.push(`已分配主机：${hosts.join("、")}`);
+  if (rps.length) extraBits.push(`目录围栏：${rps.map(r => `${r.label || r.target} 限 ${r.prefix}${r.require_child ? "/<项目>/" : "/"}`).join("；")}`);
+  const sshAlias = String(opts?.sshAlias || "").trim();
+  const sshNote = sshAlias
+    ? `上传代码可用我本机已配好的 SSH 别名 \`${sshAlias}\`（私钥留在本机，绝不发给你）。`
+    : "需要上传代码用的 SSH 地址时问我（我只给地址，私钥留在本机）。";
+  const scopeNote = extraBits.length ? `（${extraBits.join("；")}）` : "";
   return [
     `请帮我在这台电脑上安装 labmon，并用它接入当前项目${urlPart}：`,
     "",
-    "1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
+    "1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + caBrowserExtra + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
     "2. 停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何私钥，我也不会发给你。",
-    "3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；需要上传代码用的 SSH 地址时问我（我只给地址，私钥留在本机）。",
+    `3. 接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}`,
     "4. 以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。",
   ].join("\n");
 }
@@ -2049,7 +2343,15 @@ function accountSections(u, L) {
   const items = xs => xs.length ? `<div class="ulist">${xs.map(x => accItem(x, L.scope_info, u.name)).join("")}</div>` : '<div class="empty">没有。</div>';
   const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
+  const {list: sshList, selectedId: sshSelId, selected: sshSel} = guideSelectedSsh(u.name, u, L);
+  const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, sshHost: sshSel, board: L?.board});
+  const guideSshHtml = setupGuideSshSelect(u.name, sshList, sshSelId);
+  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">自动附看板双入口（直达设口令并预填登录名）、该成员已开通算力与目录围栏，以及所选 SSH 入口跨平台私钥配置步骤和现成 AI 提示词；<b>不含一次性设置码与私钥</b>，可随时重复制发给成员。</p>
+    ${guideSshHtml}
+    <div class="row wrap" style="margin-top:8px"><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button>${!sshList.length ? '<span class="sm mut">当前无活跃实验室 SSH 主机，默认不附 SSH 入口。</span>' : ""}</div>
+    <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`);
   return `${dSec("访问权限", access + created)}
+    ${guideSec}
     ${dSec("登录的浏览器", items(u.sessions), `<span class="sm mut">${u.sessions.length} 个</span>`)}
     ${dSec("令牌", items(u.tokens), `<span class="sm mut">${u.tokens.length} 个</span>`)}
     ${dSec("账号操作", `<div class="row wrap">${reset}${rv}${rm}</div>${accShow("code", "list", u.name)}${accLine("list")}`)}`;

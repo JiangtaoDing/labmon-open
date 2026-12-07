@@ -886,6 +886,25 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
     return {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
 
 
+def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
+    """看板内网/公网双入口根地址与 CA 状态（唯一实现，#822）：
+    供 GET /api/me、GET /api/users 与离线安装脚本（_client_dist）共用，只含公开入口地址与布尔标志，绝不含凭据或私钥路径。"""
+    conf = conf or {}
+    lan_hosts = conf.get("lan_hosts") or []
+    pub_hosts = conf.get("public_hosts") or []
+    lan_url = None
+    if lan_hosts:
+        cand = f"{'https' if lan_secure else 'http'}://{lan_hosts[0]}"
+        if DI.parse_base(cand):
+            lan_url = cand.rstrip("/")
+    pub_url = None
+    if pub_hosts:
+        cand = f"https://{pub_hosts[0]}"
+        if DI.parse_base(cand):
+            pub_url = cand.rstrip("/")
+    return {"lan": lan_url, "public": pub_url, "has_ca": bool(conf.get("ca_cert"))}
+
+
 class Server(ThreadingHTTPServer):
     """内网入口（#160）：持有项目、采集线程与组内服务器这些状态（board 是自己），平台操作由账号和入口许可控制。
     conf：主机清单的 [server]（config.server，#165）：配了证书就只说 HTTPS（tls_wrap），lan_hosts 是另认的 Host；绑哪由调用方按 lan_bind 给 addr。"""
@@ -1880,9 +1899,11 @@ class Handler(BaseHTTPRequestHandler):
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
         try:
-            out["has_ca"] = bool(server_conf().get("ca_cert"))    # 是否配置了内网自签 CA 公钥（#477，不含路径）
+            b_urls = board_urls(server_conf(), lan_secure=self.board.secure)
         except ConfigError:
-            out["has_ca"] = False
+            b_urls = {"lan": None, "public": None, "has_ca": False}
+        out["has_ca"] = b_urls["has_ca"]                          # 是否配置了内网自签 CA 公钥（#477，不含路径）
+        out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"]}   # 内网/公网双入口根地址（#822，不含凭据）
         return out
 
     def _me_packed(self, who: U.Ident) -> tuple[str, tuple]:
@@ -1984,6 +2005,10 @@ class Handler(BaseHTTPRequestHandler):
             for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
                 self._client_tokens(u["tokens"])
                 u["push"] = S.push_view(u["name"], include_quota=False).get("set", False)
+            try:
+                got["board"] = board_urls(server_conf(), lan_secure=self.board.secure)
+            except ConfigError:
+                got["board"] = {"lan": None, "public": None, "has_ca": False}
             return self._json(200, got)
         if path == "/api/pools/options":
             try:
@@ -3077,16 +3102,8 @@ class Handler(BaseHTTPRequestHandler):
             if not m or m[0] != scheme or not host_ok(m[1], 443 if scheme == "https" else 80, self.server.hosts):
                 return self._json(400, {"error": "base 要是这个看板的根地址（http(s)://主机[:端口]/前缀/，主机在这个入口认的 Host 里）"})
             conf = server_conf()
-            peer_base = None
-            if self.entry == "lan" and conf["public_hosts"]:
-                cand = f"https://{conf['public_hosts'][0]}"
-                if DI.parse_base(cand):
-                    peer_base = cand
-            elif self.entry == "public" and conf["lan_hosts"]:
-                lan_scheme = "https" if self.board.secure else "http"
-                cand = f"{lan_scheme}://{conf['lan_hosts'][0]}"
-                if DI.parse_base(cand):
-                    peer_base = cand
+            b_urls = board_urls(conf, lan_secure=self.board.secure)
+            peer_base = b_urls["public"] if self.entry == "lan" else b_urls["lan"]
             need_ca = (self.entry == "lan" and scheme == "https") or (
                 self.entry == "public" and bool(peer_base) and peer_base.startswith("https://")
             )

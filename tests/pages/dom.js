@@ -58,9 +58,11 @@ const ADMIN_ME = {name: "boss", fleet_person: "ME", role: "admin", role_name: "�
 // fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
 // path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
 function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = ""} = {}) {
+  const qs = search && !search.startsWith("?") ? "?" + search : (search || "");
   const ctx = {
     document: mkDoc(), console, Date, URLSearchParams, URL, CSS: {escape: s => s}, structuredClone,
-    location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search, href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + search + hash,
+    location: {protocol, hash, pathname: protocol === "file:" ? "/x/index.html" : path, search: qs,
+               href: (protocol === "file:" ? "file:///x/index.html" : "http://127.0.0.1:8765" + path) + qs + hash,
                reload() {}, replace(u) { this.href = u; }},
     history: {state: null, replaceState(state, _, href) {
       if (typeof href !== "string") return;

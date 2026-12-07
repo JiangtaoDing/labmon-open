@@ -6777,3 +6777,100 @@ class UiVersionHeader559Test(unittest.TestCase):
                     self.assertNotIn("pool_holds", st)
                 # 绝不原地修改共享 snap
                 self.assertIn("pool_holds", snap["hosts"][0]["status"])
+
+    def test_onboard_guide_dual_urls_and_users_summary(self):
+        """#822 真实上游集成断言：serve.board_urls、/api/me 双入口防串缓存（双序）及 /api/users 的 board/pools/ssh_hosts/root_prefixes。"""
+        from labmon import fleetboot as FB
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "LABMON_STATE": td + "/state",
+            "LABMON_HOSTS": td + "/hosts.toml",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            d = Path(td)
+            ca_path = d / "ca.crt"
+            ca_path.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            (d / "hosts.toml").write_text(
+                '[server]\n'
+                'lan_hosts = ["192.0.2.10:8443"]\n'
+                'public_hosts = ["board.example"]\n'
+                f'ca_cert = "{ca_path.as_posix()}"\n\n'
+                '[[hosts]]\nid = "srv-p1"\nlabel = "池机 1"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\n\n'
+                '[[hosts]]\nid = "srv-pub"\nlabel = "公用独立机"\nssh = "ubuntu@192.0.2.20"\nport = 22\nstandalone = true\ndata_root = "/opt/work"\nusers = ["amy"]\nuser_root_prefix = "/opt/work/u/{user_lower}"\n\n'
+                '[[hosts]]\nid = "srv-priv"\nlabel = "他人私有机"\nssh = "alice@192.0.2.30"\nport = 22\nstandalone = true\nowner = "amy"\n\n'
+                '[[hosts]]\nid = "srv-agent"\nlabel = "出站机"\ntransport = "agent"\nstandalone = true\n\n'
+                '[[hosts]]\nid = "srv-ret"\nlabel = "已归还"\nssh = "root@192.0.2.40"\nport = 22\nworker_home = "/data/share/labmon"\nreturned = 1700000000\n\n'
+                '[[hosts]]\nid = "srv-borrow"\nlabel = "借用机"\nssh = "root@192.0.2.41"\nport = 15159\nworker_home = "/data/share/labmon"\n[hosts.borrow]\nholder = "OWNER"\nsince = 1700000000\nuntil = 1700086400\n\n'
+                '[[hosts]]\nid = "srv-local"\nlabel = "看板本机"\nssh = ""\n\n'
+                '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n',
+                encoding="utf-8",
+            )
+            # 1. serve.board_urls 单元测试（HTTP / HTTPS / 空配置）
+            u_http = S.board_urls({"lan_hosts": ["192.0.2.10:8765"], "public_hosts": ["board.example"], "ca_cert": str(ca_path)}, lan_secure=False)
+            self.assertEqual(u_http, {"lan": "http://192.0.2.10:8765", "public": "https://board.example", "has_ca": True})
+            u_https = S.board_urls({"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"], "ca_cert": None}, lan_secure=True)
+            self.assertEqual(u_https, {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": False})
+            self.assertEqual(S.board_urls({}), {"lan": None, "public": None, "has_ca": False})
+
+            FB.set_person("BOSS", create=True, roster_only=True)
+            U.add("boss", "admin", "test", person="BOSS")
+            boss_sid, _ = U.setup("boss", U.reset("boss", "test", self_ok=True), "boss-secret-pw", "lan")
+            FB.set_person("AMY", create=True, roster_only=True)
+            U.add("amy", "user", "test", person="AMY")
+            amy_sid, _ = U.setup("amy", U.reset("amy", "test"), "amy-secret-pw", "lan")
+
+            srv = Server(("127.0.0.1", 0), [], conf={"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"]})
+            pub = Listener(("127.0.0.1", 0), srv, ["board.example"])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=pub.serve_forever, daemon=True).start()
+            lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
+            pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
+            try:
+                # 2. /api/me 双序集成断言（先管理员后普通用户 + 先普通用户后管理员），含 board_urls 与 has_ca，零串缓存
+                for first_sid, second_sid in ((boss_sid, amy_sid), (amy_sid, boss_sid)):
+                    s1, _, b1 = self._req(lan_base, "/api/me", cookie=first_sid)
+                    s2, _, b2 = self._req(lan_base, "/api/me", cookie=second_sid)
+                    self.assertEqual((s1, s2), (200, 200))
+                    m1, m2 = json.loads(b1), json.loads(b2)
+                    by_name = {m1["name"]: m1, m2["name"]: m2}
+                    self.assertTrue(by_name["boss"]["admin"])
+                    self.assertFalse(by_name["amy"]["admin"])
+                    for m in (m1, m2):
+                        self.assertEqual(m["board_urls"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example"})
+                        self.assertTrue(m["has_ca"])
+                        self.assertNotIn(str(ca_path), json.dumps(m))
+
+                # 3. GET /api/users（管理员内网）：透出 board、pools（仅活跃机）、ssh_hosts（排除私有机/Agent/归还/本机）与展开后的 root_prefixes
+                st_u, _, bd_u = self._req(lan_base, "/api/users", cookie=boss_sid)
+                self.assertEqual(st_u, 200)
+                data = json.loads(bd_u)
+                self.assertEqual(data["board"], {"lan": "http://192.0.2.10:8443", "public": "https://board.example", "has_ca": True})
+                self.assertEqual(data["pools"]["gpu"]["hosts"], ["srv-p1"])
+                self.assertEqual(data["pools"]["gpu"]["host_id"], "pool:gpu")
+                ssh_ids = [h["id"] for h in data["ssh_hosts"]]
+                self.assertEqual(ssh_ids, ["srv-p1", "srv-pub"])
+                self.assertNotIn("srv-priv", ssh_ids, "他人个人私有机绝不可出现在公共 ssh_hosts 候选里")
+                self.assertNotIn("srv-agent", ssh_ids, "出站 Agent 主机不可出现在 ssh_hosts")
+                self.assertNotIn("srv-ret", ssh_ids, "已归还主机不可出现在 ssh_hosts")
+                self.assertNotIn("srv-borrow", ssh_ids, "借用中主机不可出现在 ssh_hosts")
+                self.assertNotIn("srv-local", ssh_ids, "无 ssh 地址的本机不可出现在 ssh_hosts")
+                p1_row = next(h for h in data["ssh_hosts"] if h["id"] == "srv-p1")
+                self.assertEqual((p1_row["ssh"], p1_row["port"], p1_row["pool"], p1_row["shared"]), ("root@192.0.2.11", 15155, "gpu", True))
+                amy_row = next(u for u in data["users"] if u["name"] == "amy")
+                boss_row = next(u for u in data["users"] if u["name"] == "boss")
+                self.assertEqual(boss_row["root_prefixes"], [])
+                self.assertEqual(
+                    [(r["target"], r["prefix"]) for r in amy_row["root_prefixes"]],
+                    [("pool:gpu", "/data/share/amy"), ("srv-pub", "/opt/work/u/amy")],
+                )
+
+                # 4. 权限边界：普通用户 403，公网管理员 404
+                st_forb, _, _ = self._req(lan_base, "/api/users", cookie=amy_sid)
+                self.assertEqual(st_forb, 403)
+                st_pub, _, _ = self._req(pub_base, "/api/users", cookie=boss_sid)
+                self.assertEqual(st_pub, 404)
+            finally:
+                pub.shutdown()
+                pub.server_close()
+                srv.shutdown()
+                srv.server_close()

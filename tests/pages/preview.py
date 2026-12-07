@@ -130,8 +130,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         from labmon import config as CF, fleet as F, users as U
         ident, entry = who
         from unittest.mock import patch
-        hosts = [{"id": "srv-a", "label": "主机 A", "users": ["amy"]}, {"id": "srv-b", "label": "主机 B"},
-                 {"id": "srv-old2", "label": "旧主机", "returned": True}]
+        hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
+                 {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"},
+                 {"id": "srv-old2", "label": "旧主机", "ssh": "root@192.0.2.3", "port": 15157, "returned": True}]
         snap_pools = (snap.get("pool") or {}).get("pools") or []
         pm_mock = {
             p["id"]: {
@@ -149,6 +150,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             acc = U.access(ident, snap) if ident.role != "admin" else None
             snap, me = U.view(ident, snap, acc), U.me(ident, entry)
             listing = U.listing(directory=True) if ident.role == "admin" else None
+            if listing is not None:
+                listing["board"] = {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": True}
         from labmon import push as P
         cats = P.event_cats(admin=ident.role == "admin")
         if ident.name == "amy":

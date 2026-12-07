@@ -1475,4 +1475,157 @@ module.exports = function register(ctx) {
     ok(!hRo.includes("+ 新项目") && !sdRo.includes("#/project/new"), "只读普通用户不应显示「+ 新项目」按钮");
     ok(!hRo.includes("接入主机") && !sdRo.includes("#/ext/new"), "只读普通用户不应显示「接入主机」按钮");
   });
+
+  t("auth", "接入指引全面升级：双入口 URL、直达 /login?setup&name=、login.html 改登录名、SSH 自动预选与跨平台配置、常驻入口（#822）", () => {
+    // 1. login.html：?setup&name=amy 自动切设口令并预填登录名、表单标签与空校验改「登录名」
+    const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "", pw_min: 8, lock_min: 15, fails: 5},
+      {filename: "login.js", path: "/login", search: "?setup&name=amy", hash: ""});
+    const lh = el(L, "app").innerHTML; clean(lh, "#822 login.html ?setup&name=");
+    has(lh, ">登录名</label>", "login.html 表单标签应改为「登录名」");
+    ok(!lh.includes(">名字</label>"), "login.html 不应残留旧标签「名字」");
+    has(lh, 'aria-selected="true" data-mode="setup"', "?setup 应默认切到「用设置码设口令」");
+    ok(el(L, "name").value === "amy", "?name=amy 应自动预填到 #name，实际：" + el(L, "name").value);
+    el(L, "name").value = "";
+    fire(L, "submit", {closest: () => null});
+    ok(el(L, "msg").textContent === "要填登录名", "空提交应提示「要填登录名」，实际：" + el(L, "msg").textContent);
+
+    // 2. setupGuideText：双入口 URL、直达 /login?setup&name=、分配池/目录围栏、跨平台私钥设权、Windows 禁写 ControlMaster、清 HostKey 与现成 AI 提示词
+    const snap = JSON.parse(JSON.stringify(OVUP));
+    snap.hosts = [
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-p1", label: "池机 1", pool_id: "gpu", worker_up: true, error: null},
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-pub", label: "公用机", worker_up: true, error: null},
+    ];
+    snap.fleet = {...(snap.fleet || {}), mine: [], servers: []};
+    const L822 = {
+      ...USERS,
+      board: {lan: "https://192.0.2.10:8443", public: "https://board.example", has_ca: true},
+      pools: {gpu: {id: "gpu", host_id: "pool:gpu", label: "GPU 池", hosts: ["srv-p1"]}},
+      ssh_hosts: [
+        {id: "srv-pub", label: "公用机", ssh: "ubuntu@192.0.2.20", port: 22, pool: null, member_owner: null, shared: true},
+        {id: "srv-p1", label: "池机 1", ssh: "root@192.0.2.11", port: 15155, pool: "gpu", member_owner: null, shared: true},
+      ],
+      users: USERS.users.map(u => u.name === "amy" ? {
+        ...u,
+        hosts: ["srv-pub"],
+        member_hosts: [],
+        pools: ["gpu"],
+        root_prefixes: [{target: "pool:gpu", label: "GPU 池", prefix: "/data/share/amy", require_child: false}],
+      } : u),
+    };
+    const A = accCtx(snap, ADMIN_ME, "#/people/OWNER/account");
+    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(L822)};`);
+
+    // 成员抽屉常驻「接入指引」区：自动从所属共有池预选 srv-p1（即使 ssh_hosts 里 srv-pub 在前），不含一次性设置码
+    const drwHtml = page(A, "#/people/OWNER/account"); clean(drwHtml, "#822 成员抽屉常驻接入指引");
+    has(drwHtml, "<b>接入指引</b>");
+    has(drwHtml, 'data-guide-ssh="amy"');
+    has(drwHtml, '<option value="srv-p1" selected>');
+    has(drwHtml, "不附 SSH 入口");
+    has(drwHtml, "预览接入指引全文（不含设置码与私钥）");
+    has(drwHtml, "复制接入指引");
+    ok(!drwHtml.includes("SECRET-CODE-822"), "未生成设置码时常驻接入指引绝不应含任何设置码");
+
+    const amyU = L822.users.find(x => x.name === "amy");
+    const picked = run(A, `guideSelectedSsh("amy", ${JSON.stringify(amyU)}, ACC.users)`);
+    ok(picked.selectedId === "srv-p1", "应优先从所属共有池自动预选 srv-p1，实际：" + picked.selectedId);
+
+    const fullGuide = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyU)}, listing: ACC.users, sshHost: ${JSON.stringify(picked.selected)}, board: ACC.users.board})`);
+    for (const kw of [
+      "https://192.0.2.10:8443/login?setup&name=amy",
+      "https://board.example/login?setup&name=amy",
+      "自签 HTTPS 安全警告",
+      "GPU 池（pool:gpu）",
+      "srv-pub",
+      "/data/share/amy/",
+      "私钥由管理员私下另发",
+      "chmod 600 ~/.ssh/lab_srv-p1",
+      'icacls "$env:USERPROFILE\\.ssh\\lab_srv-p1" /inheritance:r /grant:r "$($env:USERNAME):(R)"',
+      "Host srv-p1",
+      "HostName 192.0.2.11",
+      "Port 15155",
+      "User root",
+      "ControlMaster auto",
+      "ControlPersist 15m",
+      "Windows 严禁写 ControlMaster",
+      'ssh srv-p1 "echo ok"',
+      'ssh-keygen -R "[192.0.2.11]:15155"',
+      "请帮我在这台电脑上安装 labmon",
+      "不发给 AI",
+    ]) {
+      ok(fullGuide.includes(kw), "#822 接入指引缺少关键内容：" + kw);
+    }
+    // 严守 Windows SSH config 块内不含 ControlMaster 实际配置行、不含私钥或设置码、不含内部词
+    const winSection = fullGuide.split("原生 Windows（%USERPROFILE%")[1].split("首次连通测试")[0];
+    const winConfigLines = winSection.split("\n").slice(1).join("\n");
+    ok(!winConfigLines.includes("ControlMaster"), "Windows SSH config 片段内严禁出现 ControlMaster 配置行");
+    for (const forbidden of ["BEGIN PRIVATE KEY", "Bearer ", "入口机", "共享盘", "SECRET-CODE-822"]) {
+      ok(!fullGuide.includes(forbidden), "#822 接入指引不应包含敏感或内部字样：" + forbidden);
+    }
+
+    // 3. 22 端口主机清 HostKey 不加方括号，且通过 change 事件在下拉切换时同步更新常驻区与设置码面板
+    run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-822"}');
+    const withCode = page(A, "#/people/OWNER/account"); clean(withCode, "#822 设置码面板 + 常驻区并存");
+    has(withCode, "SECRET-CODE-822");
+    ok((withCode.match(/data-guide-ssh="amy"/g) || []).length === 2, "设置码面板与常驻区应共用同一 SSH 入口状态");
+    // 常驻区的预览全文中绝不含设置码原文
+    const previewHtml = withCode.split('class="dfold guide-preview"')[1].split("</details>")[0];
+    ok(!previewHtml.includes("SECRET-CODE-822"), "成员抽屉常驻接入指引绝不可包含一次性设置码原文");
+
+    fire(A, "change", {dataset: {guideSsh: "amy"}, value: "srv-pub"});
+    const afterSwitch = el(A, "drwp").innerHTML;
+    has(afterSwitch, '<option value="srv-pub" selected>');
+    has(afterSwitch, 'ssh-keygen -R &quot;192.0.2.20&quot;', "22 端口主机清 HostKey 不应带方括号");
+
+    // 切为「不附 SSH 入口」：保留 ONBOARD.ssh，不生成私钥权限与 ~/.ssh/config 片段
+    fire(A, "change", {dataset: {guideSsh: "amy"}, value: ""});
+    const noSshGuide = run(A, `setupGuideText("amy", undefined, {user: ${JSON.stringify(amyU)}, listing: ACC.users, sshHost: null, board: ACC.users.board})`);
+    has(noSshGuide, run(A, "ONBOARD.ssh"));
+    ok(!noSshGuide.includes("chmod 600") && !noSshGuide.includes("icacls"), "选「不附 SSH 入口」时不应输出 SSH 私钥配置步骤");
+
+    // 4. 无任何活跃实验室 SSH 主机时默认不附 SSH 入口且不渲染空下拉；
+    //    即使 D.fleet 中存在借用中（含 borrow.returned）、已归还（L.hosts/D.hosts returned）或他人持有的组内服务器，也不得回填为候选（#822 Codex P2）
+    const fleetEdgeSnap = {
+      ...snap,
+      hosts: [
+        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-ret-mine", returned: 1700000000},
+        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-borrow", borrow: {holder: "OWNER", by: "ME"}},
+      ],
+      fleet: {
+        mine: [
+          {id: "srv-ret-mine", label: "已归还自用机", ssh: "root@192.0.2.50", port: 15150, holder: "ME", state: "job"},
+        ],
+        servers: [
+          {id: "srv-borrow", label: "借用中机", ssh: "root@192.0.2.51", port: 15151, holder: "OWNER", state: "job", borrow: {by: "ME", returned: null}},
+          {id: "srv-borrow-ret", label: "借后归还机", ssh: "root@192.0.2.52", port: 15152, holder: "OWNER", state: "job", borrow: {by: "ME", returned: 1700000000}},
+          {id: "srv-other-person", label: "他人组内机", ssh: "root@192.0.2.53", port: 15153, holder: "PERSON3", state: "idle"},
+        ],
+      },
+    };
+    const A0 = accCtx(fleetEdgeSnap, ADMIN_ME, "#/people/OWNER/account");
+    run(A0, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: [], hosts: [{id: "srv-ret-mine", label: "已归还自用机", returned: true}]})};`);
+    const h0 = page(A0, "#/people/OWNER/account"); clean(h0, "#822 排除借用/归还/他人组内机后默认不附");
+    ok(!h0.includes('data-guide-ssh="amy"'), "借用中、已归还与他人组内服务器绝不可回填进 SSH 下拉");
+    has(h0, "当前无活跃实验室 SSH 主机，默认不附 SSH 入口。");
+    has(h0, "复制接入指引");
+    // 目标成员本人持有且未借用/未归还的活跃组内服务器可正常作为候选回填
+    const ownFleetSnap = {
+      ...fleetEdgeSnap,
+      fleet: {
+        ...fleetEdgeSnap.fleet,
+        servers: [
+          ...fleetEdgeSnap.fleet.servers,
+          {id: "srv-amy-own", label: "OWNER 自有机", ssh: "root@192.0.2.54", port: 15154, holder: "OWNER", state: "idle", borrow: null},
+        ],
+      },
+    };
+    const AOwn = accCtx(ownFleetSnap, ADMIN_ME, "#/people/OWNER/account");
+    run(AOwn, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: []})};`);
+    const pickedOwn = run(AOwn, `guideSelectedSsh("amy", ${JSON.stringify(amyU)}, ACC.users)`);
+    ok(pickedOwn.list.map(x => x.id).join(",") === "srv-amy-own" && pickedOwn.selectedId === "srv-amy-own",
+      "仅本人未借用/未归还的组内机可回填，实际：" + JSON.stringify(pickedOwn.list.map(x => x.id)));
+
+    // 5. 离开人员页后 ACC.guideHost 被清空
+    page(A, "#/");
+    ok(run(A, "Object.keys(ACC.guideHost).length === 0"), "离开人员页应清空 ACC.guideHost");
+  });
 };
