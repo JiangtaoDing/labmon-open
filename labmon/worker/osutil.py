@@ -454,25 +454,30 @@ class WinJob:
                 pass
 
 
-def _is_pid_zombie(pid):
-    """POSIX 下检测存活 PID 是否已进入僵尸/终结态（Z/X）；Windows 无僵尸态直接返回 False。"""
+def is_dead_proc_stat(stat):
+    """判断 POSIX 进程状态字符串是否已进入僵尸/终结态（Z/X，唯一实现，供 is_pid_zombie 与 common.cmdline 共用）。"""
+    s = (stat or "").strip()
+    return bool(s) and s[0].upper() in ("Z", "X")
+
+
+def is_pid_zombie(pid):
+    """POSIX 下检测 PID 是否已进入僵尸/终结态（Z/X）或 /proc/<pid> 已消失（唯一实现）；Windows 直接返回 False。"""
     if is_windows() or not isinstance(pid, int) or pid <= 0:
         return False
-    stat_path = "/proc/%d/stat" % pid
-    try:
-        with open(stat_path, encoding="utf-8", errors="replace") as f:
-            raw = f.read()
-        rp = raw.rfind(")")
-        if rp != -1:
-            rest = raw[rp + 1:].lstrip()
-            return bool(rest) and rest[0] in ("Z", "X")
-        return False
-    except FileNotFoundError:
-        if os.path.isdir("/proc"):
+    if os.path.isdir("/proc"):
+        stat_path = "/proc/%d/stat" % pid
+        try:
+            with open(stat_path, encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            rp = raw.rfind(")")
+            if rp != -1:
+                return is_dead_proc_stat(raw[rp + 1:].lstrip())
+            return False
+        except FileNotFoundError:
             # /proc 挂载但该 PID 目录已消失，进程已彻底结束
             return True
-    except OSError:
-        pass
+        except OSError:
+            return False
     try:
         r = subprocess.run(
             ["ps", "-o", "stat=", "-p", str(pid)],
@@ -480,24 +485,24 @@ def _is_pid_zombie(pid):
         )
         if r.returncode == 0:
             st = (r.stdout or "").strip()
-            return bool(st) and st[0].upper() == "Z"
+            return (not st) or is_dead_proc_stat(st)
     except (OSError, subprocess.SubprocessError):
         pass
     return False
 
 
 def is_pid_alive(pid, *, treat_zombie_dead=False):
-    """检查单个 PID 是否存活（跨平台唯一实现）。treat_zombie_dead=True 时将 POSIX 僵尸进程视为已退出。"""
+    """检查单个 PID 是否存活（跨平台唯一实现）。treat_zombie_dead=True 时将 POSIX 僵尸/终结态进程视为已退出。"""
     if not isinstance(pid, int) or pid <= 0:
         return False
     if not is_windows():
         try:
             os.kill(pid, 0)
-            if treat_zombie_dead and _is_pid_zombie(pid):
+            if treat_zombie_dead and is_pid_zombie(pid):
                 return False
             return True
         except PermissionError:
-            if treat_zombie_dead and _is_pid_zombie(pid):
+            if treat_zombie_dead and is_pid_zombie(pid):
                 return False
             return True
         except OSError:
@@ -766,7 +771,7 @@ def parent_guard_reason(guard, now=None, alive_fn=None):
     if deadline is not None:
         cur = time.monotonic() if now is None else float(now)
         if cur >= deadline:
-            return "超过测试最长存活上限（LABMON_MAX_LIFE_S=%.1fs）" % guard["max_life_s"]
+            return "超过测试最长存活上限（LABMON_MAX_LIFE_S=%gs）" % guard["max_life_s"]
     return None
 
 

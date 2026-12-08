@@ -75,21 +75,60 @@ class ParentGuardUnitTest(unittest.TestCase):
         """POSIX 上处于 Z/X 状态的 zombie 父进程即使 os.kill(pid, 0) 成功，也必须被守卫判定为已退出。"""
         with mock.patch.object(WOS, "is_windows", return_value=False), \
              mock.patch.object(WOS.os, "kill", return_value=None), \
-             mock.patch.object(WOS, "_is_pid_zombie", return_value=True):
+             mock.patch.object(WOS, "is_pid_zombie", return_value=True):
             self.assertTrue(WOS.is_pid_alive(77777))
             self.assertFalse(WOS.is_pid_alive(77777, treat_zombie_dead=True))
             g = WOS.parent_guard_from_env({"LABMON_PARENT_PID": "77777"}, now=10.0)
             why = WOS.parent_guard_reason(g, now=10.0)
             self.assertIn("77777", why or "")
 
-        # 覆盖 /proc/<pid>/stat 解析（含进程名带空格与右括号的边界）
+        # 覆盖 /proc/<pid>/stat 解析（含进程名带空格与右括号，及 Z/X/S 态）
         stat_z = "77777 (my ) proc) Z 1 77777 77777 0 -1 4194304\n"
+        stat_x = "77777 (my ) proc) X 1 77777 77777 0 -1 4194304\n"
         stat_s = "77777 (my ) proc) S 1 77777 77777 0 -1 4194304\n"
-        with mock.patch.object(WOS, "is_windows", return_value=False):
+        with mock.patch.object(WOS, "is_windows", return_value=False), \
+             mock.patch.object(WOS.os.path, "isdir", return_value=True):
             with mock.patch("builtins.open", mock.mock_open(read_data=stat_z)):
-                self.assertTrue(WOS._is_pid_zombie(77777))
+                self.assertTrue(WOS.is_pid_zombie(77777))
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat_x)):
+                self.assertTrue(WOS.is_pid_zombie(77777))
             with mock.patch("builtins.open", mock.mock_open(read_data=stat_s)):
-                self.assertFalse(WOS._is_pid_zombie(77777))
+                self.assertFalse(WOS.is_pid_zombie(77777))
+
+    def test_common_cmdline_shares_osutil_zombie_and_dead_stat_semantics(self):
+        """唯一实现回归：common.cmdline 与 osutil.is_pid_zombie / is_dead_proc_stat 严格同源（含 Z/X 态与无 /proc 回退）。"""
+        from labmon import worker as WK
+        from labmon.worker import common as WC
+
+        self.assertIs(WK.is_pid_zombie, WOS.is_pid_zombie)
+        self.assertIs(WK.is_dead_proc_stat, WOS.is_dead_proc_stat)
+        self.assertTrue(WOS.is_dead_proc_stat("Z+"))
+        self.assertTrue(WOS.is_dead_proc_stat("X"))
+        self.assertFalse(WOS.is_dead_proc_stat("S+"))
+
+        # Linux /proc 路径：X 态（终结态）与 Z 态均应使 common.cmdline 返回 None
+        stat_x = "88888 (worker) X 1 88888 88888 0 -1 4194304\n"
+        with mock.patch.object(WOS, "is_windows", return_value=False), \
+             mock.patch.object(WC.os.path, "isdir", return_value=True), \
+             mock.patch.object(WOS.os.path, "isdir", return_value=True), \
+             mock.patch("builtins.open", mock.mock_open(read_data=stat_x)):
+            self.assertIsNone(WC.cmdline(88888))
+
+        # 无 /proc（macOS/BSD）路径：ps 返回 X 态同样返回 None，S 态正常返回命令行
+        res_x = subprocess.CompletedProcess(["ps"], 0, stdout="X+ python3 worker.py\n", stderr="")
+        res_s = subprocess.CompletedProcess(["ps"], 0, stdout="S+ python3 worker.py\n", stderr="")
+        with mock.patch.object(WOS, "is_windows", return_value=False), \
+             mock.patch.object(WC.os.path, "isdir", return_value=False):
+            with mock.patch.object(WC.subprocess, "run", return_value=res_x):
+                self.assertIsNone(WC.cmdline(88888))
+            with mock.patch.object(WC.subprocess, "run", return_value=res_s):
+                self.assertEqual(WC.cmdline(88888), "python3 worker.py")
+
+    def test_max_life_s_reason_preserves_subsecond_precision(self):
+        """P3 回归：LABMON_MAX_LIFE_S=0.15 的提示文案保留 0.15s，不截断成 0.1s。"""
+        g = WOS.parent_guard_from_env({"LABMON_MAX_LIFE_S": "0.15"}, now=10.0)
+        why = WOS.parent_guard_reason(g, now=10.2)
+        self.assertIn("0.15s", why or "")
 
 
 class DetachedWorkerParentGuardTest(unittest.TestCase):
@@ -175,7 +214,7 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
 
         # 故意只 kill 不 wait，使 parent 维持 zombie 状态
         parent.kill()
-        self.assertTrue(_wait_until(lambda: WOS._is_pid_zombie(parent.pid), timeout=5.0), "被杀子进程未进入 zombie 态")
+        self.assertTrue(_wait_until(lambda: WOS.is_pid_zombie(parent.pid), timeout=5.0), "被杀子进程未进入 zombie 态")
         self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0), "父进程为未回收 zombie 时 detached worker 未自动退出")
         self.assertEqual(wk.returncode, 0)
         self.assertFalse(pid_file.exists(), "优雅退出后应清理 worker.pid")

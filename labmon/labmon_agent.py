@@ -2796,7 +2796,20 @@ class EphemeralAgent(LabmonAgent):
                     if code_pre:
                         _log("预颁发令牌启动前同步调度配置未成功（HTTP %s），暂不启动 worker，%.0f 秒后重试" % (code_pre, pre_backoff))
                     has_guard = bool(guard_box[0] or _has_parent_guard_env())
-                    self._stop.wait(min(pre_backoff, 1.0) if has_guard else pre_backoff)
+                    if has_guard:
+                        wait_end = time.monotonic() + pre_backoff
+                        while not self._stop.is_set() and not self._remote_stop.is_set():
+                            guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                            if guard_why:
+                                _log("临时 Agent 守卫退出：%s" % guard_why)
+                                self.stop()
+                                break
+                            rem_w = wait_end - time.monotonic()
+                            if rem_w <= 0.0:
+                                break
+                            self._stop.wait(min(rem_w, 1.0))
+                    else:
+                        self._stop.wait(pre_backoff)
                     pre_backoff = min(15.0, pre_backoff * 2.0)
                 if self._stop.is_set() or self._remote_stop.is_set():
                     _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
