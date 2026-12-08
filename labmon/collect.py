@@ -18,6 +18,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -41,8 +42,9 @@ from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
+from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -320,6 +322,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "stuck": wk.get("stuck"),
             "cpu_wait": wk.get("cpu"),      # 队首一直因 CPU 被挡满 10 分钟（worker 定）后已挡的秒数
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
+    if wk.get("cycles"):
+        lane["cycles"] = wk["cycles"]
     return lane, jobs
 
 
@@ -1241,6 +1245,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
@@ -1365,10 +1370,19 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     sv = _shared_view(q, work["wst"], t, regs=work.get("regs"), project=cfg["id"],
                       pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
+        paused = bool(lane.get("paused"))
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
-                    waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], consumers=sv["consumers"])
+                    waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
+                    head=None if paused else sv["head"], bad={} if paused else sv["bad"],
+                    cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
         if sv.get("consumer_spans"):
             lane["consumer_spans"] = sv["consumer_spans"]
+        if not paused and sv["cycles"]:
+            lane["cycles"] = sv["cycles"]
+        else:
+            lane.pop("cycles", None)
+        if not paused and sv.get("bad_deps"):
+            work.setdefault("bad_deps", {})[q["id"]] = sv["bad_deps"]
         nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
         if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
             lane.update(managed=True, waiting=None if lane.get("paused") else nm)
@@ -1376,13 +1390,14 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
             if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
                 j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
+    else:
+        wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
+        if not lane.get("paused") and wk_bd:
+            work.setdefault("bad_deps", {})[q["id"]] = wk_bd
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还/外租截止挡住的另报 host_cut）
     if not lane.get("paused") and not returned:
         _par_hint(q, lane, cfg, work, alerts, where)
-    if lane.get("dep") not in (None, "wait"):    # 队首等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
-        # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
-        alerts.append(alert(f"dep:{q['id']}:{lane.get('head')}:{lane['dep']}", "agent", f"{where} 卡在依赖上：{lane['waiting']}"))
     if lane.get("cpu_wait"):                     # 队首一直因 CPU 被挡满 10 分钟（阈值在 worker）：只报给这条车道的项目
         alerts.append(alert(f"cpu:{q['id']}", "agent", f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}"))
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
@@ -1403,7 +1418,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
         if j["status"] == "failed":
             art = j.get("artifact_dir")
-            if q["type"] == "ephemeral":
+            lane_hc = work["hcfg"].get(q["host"])
+            can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
+            if q["type"] == "ephemeral" or not can_retry:
                 why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
                 grace_until = (hp or {}).get("grace_until") if host_ok else None
                 grace_s = ""
@@ -1466,6 +1483,204 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     elif host_ok and unfinished and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused"):
         # key 带锁里的 PID（#129）：拉起后又挂是新的一件；没有锁文件时不带
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
+
+
+def _lane_supports(ln: dict, hcfg: dict, snap_hosts: dict[str, dict], feature: str) -> tuple[bool, str]:
+    """判断快照车道所属主机是否支持某项能力（统一走 caps.supports，避免绕过能力表的手写判断，#869）。"""
+    hid = str(ln.get("host") or "")
+    if hid in hcfg:
+        hc = host_caps(hcfg[hid])
+    elif hid in snap_hosts:
+        hc = caps_of_entry(snap_hosts[hid])
+    elif ln.get("type") == "ephemeral":
+        hc = host_caps({"id": hid, "ephemeral": True})
+    else:
+        return True, ""
+    return supports(hc, feature)
+
+
+def _dep_stall_retry_plan(
+    ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]],
+    hcfg: dict, snap_hosts: dict[str, dict], lanes_by_id: dict[str, dict], labels: dict[str, str],
+    bad_deps: dict[str, str] | None = None,
+    usage_cache: dict | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """为并行窗口 failed 死依赖停摆生成上游恢复方案，返回 (可执行的 queue retry 命令列表, 不支持 job_retry 的上游恢复说明列表, 混合窗口内 dep=='missing' 的阻塞任务名列表)。
+
+    规则（#869）：
+    - 当内存态 bad_deps 可用时，仅扫描 dep == "failed" 的阻塞任务收集 after= 硬依赖，绝不把混合窗口中 dep == "missing" 的任务（含跨项目缺失依赖）塞进 queue retry；
+    - 同项目上游统一复用 waits._job_state_core 归并项目级最终状态（快照未收录时按需查一次 SQLite usage），仅对有效终态仍为 failed 的上游定位重跑车道（排除旧车道残余 failed 但新车道已 done/running/queued 的同名任务，及找不到的 missing 任务）；
+    - failed_lanes 仅含现役（非 returned）失败车道；跨多条现役失败车道且可重跑与不可重跑能力混合时，以 core["lane"]（最新终态所在现役车道）的能力为准；
+    - 经 caps.supports(..., "job_retry") 筛选可重跑上游，绝不为推模式临时实例或已归还主机生成不可执行的 labmon queue retry；
+    - 同一可重跑上游车道内的全部已定位失败上游完整展开为多个 --job（绝不截断），已知唯一 root 时带 --root 消歧；
+    - 跨项目或存在多个可重跑现役目录同时失败歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务。"""
+    from . import waits as WT                    # waits 经 overview 在上层 import 本模块，这里延迟 import
+
+    pid = cfg["id"]
+    if bad_deps:
+        scan_names = {n for n, d in bad_deps.items() if d == "failed"}
+        missing_bad_names = sorted(n for n, d in bad_deps.items() if d == "missing")
+    else:
+        scan_names = set((ln.get("bad") or {}).keys())
+        missing_bad_names = []
+    deps: list[tuple[str, str]] = []
+    seen_dep: set[tuple[str, str]] = set()
+    for j in snap.get("jobs") or []:
+        if j.get("lane") != ln.get("id") or j.get("id") not in scan_names:
+            continue
+        for d in j.get("deps") or []:
+            if not isinstance(d, (list, tuple)) or len(d) < 2:
+                continue
+            if len(d) >= 3 and d[2] == "any":       # afterany= 上游失败亦算满足，不是导致 failed 死依赖的上游
+                continue
+            k = (str(d[0]), str(d[1]))
+            if k not in seen_dep:
+                seen_dep.add(k)
+                deps.append(k)
+    resolved: dict[tuple[str, str, str, str], list[str]] = {}
+    non_retry_by_host: dict[str, tuple[list[str], str]] = {}
+    unresolved: list[tuple[str, str]] = []
+    for dp, dn in deps:
+        if dp == pid:
+            core = WT._job_state_core(snap, dn, [], lanes=lanes_by_id, labels=labels)
+            if core["st"] == "missing":
+                # 若同项目上游所在车道已收进 quiet，按需懒查一次 SQLite usage 复核终态，避免混在窗口里的已收起失败上游被静默漏掉
+                if usage_cache is not None and not usage_cache.get("loaded"):
+                    usage_cache["loaded"] = True
+                    by_name: dict[str, list[tuple[str, dict]]] = {}
+                    for h, r in DB.query_usage(project=pid, st_in=("done", "failed")):
+                        nm = r.get("n") or r.get("name")
+                        if nm:
+                            by_name.setdefault(nm, []).append((h, r))
+                    usage_cache["by_name"] = by_name
+                rows = (usage_cache.get("by_name") or {}).get(dn, []) if usage_cache is not None else []
+                if rows:
+                    core = WT._job_state_core(snap, dn, rows, lanes=lanes_by_id, labels=labels)
+            if core["st"] != "failed":
+                # 经唯一实现归并后有效终态已非 failed（done/running/queued/blocked 或快照与历史均不存在的 missing），
+                # 绝不选中旧车道残留 failed 误导重跑，也不为 missing 任务生成不可执行的 queue retry
+                continue
+            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host")]
+            retry_lns = []
+            no_retry_lns = []
+            for x in up_lns:
+                ok, why = _lane_supports(x, hcfg, snap_hosts, "job_retry")
+                if not ok:
+                    no_retry_lns.append((x, why))
+                elif x.get("queue"):
+                    retry_lns.append(x)
+            if retry_lns and no_retry_lns:
+                core_ln = core.get("lane")
+                if isinstance(core_ln, dict) and core_ln.get("host") and not core_ln.get("returned"):
+                    c_ok, c_why = _lane_supports(core_ln, hcfg, snap_hosts, "job_retry")
+                    if not c_ok:
+                        retry_lns = []
+                        no_retry_lns = [(core_ln, c_why)]
+                    else:
+                        no_retry_lns = []
+            if no_retry_lns and not retry_lns:
+                uh_uniq = list(dict.fromkeys((str(x["host"]), why) for x, why in no_retry_lns))
+                if len(uh_uniq) == 1:
+                    uh, why = uh_uniq[0]
+                    entry = non_retry_by_host.setdefault(uh, ([], why))
+                    if dn not in entry[0]:
+                        entry[0].append(dn)
+                else:
+                    uh_s = "、".join(uh for uh, _ in uh_uniq)
+                    why = uh_uniq[0][1]
+                    entry = non_retry_by_host.setdefault(uh_s, ([], why))
+                    if dn not in entry[0]:
+                        entry[0].append(dn)
+            elif retry_lns and not no_retry_lns:
+                uniq = {(str(x["host"]), str(x.get("root") or ""), str(x["queue"])): x for x in retry_lns}
+                if len(uniq) == 1:
+                    uh, ur, uq = next(iter(uniq))
+                    resolved.setdefault((uh, ur, uq, pid), []).append(dn)
+                else:
+                    unresolved.append((dp, dn))
+            else:
+                unresolved.append((dp, dn))
+        else:
+            unresolved.append((dp, dn))
+
+    retry_cmds: list[str] = []
+    for (uh, ur, uq, up), names in resolved.items():
+        root_arg = f" --root {shlex.quote(ur)}" if ur else ""
+        job_args = " ".join(f"--job {n}" for n in names)
+        retry_cmds.append(f"labmon queue retry {uh} {uq} --project {up}{root_arg} {job_args}")
+    if len(unresolved) == 1:
+        dp, dn = unresolved[0]
+        retry_cmds.append(f"labmon queue retry <上游主机|pool> <上游清单> --project {dp} --job {dn}")
+    elif unresolved:
+        retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
+
+    non_retry_hints: list[str] = []
+    for uh, (dns, why) in non_retry_by_host.items():
+        why_s = f"（{why}）" if why else ""
+        non_retry_hints.append(f"上游 {'、'.join(dns)} 位于 {uh}{why_s}，请重新拉起实例或重新提交该上游任务")
+
+    if not retry_cmds and not non_retry_hints:
+        retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
+    return retry_cmds, non_retry_hints, missing_bad_names
+
+
+def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
+    """所有车道汇总完毕后统一生成 dep: 告警（#869）：可跨车道定位上游失败任务所在真实清单，生成准确的处置指引。"""
+    alerts, hcfg = snap["alerts"], work["hcfg"]
+    snap_hosts = {str(h["id"]): h for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id")}
+    labels = {hid: h.get("label") or hid for hid, h in snap_hosts.items()}
+    lanes_by_id = {ln["id"]: ln for ln in snap["lanes"] if ln.get("id") is not None}
+    failed_lanes: dict[str, list[dict]] = {}
+    for j in snap["jobs"]:
+        if j.get("status") == "failed" and not j.get("from_usage") and j.get("lane") in lanes_by_id:
+            fln = lanes_by_id[j["lane"]]
+            if fln.get("returned"):
+                continue
+            failed_lanes.setdefault(j["id"], []).append(fln)
+    bad_deps_map = work.get("bad_deps") or {}
+    usage_cache: dict = {"loaded": False, "by_name": {}}
+    for ln in snap["lanes"]:
+        if ln.get("missing") or ln.get("dep") not in DEAD_DEPS:
+            continue
+        hlabel = (hcfg.get(ln.get("host")) or {}).get("label") or ln.get("host") or ""
+        where = f"{hlabel} {ln.get('label') or ln.get('id')}"
+        stall = par_dead_dep_stall(ln)
+        if stall:
+            q_host = ln.get("host") or "<主机|pool>"
+            q_file = ln.get("queue") or "<清单>"
+            q_root = str(ln.get("root") or "")
+            rm_root_arg = f" --root {shlex.quote(q_root)}" if q_root else ""
+            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+            kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
+            rm_base = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg}"
+            rm_cmd = f"{rm_base} --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
+            if stall["dep"] == "failed":
+                retry_cmds, non_retry_hints, missing_bad = _dep_stall_retry_plan(
+                    ln, cfg, snap, failed_lanes, hcfg, snap_hosts, lanes_by_id, labels,
+                    bad_deps=bad_deps_map.get(ln["id"]), usage_cache=usage_cache,
+                )
+                miss_tail = f"；另请核对 {'、'.join(missing_bad)} 所等缺失上游的清单是否已登记" if missing_bad else ""
+                if retry_cmds and non_retry_hints:
+                    fix = f"请按需执行 {'、'.join(retry_cmds)}，且{'；'.join(non_retry_hints)}{miss_tail}；或按需执行 {rm_cmd} / 修改清单中的 after="
+                elif non_retry_hints:
+                    fix = f"{'；'.join(non_retry_hints)}{miss_tail}；或按需执行 {rm_cmd} / 修改清单中的 after="
+                else:
+                    fix = f"请按需执行 {'、'.join(retry_cmds)}、{rm_cmd} 或修改清单中的 after={miss_tail}"
+            elif stall["dep"] == "cycle":
+                cyc_seed = (ln.get("cycles") or [None])[0] or "<阻塞任务>"
+                cyc_rm = f"{rm_base} --job {cyc_seed} --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
+                fix = f"请先用 {cyc_rm}，或修改清单中的 after= 与任务顺序"
+            else:
+                fix = f"请核对上游清单是否已登记，或按需执行 {rm_cmd} / 修改清单中的 after="
+            # key 升级为 dep:<qid>:<head>:stall:<dep>：cycle 仍以 :cycle 结尾兼容 cycle_wake_key 去重，
+            # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
+            alerts.append(alert(
+                f"dep:{ln['id']}:{ln.get('head')}:stall:{ln['dep']}", "agent",
+                f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
+            ))
+        else:
+            # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
+            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}"))
 
 
 def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
@@ -1636,7 +1851,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                  pool_map: dict[str, dict] | None = None, all_hosts: list[dict] | None = None) -> dict:
     """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
-    waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）；
+    waiting / dep / head / bad / cpu_wait 统一经 probe.aggregate_lane_waiting(..., shared=True) 确定性规约（隔离单机 held，#869）、
+    stuck 推演里排不上的原因、par（shared_lists 的）；
     consumers / consumer_spans 经 pool.shared_consumer_view 复用 pool.claim_sources / worker.pure.consumes 算出的真实消费主机列表及 [since, returned] 参与窗口（含同池/同盘已归还主机，#875）；
     up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
     刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
@@ -1647,7 +1863,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     consumers, consumer_spans = PO.shared_consumer_view(
         pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
     )
-    out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False,
+    wait_items: list[dict] = []
+    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {}, "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
@@ -1668,9 +1885,11 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 o = plans.get(j["name"])
                 if o is None or (j.get("run") and not o.get("run")) or (not o.get("run") and not j.get("run") and j["t0"] < o["t0"]):
                     plans[j["name"]] = j
-        if out["waiting"] is None:
-            w = next((w for w in st.get("waiting") or [] if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs"))), None)
-            out["waiting"] = w and w.get("why")
+        for w in st.get("waiting") or []:
+            if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
+                wait_items.append(w)
+    agg = aggregate_lane_waiting(wait_items, shared=True)
+    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"], bad_deps=agg["bad_deps"], cpu_wait=agg["cpu"])
     return out
 
 

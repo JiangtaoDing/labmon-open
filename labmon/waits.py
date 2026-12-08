@@ -21,10 +21,11 @@ from . import ephemeral as EP
 from . import projects as PJ
 from . import store as DB
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
+from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEP_STALE_S
-from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -191,15 +192,21 @@ def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
             continue
         if ln.get("id") is not None:
             lids.add(str(ln["id"]))
+        cycles = ln.get("cycles") or []
         bad = ln.get("bad") or {}
-        names = sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else [])
+        names = sorted(cycles) if cycles else (sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else []))
         host = ln.get("host") or ""
         key = cycle_wake_key(host, ln.get("root"), ln.get("queue"), names)
         hlabel = labels.get(host, host)
         q_desc = ln.get("queue") or ln.get("label") or ln.get("id") or "队列"
         who = "、".join(names[:3]) + (f" 等 {len(names)} 个任务" if len(names) > 3 else "")
         why = ln.get("waiting") or (next(iter(bad.values())) if bad else "依赖成环")
-        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"：{why}"
+        stall = par_dead_dep_stall(ln)
+        stall_s = ""
+        if stall:
+            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+            stall_s = f"（0/{stall['par']} 停摆{behind_s}）"
+        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"{stall_s}：{why}"
     return out, lids
 
 
@@ -216,7 +223,8 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
     current = {
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
         if a.get("to") != "user" and not (
-            a["key"].startswith("dep:") and a["key"].endswith(":cycle") and a["key"].split(":")[1] in cycle_lids
+            a["key"].startswith("dep:") and a["key"].endswith(":cycle")
+            and any(a["key"].startswith(f"dep:{lid}:") for lid in cycle_lids)
         )
     }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
     current.update(cycle_lanes)
@@ -256,12 +264,16 @@ def _job_state_core(
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被 cycle 死锁占满（#334），窗口外行也不会再跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
-            if ln.get("dep") == "cycle" and len(ln.get("bad") or {}) >= (ln.get("par") or 1):
-                return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
-        elif ln.get("dep") in ("failed", "missing", "cycle"):
+            stall = par_dead_dep_stall(ln)
+            if stall:
+                if stall["dep"] == "cycle":
+                    return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
+                behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
+                return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
+        elif ln.get("dep") in DEAD_DEPS:
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}", False
         if ln.get("returned"):
             return f"不会再跑：{where(ln)} 所在主机已归还，清单没搬走（换到在用主机：labmon worker add）", True
@@ -354,7 +366,11 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
                    if is_eph_lane and j.get("artifact_dir") else "")
             return {"st": "done", "text": f"成功{at}{took}（{where(ln)}）{log}{art}"}
         how = f"被信号终止（退出码 {j['killed']}）" if j.get("killed") else "失败"
-        if ln.get("type") == "ephemeral":
+        can_retry = (
+            CP.supports(CP.caps_of_entry(host_entry), "job_retry")[0]
+            if isinstance(host_entry, dict) else (ln.get("type") != "ephemeral")
+        )
+        if ln.get("type") == "ephemeral" or not can_retry:
             if j.get("artifact_dir"):
                 vol = EP.artifact_vol(j["artifact_dir"], host_mounts)
                 art_t = EP.artifact_vol_text(j["artifact_dir"], host_mounts)

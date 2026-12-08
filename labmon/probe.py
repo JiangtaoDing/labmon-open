@@ -508,6 +508,106 @@ def expand_queues(qs, explicit_jobs=()):
     return out
 
 
+DEAD_DEPS = ("cycle", "failed", "missing")   # 探针不 import 本包，与 worker.pure.DEAD_DEPS 同值（严重度由高到低：cycle > failed > missing，#869）
+_DEAD_DEP_RANK = {d: i for i, d in enumerate(DEAD_DEPS)}
+
+
+def aggregate_lane_waiting(items, ovt=None, shared=False):
+    """把同一条车道的一组 waiting 条目规约为统一车道等待视图（probe.worker_view 与 collect._shared_view 唯一实现，#869）：
+    返回 {"wait", "held", "held_t", "dep", "head", "cpu", "bad", "cycles", "bad_deps"}。
+    - 不可自愈依赖（dep in DEAD_DEPS）全部记入 bad 且优先于普通等待（None / "wait"）成为主项，严重度 cycle > failed > missing；
+    - cycles 独立保留排序后的真实 dep == "cycle" 任务名列表，供 waits._lane_cycle_alerts 与 overview._cycle_wakes 生成完全一致的 cycle_wake_key；
+    - bad_deps 按内存态记录每个 bad 成员最严重的 dep 种类（{name: "cycle"|"failed"|"missing"}，不写入落盘快照 schema），供停摆恢复指引区分 failed 与 missing；
+    - cpu 取各条里最大的 cpu_wait；
+    - shared=True（算力池共享车道）：① 若存在非 held 条目则仅聚合非 held 条目，避免单机 drain/pause/deadline/guest 污染全池，
+      即使全员被 held 也不透传单机 held/held_t；② 按严重度与任务名确定性选取主项，保证多成员机上报顺序无关；
+      无 bad 时优先保留正常排队等待项（dep is None）再回退 dep == "wait"。"""
+    out = {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None, "bad": {}, "cycles": [], "bad_deps": {}}
+    if not items:
+        return out
+    ovt = ovt or {}
+    if shared:
+        non_held = [w for w in items if not w.get("held")]
+        pool = non_held if non_held else list(items)
+    else:
+        pool = list(items)
+    cpu = None
+    bad = {}
+    bad_rank = {}
+    cycles = set()
+    best_bad = None
+    best_bad_key = None
+    best_norm = None
+    best_norm_key = None
+    for idx, w in enumerate(pool):
+        cw = w.get("cpu_wait")
+        if cw:
+            cpu = max(cpu or 0, cw)
+        dep = w.get("dep")
+        name = w.get("name")
+        why = w.get("why")
+        if dep in _DEAD_DEP_RANK:
+            rk = _DEAD_DEP_RANK[dep]
+            if name is not None:
+                if dep == "cycle":
+                    cycles.add(name)
+                prev_rk = bad_rank.get(name)
+                if prev_rk is None or rk < prev_rk or (rk == prev_rk and str(why or "") < str(bad.get(name) or "")):
+                    bad[name] = why
+                    bad_rank[name] = rk
+            bkey = (rk, str(name or ""), str(why or "")) if shared else (rk, idx)
+            if best_bad_key is None or bkey < best_bad_key:
+                best_bad = w
+                best_bad_key = bkey
+        else:
+            if shared:
+                nkey = (0 if dep is None else 1, str(name or ""), str(why or ""))
+                if best_norm_key is None or nkey < best_norm_key:
+                    best_norm = w
+                    best_norm_key = nkey
+            elif best_norm is None:
+                best_norm = w
+    pick = best_bad if best_bad is not None else best_norm
+    if pick is not None:
+        held = None if shared else pick.get("held")
+        out.update(
+            wait=pick.get("why"),
+            held=held,
+            held_t=None if shared else ovt.get(held),
+            dep=pick.get("dep"),
+            head=pick.get("name"),
+        )
+    out["cpu"] = cpu
+    out["bad"] = bad
+    out["cycles"] = sorted(cycles)
+    out["bad_deps"] = {k: DEAD_DEPS[rk] for k, rk in bad_rank.items()}
+    return out
+
+
+def par_dead_dep_stall(ln):
+    """并行车道窗口被不可自愈依赖（DEAD_DEPS）占满致 0/par 停摆的唯一判定（collect._lane、api._lane_state、waits 共用，#869）。
+    当 par > 1、dep in DEAD_DEPS、running_n == 0 且 len(bad) >= par 时命中，返回
+    {"dep", "par", "bad_n", "behind", "running_n"}（兼容旧快照缺 unfinished / running_n 简写）；否则返回 None。"""
+    if not isinstance(ln, dict):
+        return None
+    par = int(ln.get("par") or 1)
+    dep = ln.get("dep")
+    bad = ln.get("bad") or {}
+    bad_n = len(bad)
+    running_n = int(ln.get("running_n") or 0)
+    if par <= 1 or dep not in _DEAD_DEP_RANK or running_n != 0 or bad_n < par:
+        return None
+    raw_unfin = ln.get("unfinished")
+    unfinished = int(raw_unfin) if raw_unfin is not None else bad_n
+    return {
+        "dep": dep,
+        "par": par,
+        "bad_n": bad_n,
+        "behind": max(0, unfinished - running_n - bad_n),
+        "running_n": running_n,
+    }
+
+
 def worker_view(path, stale):
     """worker 的 status.json：worker 在跑（状态 stale 秒内更新过，与工作台判 worker 在不在同一口径）时返回
     {清单路径: {"wait": 等待原因或 None, "held": 挡住它的临时指令种类或 None, "held_t": 那种指令最晚下的时刻（overrides 的 t）或 None,
@@ -515,7 +615,7 @@ def worker_view(path, stale):
     "cpu": 一直因 CPU 被挡满 10 分钟后已挡的秒数（worker 的 cpu_wait）或 None,
     "dur": {任务: 预计时长}, "plan": {任务: {t0, t1, gpus, after, deps}}, "stuck": 推演里排不上的原因或 None,
     "par": 清单声明的并行数（#147，没写为 1）, "bad": {任务: 原因}（依赖等不来的行，没有不带）}}，即它在管的队列；不在跑返回 {}。
-    等待原因等只取这条清单的一条等待项（并行清单窗口里有几条，免得重复报）：第一条，窗口里有依赖等不来的取它；cpu 取各条里最久的。
+    等待原因等复用 aggregate_lane_waiting（并行清单窗口里有几条，免得重复报）：优先报不可自愈依赖（cycle > failed > missing）；cpu 取各条里最久的。
     队列的锁只在 worker 跑这条队列的任务时才有，空着等资源的队列靠这个认。预计时长是 worker 的 duration 算的；
     plan 是 worker 推演（forecast）出的预计开始与结束（同机各项目一起排），看板按它排预计时间。"""
     try:
@@ -539,17 +639,23 @@ def worker_view(path, stale):
         k = key(ln.get("root"), ln.get("queue"))
         if ln.get("root") and k in out:
             out[k].update(plan={j["name"]: j for j in ln["jobs"]}, stuck=ln.get("stuck"))
+    by_q = {}
     for w in st.get("waiting", []):
         k = key(w.get("root"), w.get("queue"))
-        if not (w.get("root") and k in out):
-            continue
-        o, bad = out[k], w.get("dep") not in (None, "wait")
+        if w.get("root") and k in out:
+            by_q.setdefault(k, []).append(w)
+    for k, items in by_q.items():
+        agg = aggregate_lane_waiting(items, ovt, shared=False)
+        bad = agg.pop("bad", None)
+        cycles = agg.pop("cycles", None)
+        bad_deps = agg.pop("bad_deps", None)
+        out[k].update(agg)
         if bad:                                 # 依赖等不来的行：并行清单窗口里别的行照跑，按行记（看板 wait --job 只把这一行判成不会再跑，#147）
-            o.setdefault("bad", {})[w.get("name")] = w.get("why")
-        if o["wait"] is None or bad and o["dep"] in (None, "wait"):   # 窗口里有等不来的就报它（dep: 告警），不被前面一行盖住
-            o.update(wait=w.get("why"), held=w.get("held"), held_t=ovt.get(w.get("held")), dep=w.get("dep"), head=w.get("name"), cpu=w.get("cpu_wait") or o["cpu"])
-        elif w.get("cpu_wait"):
-            o["cpu"] = max(o["cpu"] or 0, w["cpu_wait"])
+            out[k]["bad"] = bad
+        if cycles:
+            out[k]["cycles"] = cycles
+        if bad_deps:
+            out[k]["bad_deps"] = bad_deps
     return out
 
 
