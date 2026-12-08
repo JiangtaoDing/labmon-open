@@ -145,6 +145,52 @@ def parse_merged_branches(merged_output: str) -> set[str]:
     return branches
 
 
+def parse_ls_remote_heads(ls_remote_output: str) -> set[str]:
+    """从 git ls-remote --heads <remote> 输出中提取远端真实存在的分支名集合。"""
+    heads: set[str] = set()
+    prefix = "refs/heads/"
+    for line in ls_remote_output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].startswith(prefix):
+            name = parts[1][len(prefix):]
+            if name:
+                heads.add(name)
+    return heads
+
+
+def parse_remote_refs(for_each_ref_output: str, remote: str = "origin") -> dict[str, str]:
+    """从 git for-each-ref --format=%(refname) refs/remotes/<remote> 输出中提取 {分支名: 完整引用}（排除 HEAD）。"""
+    refs: dict[str, str] = {}
+    prefix = f"refs/remotes/{remote}/"
+    for line in for_each_ref_output.splitlines():
+        ref = line.strip()
+        if not ref.startswith(prefix):
+            continue
+        name = ref[len(prefix):]
+        if name and name != "HEAD":
+            refs[name] = ref
+    return refs
+
+
+def find_stale_remote_refs(local_remote_refs_output: str, remote_heads: set[str], remote: str = "origin") -> list[str]:
+    """比对本地 refs/remotes/<remote>/* 与远端真实分支集合，返回远端已不存在的悬空跟踪引用（排除 HEAD）。"""
+    local_refs = parse_remote_refs(local_remote_refs_output, remote=remote)
+    return sorted(ref for name, ref in local_refs.items() if name not in remote_heads)
+
+
+def parse_local_branches(for_each_ref_output: str) -> set[str]:
+    """从 git for-each-ref --format=%(refname:short)|%(upstream:track) refs/heads 输出中提取全部本地分支名。"""
+    branches: set[str] = set()
+    for line in for_each_ref_output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        branch = line.split("|", 1)[0].strip()
+        if branch:
+            branches.add(branch)
+    return branches
+
+
 def parse_gone_branches(for_each_ref_output: str) -> set[str]:
     """从 git for-each-ref --format="%(refname:short)|%(upstream:track)" refs/heads 输出中提取远端已失效的分支。
     使用结构化输出单独读取 upstream 状态，避免从 commit subject 正文扫描误匹配。"""
@@ -159,37 +205,95 @@ def parse_gone_branches(for_each_ref_output: str) -> set[str]:
     return branches
 
 
+def is_squashed_into(branch: str, base_ref: str) -> bool:
+    """用 Git 原生补丁等价检测判断 branch 是否已被 squash-merged 到 base_ref；任一步失败按未合入保守保留。"""
+    try:
+        ancestor = git("merge-base", base_ref, branch)
+        tree = git("rev-parse", f"{branch}^{{tree}}")
+        if not ancestor or not tree:
+            return False
+        dangling = git("-c", "user.name=labmon", "-c", "user.email=labmon@local",
+                       "commit-tree", tree, "-p", ancestor, "-m", "_")
+        if not dangling:
+            return False
+        cherry_out = git("cherry", base_ref, dangling)
+        return any(line.startswith("- ") for line in cherry_out.splitlines())
+    except Exception:
+        return False
+
+
 def filter_cleanup_branches(
     gone_branches: set[str],
     merged_branches: set[str],
     active_branches: set[str],
     head_branch: str | None = None,
     keep_branches: set[str] | None = None,
+    squashed_branches: set[str] | None = None,
 ) -> list[str]:
-    """计算可安全删除的本地分支列表：排除 main/master、当前 HEAD、所有活跃 worktree 正在使用的分支。"""
+    """计算可安全删除的本地分支列表：排除 main/master、当前 HEAD、所有活跃 worktree 正在使用及需保留的分支。"""
     keep = {"main", "master"}
     if head_branch:
         keep.add(head_branch)
     if keep_branches:
         keep.update(keep_branches)
     keep.update(active_branches)
-    candidates = (gone_branches | merged_branches) - keep
+    candidates = (gone_branches | merged_branches | (squashed_branches or set())) - keep
     return sorted(candidates)
 
 
 def auto_clean_branches() -> int:
-    """部署后顺手清理已合并/已失效本地分支与过期 worktree 引用；异常只打一行提示、绝不阻断部署。"""
+    """部署后顺手清理悬空远端跟踪引用、已合并/已 squash-merged/已失效本地分支与过期 worktree 引用；异常只打一行提示、绝不阻断部署。"""
     try:
-        git("fetch", "--prune", "origin")
+        remote_ok = True
+        try:
+            git("fetch", "--prune", "origin")
+        except Exception as e:
+            remote_ok = False
+            say(f"自动清理分支：拉取远端失败，按离线降级处理（不影响部署）：{e}")
+
+        local_remote_refs = git("for-each-ref", "--format=%(refname)", "refs/remotes/origin")
+        local_remote_map = parse_remote_refs(local_remote_refs, remote="origin")
+        remote_keep = set(local_remote_map)
+        pruned_refs = 0
+        if remote_ok:
+            try:
+                ls_out = git("ls-remote", "--heads", "origin")
+            except Exception as e:
+                say(f"自动清理分支：读取远端分支列表失败，跳过悬空引用清理（不影响部署）：{e}")
+            else:
+                remote_heads = parse_ls_remote_heads(ls_out)
+                remote_keep = remote_heads
+                for ref in find_stale_remote_refs(local_remote_refs, remote_heads, remote="origin"):
+                    try:
+                        git("update-ref", "-d", ref)
+                        pruned_refs += 1
+                    except Exception as e:
+                        say(f"清理悬空远端引用 {ref} 跳过：{e}")
+
         git("worktree", "prune")
         porcelain = git("worktree", "list", "--porcelain")
         active = parse_worktree_branches(porcelain)
         head_br = git("rev-parse", "--abbrev-ref", "HEAD")
-        merged_out = git("branch", "--merged", f"origin/{D.BRANCH}")
+        base_ref = f"origin/{D.BRANCH}"
+        merged_out = git("branch", "--merged", base_ref)
         merged = parse_merged_branches(merged_out)
         branch_refs = git("for-each-ref", "--format=%(refname:short)|%(upstream:track)", "refs/heads")
+        all_local = parse_local_branches(branch_refs)
         gone = parse_gone_branches(branch_refs)
-        to_del = filter_cleanup_branches(gone, merged, active, head_branch=head_br)
+
+        keep = {"main", "master"} | active | remote_keep
+        if head_br:
+            keep.add(head_br)
+        squashed = {br for br in sorted(all_local - keep - gone - merged) if is_squashed_into(br, base_ref)}
+
+        to_del = filter_cleanup_branches(
+            gone,
+            merged,
+            active,
+            head_branch=head_br,
+            keep_branches=remote_keep,
+            squashed_branches=squashed,
+        )
         deleted = 0
         for br in to_del:
             try:
@@ -197,6 +301,8 @@ def auto_clean_branches() -> int:
                 deleted += 1
             except Exception as e:
                 say(f"清理分支 {br} 跳过：{e}")
+        if pruned_refs:
+            say(f"自动清理了 {pruned_refs} 条悬空远端跟踪引用")
         if deleted:
             say(f"自动清理了 {deleted} 个已合并/已失效本地分支")
         return deleted
