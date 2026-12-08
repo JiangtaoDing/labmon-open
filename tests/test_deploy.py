@@ -1363,6 +1363,331 @@ feature/untracked|
             self.assertEqual(del_count, 0)
             self.assertTrue(any("自动清理分支跳过（不影响部署）" in e for e in errs))
 
+    def test_parse_ls_remote_and_stale_remote_refs(self):
+        ls_out = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/feat/alive\n"
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.0\n"
+        )
+        remote_heads = DP.parse_ls_remote_heads(ls_out)
+        self.assertEqual(remote_heads, {"main", "feat/alive"})
+
+        local_refs = "\n".join([
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/feat/alive",
+            "refs/remotes/origin/fix/stale-1",
+            "refs/remotes/origin/feat/stale-2",
+        ])
+        self.assertEqual(
+            DP.parse_remote_refs(local_refs),
+            {
+                "main": "refs/remotes/origin/main",
+                "feat/alive": "refs/remotes/origin/feat/alive",
+                "fix/stale-1": "refs/remotes/origin/fix/stale-1",
+                "feat/stale-2": "refs/remotes/origin/feat/stale-2",
+            },
+        )
+        self.assertEqual(
+            DP.find_stale_remote_refs(local_refs, remote_heads),
+            ["refs/remotes/origin/feat/stale-2", "refs/remotes/origin/fix/stale-1"],
+        )
+
+        # 自定义 fetch refspec（如 PR 引用映射 + 单分支 refspec）：按真实源引用核对，绝不误删合法 PR 跟踪引用
+        ls_all = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tHEAD\n"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/pull/7/head\n"
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.0\n"
+            "dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v1.0^{}\n"
+        )
+        remote_all = DP.parse_ls_remote_refs(ls_all)
+        self.assertEqual(remote_all, {"refs/heads/main", "refs/pull/7/head", "refs/tags/v1.0"})
+        local_custom = "\n".join([
+            "refs/remotes/origin/HEAD\trefs/remotes/origin/main",
+            "refs/remotes/origin/alias\trefs/remotes/origin/main",
+            "refs/remotes/origin/main\t",
+            "refs/remotes/origin/pr/7\t",
+            "refs/remotes/origin/pr/9\t",
+            "refs/remotes/origin/fix/stale-1\t",
+        ])
+        specs = [
+            "+refs/heads/main:refs/remotes/origin/main",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        ]
+        self.assertEqual(
+            DP.find_stale_remote_refs(local_custom, remote_all, fetch_refspecs=specs),
+            ["refs/remotes/origin/fix/stale-1", "refs/remotes/origin/pr/9"],
+        )
+
+    def test_filter_cleanup_branches_squashed_and_remote_keep(self):
+        candidates = DP.filter_cleanup_branches(
+            gone_branches={"fix/gone"},
+            merged_branches={"fix/merged", "feat/remote-alive"},
+            active_branches={"feat/in-wt"},
+            head_branch="main",
+            keep_branches={"main", "feat/remote-alive", "feat/remote-squashed"},
+            squashed_branches={"feat/squashed", "feat/in-wt", "feat/remote-squashed", "master"},
+        )
+        self.assertEqual(candidates, ["feat/squashed", "fix/gone", "fix/merged"])
+
+
+class AutoCleanBranchesRepoTest(unittest.TestCase):
+    """Issue #874：在隔离临时 git 仓库中验证单分支 refspec 悬空远端引用清理、squash merge 识别、防误删护栏与离线降级。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="labmon-clean-br-")
+        d = Path(self.tmp.name)
+        self.up = d / "up.git"
+        self.cli = d / "cli"
+        self.wt_dir = d / "wt-active"
+        sh_git(d, "init", "-q", "--bare", str(self.up))
+        sh_git(d, "clone", "-q", str(self.up), str(self.cli))
+        sh_git(self.cli, "checkout", "-q", "-b", "main")
+        commit(self.cli, "base.txt", "v1\n", "init main")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "main")
+
+    def tearDown(self):
+        if self.wt_dir.exists():
+            subprocess.run(["git", "-C", str(self.cli), "worktree", "remove", "--force", str(self.wt_dir)],
+                           capture_output=True)
+        self.tmp.cleanup()
+
+    def _local_branches(self) -> set[str]:
+        out = sh_git(self.cli, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+        return {line.strip() for line in out.splitlines() if line.strip()}
+
+    def _remote_refs(self) -> set[str]:
+        out = sh_git(self.cli, "for-each-ref", "--format=%(refname)", "refs/remotes/origin")
+        return {line.strip() for line in out.splitlines() if line.strip() and line.strip() != "refs/remotes/origin/HEAD"}
+
+    def test_single_branch_refspec_squash_and_safety_guards(self):
+        """单分支 refspec 下：清理悬空 refs/remotes/origin/*、普通 merge、有/无 upstream 的 squash 分支；严格保留未合并/活跃 worktree/远端仍存在/main。"""
+        # 1. 普通 merge 分支（合并后删远端）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/merged-normal", "main")
+        commit(self.cli, "merged.txt", "m1\n", "normal merge commit")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/merged-normal")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--no-ff", "feat/merged-normal", "-m", "merge normal")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+        sh_git(self.cli, "push", "-q", "origin", "--delete", "feat/merged-normal")
+
+        # 2. 有 upstream 的 squash-merged 分支（模拟单分支 refspec 残留悬空 refs/remotes/origin/*）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-tracked", "main")
+        commit(self.cli, "sq1.txt", "a\n", "sq1 part 1")
+        commit(self.cli, "sq1.txt", "a\nb\n", "sq1 part 2")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/squashed-tracked")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-tracked")
+        sh_git(self.cli, "commit", "-q", "-m", "squash tracked")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+        # 模拟外部（如 GitHub PR 合并）直接从远端删掉分支，本地仍留着 refs/remotes/origin/feat/squashed-tracked
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/squashed-tracked")
+
+        # 3. 仅有悬空远端跟踪引用（本地分支已不存在）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/stale-ref-only", "main")
+        commit(self.cli, "stale.txt", "s\n", "stale ref")
+        sh_git(self.cli, "push", "-q", "origin", "feat/stale-ref-only")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "branch", "-D", "feat/stale-ref-only")
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/stale-ref-only")
+
+        # 4. 无 upstream 的 squash-merged 分支
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-no-upstream", "main")
+        commit(self.cli, "sq2.txt", "x\n", "sq2 commit")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-no-upstream")
+        sh_git(self.cli, "commit", "-q", "-m", "squash no-upstream")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 5. 活跃 worktree 检出的分支（即便已被 squash-merged 也严禁删除）
+        sh_git(self.cli, "worktree", "add", "-q", "-b", "feat/active-wt", str(self.wt_dir), "main")
+        commit(self.wt_dir, "wt.txt", "w\n", "wt commit")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/active-wt")
+        sh_git(self.cli, "commit", "-q", "-m", "squash active-wt")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 6. 远端仍存在的分支（即使已与 main 同提交 / 在 --merged 中也严禁误删）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/remote-alive", "main")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/remote-alive")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 7. 未合并的本地开发分支（无 upstream）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/unmerged-local", "main")
+        commit(self.cli, "wip.txt", "work in progress\n", "local wip")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 切换为单分支 fetch refspec（复现 git fetch --prune origin 漏清悬空跟踪引用）
+        sh_git(self.cli, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        sh_git(self.cli, "fetch", "--prune", "origin")
+        self.assertIn("refs/remotes/origin/feat/squashed-tracked", self._remote_refs())
+        self.assertIn("refs/remotes/origin/feat/stale-ref-only", self._remote_refs())
+
+        logs: list[str] = []
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", logs.append):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 3, logs)
+        self.assertEqual(
+            self._local_branches(),
+            {"main", "feat/active-wt", "feat/remote-alive", "feat/unmerged-local"},
+        )
+        self.assertEqual(
+            self._remote_refs(),
+            {"refs/remotes/origin/main", "refs/remotes/origin/feat/remote-alive"},
+        )
+        self.assertTrue(any("悬空远端跟踪引用" in msg for msg in logs), logs)
+
+    def test_squash_branch_with_extra_local_commit_is_kept(self):
+        """分支在 squash merge 后又新增了未合入的本地提交时，必须保留不误删。"""
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/sq-plus-wip", "main")
+        commit(self.cli, "part1.txt", "p1\n", "part 1")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/sq-plus-wip")
+        sh_git(self.cli, "commit", "-q", "-m", "squash part 1")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 在原分支继续开发新提交
+        sh_git(self.cli, "checkout", "-q", "feat/sq-plus-wip")
+        commit(self.cli, "part2.txt", "p2\n", "unmerged part 2")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("feat/sq-plus-wip", self._local_branches())
+
+    def test_squash_branch_with_whitespace_indent_change_is_kept(self):
+        """squash 合入后仅修改 Python 缩进（改变控制流语义）的分支，即使 git cherry 忽略空白判为等价，也必须保留不误删。"""
+        commit(self.cli, "mod.py", "def f(x):\n    pass\n", "add mod.py")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/sq-indent", "main")
+        commit(self.cli, "mod.py", "def f(x):\n    if x:\n        return 1\n    return 2\n", "impl f")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/sq-indent")
+        sh_git(self.cli, "commit", "-q", "-m", "squash impl f")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 将 return 2 缩进移入 if 块：仅空白变化但 f(False) 从 2 变为 None
+        sh_git(self.cli, "checkout", "-q", "feat/sq-indent")
+        commit(self.cli, "mod.py", "def f(x):\n    if x:\n        return 1\n        return 2\n", "indent return 2")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            self.assertFalse(DP.is_squashed_into("feat/sq-indent", "origin/main"))
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("feat/sq-indent", self._local_branches())
+
+    def test_custom_fetch_refspec_pr_tracking_branch_is_kept(self):
+        """配置 +refs/pull/*/head:refs/remotes/origin/pr/* 时，远端仍存在的 PR 跟踪引用及其本地跟踪分支绝不误删，已消失的 PR 引用才清理。"""
+        sh_git(self.cli, "checkout", "-q", "-b", "tmp/pr7", "main")
+        pr7_sha = commit(self.cli, "pr7.txt", "pr7\n", "pr 7 commit")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "branch", "-D", "tmp/pr7")
+
+        # 在裸仓创建 refs/pull/7/head 与 refs/pull/9/head
+        sh_git(self.cli, "push", "-q", "origin", f"{pr7_sha}:refs/pull/7/head")
+        sh_git(self.cli, "push", "-q", "origin", f"{pr7_sha}:refs/pull/9/head")
+
+        # 配置单分支 main + PR refspec 并拉取
+        sh_git(self.cli, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        sh_git(self.cli, "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*")
+        sh_git(self.cli, "fetch", "-q", "origin")
+
+        # 本地分支跟踪 origin/pr/7 并带有未推送提交
+        sh_git(self.cli, "checkout", "-q", "-b", "review/pr-7", "--track", "origin/pr/7")
+        commit(self.cli, "pr7_local.txt", "local edit\n", "unpushed local edit")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 模拟远端删掉 PR 9（保留 PR 7）
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/pull/9/head")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("review/pr-7", self._local_branches())
+        self.assertIn("refs/remotes/origin/pr/7", self._remote_refs())
+        self.assertNotIn("refs/remotes/origin/pr/9", self._remote_refs())
+
+    def test_squash_branch_same_patch_different_hunk_position_is_kept(self):
+        """分支改 left() 0->1 而 main 改同文件相同上下文的 right() 0->1 时，patch-id 相同但合入结果不同，必须保留不误删。"""
+        base_code = (
+            "def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0\n    # end1\n    # end2\n    # end3\n\n\n"
+            "def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0\n    # end1\n    # end2\n    # end3\n"
+        )
+        commit(self.cli, "pair.py", base_code, "add pair.py")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 分支只改 left()
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/change-left", "main")
+        left_code = base_code.replace("def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0",
+                                      "def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 1", 1)
+        commit(self.cli, "pair.py", left_code, "change left to 1")
+
+        # main 只改 right()
+        sh_git(self.cli, "checkout", "-q", "main")
+        right_code = base_code.replace("def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0",
+                                       "def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 1", 1)
+        commit(self.cli, "pair.py", right_code, "change right to 1")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            self.assertFalse(DP.is_squashed_into("feat/change-left", "origin/main"))
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("feat/change-left", self._local_branches())
+
+    def test_non_head_remote_symref_is_not_dereferenced_or_deleted(self):
+        """单分支 fetch 下存在非 HEAD 符号引用（如 refs/remotes/origin/alias -> refs/remotes/origin/main）时，绝不解引用误删 origin/main。"""
+        main_sha = sh_git(self.cli, "rev-parse", "origin/main")
+        sh_git(self.cli, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        sh_git(self.cli, "symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertEqual(sh_git(self.cli, "rev-parse", "origin/main"), main_sha)
+        self.assertEqual(sh_git(self.cli, "symbolic-ref", "refs/remotes/origin/alias"), "refs/remotes/origin/main")
+
+    def test_offline_remote_unreachable_degrades_gracefully(self):
+        """远端不可达/离线时温和降级不阻断部署，不删本地已知远端跟踪引用，也不误删对应分支或未合并分支。"""
+        # 远端仍存在的分支（与 main 同提交，易被 --merged 命中，离线时须靠本地 refs/remotes/origin/* 保护）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/remote-known", "main")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/remote-known")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 本地无远端已 squash-merged 分支
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/sq-offline", "main")
+        commit(self.cli, "off.txt", "o1\n", "offline sq")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/sq-offline")
+        sh_git(self.cli, "commit", "-q", "-m", "squash offline")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 本地未合并分支
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/wip-offline", "main")
+        commit(self.cli, "wip_off.txt", "w\n", "wip offline")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 将 origin 指向不存在路径模拟离线/不可达
+        sh_git(self.cli, "remote", "set-url", "origin", str(Path(self.tmp.name) / "missing-remote.git"))
+
+        logs: list[str] = []
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", logs.append):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 1, logs)
+        self.assertEqual(self._local_branches(), {"main", "feat/remote-known", "feat/wip-offline"})
+        self.assertIn("refs/remotes/origin/feat/remote-known", self._remote_refs())
+        self.assertTrue(any("离线降级" in msg for msg in logs), logs)
+
 
 class TellSkillTest(unittest.TestCase):
     """#373：deploy/tell 含 skills/lab-experiments/ 改动时列出具体变更文件并提醒重读，不含时保持原样。"""
