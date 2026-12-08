@@ -519,7 +519,8 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
       其中 #334 窗口死锁（win_deadlock）优先于局部固有环；
     - cycles 独立保留排序后的真实 dep == "cycle" 任务名列表，供 waits._lane_cycle_alerts 与 overview._cycle_wakes 生成完全一致的 cycle_wake_key；
     - bad_deps 按内存态记录每个 bad 成员最严重的 dep 种类（{name: "cycle"|"failed"|"missing"}，不写入落盘快照 schema），供停摆恢复指引区分 failed 与 missing；
-    - active_wait 标记本车道是否仍有非死依赖活跃等待项（跳过死依赖滑入窗口等待资源或正常 after=，#870），供 par_dead_dep_stall 避免误判停摆；
+    - active_wait 标记本车道是否仍有非死依赖活跃等待项（含跳过死依赖滑入窗口等待资源/正常 after= 或仅被单机 deadline/drain/guest/pause 临时暂缓的健康具名行，#870），
+      既保持单机 held 文案隔离，又供 par_dead_dep_stall 避免把健康行误判为 0/par 停摆与 blocked；
     - cpu 取各条里最大的 cpu_wait；
     - shared=True（算力池共享车道）：① 若存在非 held 条目则仅聚合非 held 条目，避免单机 drain/pause/deadline/guest 污染全池，
       即使全员被 held 也不透传单机 held/held_t；② 按严重度与任务名确定性选取主项，保证多成员机上报顺序无关；
@@ -534,6 +535,12 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         pool = non_held if non_held else list(items)
     else:
         pool = list(items)
+    # 汇总全部条目中的具名非死依赖行（含 shared=True 时因隔离单机文案从 pool 排除的 deadline/drain/guest/pause 暂缓健康行，#870）：
+    # 防止单机临时暂缓导致 active_wait 丢失而把可自愈健康行误判为 0/par 整车道停摆与 blocked
+    all_norm_names = {
+        w.get("name") for w in items
+        if w.get("dep") not in _DEAD_DEP_RANK and w.get("name") is not None
+    }
     cpu = None
     bad = {}
     bad_rank = {}
@@ -543,7 +550,6 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     best_bad_key = None
     best_norm = None
     best_norm_key = None
-    norm_names = set()
     has_anon_norm = False
     for idx, w in enumerate(pool):
         cw = w.get("cpu_wait")
@@ -576,8 +582,6 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         else:
             if name is None:
                 has_anon_norm = True
-            else:
-                norm_names.add(name)
             if shared:
                 nkey = (0 if dep is None else 1, str(name or ""), str(why or ""))
                 if best_norm_key is None or nkey < best_norm_key:
@@ -600,9 +604,9 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     out["cycles"] = sorted(cycles)
     out["bad_deps"] = {k: DEAD_DEPS[rk] for k, rk in bad_rank.items()}
     out["win_deadlock"] = win_dl
-    # 仅当存在不属于 bad 集合的非死依赖等待项时才视为活跃等待：
-    # 避免共享车道多成员机对同一死依赖任务（如一台报 failed、另一台仍在宽限期报 wait）的视角差被误判为“有健康任务滑入窗口”（#869、#870）
-    out["active_wait"] = has_anon_norm or any(n not in bad for n in norm_names)
+    # 仅当存在不属于 bad 集合的非死依赖等待项（含被单机 deadline/drain/guest/pause 临时暂缓的健康行）时才视为活跃等待：
+    # 既避免共享车道多成员机对同一死依赖任务的视角差误判，又避免单机临时暂缓导致健康行被误判为 0/par 停摆与 blocked（#869、#870）
+    out["active_wait"] = has_anon_norm or any(n not in bad for n in all_norm_names)
     return out
 
 

@@ -814,6 +814,225 @@ class DeadDepParallelWindowTest(UnitBase):
         self.assertEqual(st_u1["st"], "blocked")
         self.assertIn("并行窗口已死锁", st_u1["text"])
 
+    def test_shared_list_edit_after_to_afterany_stale_peer_does_not_override(self):
+        # 熔断清盘切面 A 回归（P1）：
+        # 两台均声明 deps2 的同盘真实 worker 共同消费共享清单 q_sh；
+        # 1) 初始 mid 写 after=root_fail，两台 tick 后均落盘 status.json；
+        # 2) 将 q_sh 中的 mid 改为 afterany=root_fail，且本机 m1 对 mid 挂临时 deadline 暂缓（不立刻开跑），
+        #    同伴 m2 尚未刷新旧 status.json（仍留旧 hard 边 after=root_fail）；
+        # 3) 本机 m1 刷新后必须以本机最新拓扑为准，绝不被 m2 旧副本的 hard 压过 any，
+        #    mid 与下游 d1/d2 不判死、d1/d2 保持正常 wait 占满 par=2 窗口，free1 不误跳过；
+        # 4) 同步验证第 3 台未消费 q_sh 的 worker（按快照新鲜度选 m1）与 waits.board_deps_snapshot 同口径去重，
+        #    以及不同路径的独立清单绝不被错合并。
+        now = time.time()
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        w1 = self.w
+        w2 = self.hosts.worker("m2")
+        w3 = self.hosts.worker("m3")
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["pa"]}], **({"pool": sid} if use_pool else {})}
+        for w in (w1, w2):
+            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q_sh, q_dn, q_priv = self.hosts.queues({
+            "sh": ["root_fail|true   # gpus=0", "mid|true   # gpus=0 est_min=120 after=root_fail"],
+            "dn": [
+                "# labmon: par=2",
+                "d1|true   # gpus=0 est_min=5 after=mid",
+                "d2|true   # gpus=0 est_min=5 after=mid",
+                "free1|true   # gpus=0 est_min=5",
+            ],
+            "priv": ["other_x|true   # gpus=0 after=root_fail"],
+        }, "pa")
+        for qx in (q_sh, q_dn, q_priv):
+            os.makedirs(qx["state"], exist_ok=True)
+        Path(q_sh["state"], "root_fail.failed").write_text("", encoding="utf-8")
+        sh_dir = self.hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        (sh_dir / (self.hosts.m.qslug(q_sh["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_sh["root"], "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8",
+        )
+        m1_reg = self.hosts.home / "hosts" / "t" / "queues"
+        m1_reg.mkdir(parents=True, exist_ok=True)
+        (m1_reg / (self.hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8",
+        )
+        m2_reg = self.hosts.home / "hosts" / "m2" / "queues"
+        m2_reg.mkdir(parents=True, exist_ok=True)
+        (m2_reg / (self.hosts.m.qslug(q_priv["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_priv["root"], "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8",
+        )
+        launched1, launched2 = [], []
+        with mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+             mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
+             mock.patch.object(w1, "alive_job", lambda j: True), \
+             mock.patch.object(w2, "alive_job", lambda j: True):
+            # 阶段 1：m2 先落盘旧拓扑（mid: after=root_fail，带 deps2 能力）
+            w2.peer_t = 0
+            w2.tick(w2.registry(), True)
+            st2_old = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
+            self.assertIn("deps2", st2_old.get("caps") or [])
+            # 将 m2 状态时刻调早 20 秒，模拟滞后同伴快照
+            st2_old["t"] = now - 20
+            Path(w2.p.status).write_text(json.dumps(st2_old), encoding="utf-8")
+
+            # 阶段 2：改写共享清单 q_sh，将 mid 从 after=root_fail 改为 afterany=root_fail；
+            # 给 m1 挂临时 deadline（30 分钟）使 est_min=120 的 mid 暂缓，同时 m2 未刷新旧快照
+            Path(q_sh["root"], "jobs", "q.txt").write_text(
+                "root_fail|true   # gpus=0\nmid|true   # gpus=0 est_min=120 afterany=root_fail\n",
+                encoding="utf-8",
+            )
+            Path(w1.p.overrides).write_text(json.dumps([{
+                "id": "dl1", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时截止",
+            }]), encoding="utf-8")
+            w1.peer_t = 0
+            w1.tick(w1.registry(), True)
+            # 本机 m1 最新拓扑（afterany=root_fail）必须压过 m2 滞后旧副本的 hard 边
+            self.assertNotIn(("pa", "mid"), w1.dead_deps)
+            self.assertNotIn(("pa", "d1"), w1.dead_deps)
+            self.assertNotIn(("pa", "d2"), w1.dead_deps)
+            self.assertNotIn("free1", launched1)
+            # 不同路径的独立清单 q_priv（other_x: after=root_fail）未被错合并，仍准确判死
+            self.assertEqual(w1.dead_deps.get(("pa", "other_x")), ("failed", ("pa", "root_fail"), ("pa", "root_fail")))
+
+            # 阶段 3：第 3 台不消费 q_sh 的 worker（w3）同时看到新鲜 m1 与滞后 m2：按新鲜度选 m1 的 afterany 拓扑
+            st1_fresh = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+            st1_fresh["t"] = now - 1
+            Path(w1.p.status).write_text(json.dumps(st1_fresh), encoding="utf-8")
+            q_w3, = self.hosts.queues({"w3dn": ["# labmon: par=2", "w3a|true   # gpus=0 after=mid", "w3b|true   # gpus=0 after=mid", "w3free|true   # gpus=0"]}, "pa")
+            os.makedirs(q_w3["state"], exist_ok=True)
+            launched3 = []
+            with mock.patch.object(w3, "launch", _fake_launch_factory(w3, launched3)), \
+                 mock.patch.object(w3, "alive_job", lambda j: True):
+                w3.peer_t = 0
+                w3.tick([q_w3], True)
+                self.assertNotIn(("pa", "mid"), w3.dead_deps)
+                self.assertNotIn(("pa", "w3a"), w3.dead_deps)
+                self.assertNotIn("w3free", launched3)
+
+            # 阶段 4：waits.board_deps_snapshot 对同盘共享清单按新鲜度去重，仅下发新鲜 afterany 拓扑
+            glob_snap = {
+                "t": now,
+                "hosts": [
+                    {"id": "t", "label": "t", "online": True, "worker_up": True, "status": st1_fresh,
+                     "caps": {"source": "ssh", "runner": "worker", "home": ["shared", "wh1"]}},
+                    {"id": "m2", "label": "m2", "online": True, "worker_up": True, "status": st2_old,
+                     "caps": {"source": "ssh", "runner": "worker", "home": ["shared", "wh1"]}},
+                ],
+            }
+            bstate = Path(self.hosts.d, "bstate_dedup")
+            pdir = bstate / "pa"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "snapshot.json").write_text(json.dumps({"generated": now, "hosts": [], "lanes": [], "jobs": []}), encoding="utf-8")
+            with mock.patch("labmon.waits.PJ.registered", lambda: ["pa"]), \
+                 mock.patch("labmon.waits.PJ.project_ids", lambda: ["pa"]), \
+                 mock.patch("labmon.waits.PJ.out_dir", lambda pid: bstate / pid), \
+                 mock.patch("labmon.waits.DB.query_usage", lambda **kw: []):
+                bds = W.board_deps_snapshot(
+                    glob_snap, t=now, ephemeral_recs=[],
+                    host_homes={"t": ("shared", "wh1"), "m2": ("shared", "wh1")},
+                )
+            mid_lanes = [ln for ln in bds["lanes"] if "mid" in (ln.get("jobs") or [])]
+            self.assertEqual(len(mid_lanes), 1, mid_lanes)
+            self.assertEqual(mid_lanes[0]["host"], "t")
+            self.assertIn("mid", mid_lanes[0].get("deps_any") or {})
+
+    def test_remote_missing_dep_chain_propagates_to_local_skip(self):
+        # 熔断清盘切面 C 回归（P2）：
+        # 1) 单跳远端缺失链：m2 上 mid 依赖不存在的 typo，m1 上 par=2 清单 d1/d2 依赖 mid、后段 free1 无依赖；
+        #    未满 DEP_MISS_S 前 d1/d2 保持 wait 占格不跳过；推进超过 DEP_MISS_S 后，m1 经闭包计时识别 typo 成熟缺失，
+        #    跳过 d1/d2 并放行 free1；
+        # 2) 两跳远端缺失链：m1(e1/e2 after=r1) -> m2(r1 after=r2) -> m3(r2 after=typo2) 同样在满 DEP_MISS_S 后跳过放行 free2；
+        # 3) 安全护栏：未满 DEP_MISS_S 的新提交不误判缺失，且一旦新任务出现立即清除 dep_miss；过期离线同伴不触发缺失计时。
+        t0 = time.time() - 500
+        w1 = self.w
+        w2 = self.hosts.worker("m2")
+        w3 = self.hosts.worker("m3")
+        q_m2, q_m3, q_m1 = self.hosts.queues({
+            "m2q": ["mid|true   # gpus=0 after=typo", "r1|true   # gpus=0 after=r2", "fresh_mid|true   # gpus=0 after=brand_new"],
+            "m3q": ["r2|true   # gpus=0 after=typo2"],
+            "m1q": [
+                "# labmon: par=2",
+                "d1|true   # gpus=0 after=mid",
+                "d2|true   # gpus=0 after=mid",
+                "free1|true   # gpus=0",
+            ],
+        }, "pa")
+        q_m1_2hop, q_m1_fresh = self.hosts.queues({
+            "m1_2hop": [
+                "# labmon: par=2",
+                "e1|true   # gpus=0 after=r1",
+                "e2|true   # gpus=0 after=r1",
+                "free2|true   # gpus=0",
+            ],
+            "m1_fresh": [
+                "# labmon: par=2",
+                "f1|true   # gpus=0 after=fresh_mid",
+                "f2|true   # gpus=0 after=fresh_mid",
+                "free_hold|true   # gpus=0",
+            ],
+        }, "pa")
+        for qx in (q_m2, q_m3, q_m1, q_m1_2hop, q_m1_fresh):
+            os.makedirs(qx["state"], exist_ok=True)
+        launched1, launched2, launched3 = [], [], []
+        cur_t = [t0]
+        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
+             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+             mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
+             mock.patch.object(w3, "launch", _fake_launch_factory(w3, launched3)), \
+             mock.patch.object(w1, "alive_job", lambda j: True), \
+             mock.patch.object(w2, "alive_job", lambda j: True), \
+             mock.patch.object(w3, "alive_job", lambda j: True):
+            # 时刻 T0：未满 DEP_MISS_S（120s），单跳、两跳与新提交均应保持 wait 占格，绝不提前跳过
+            for w, qs in ((w3, [q_m3]), (w2, [q_m2]), (w1, [q_m1, q_m1_2hop, q_m1_fresh])):
+                w.peer_t = -1e9
+                w.tick(qs, True)
+            self.assertEqual(launched1, [])
+            self.assertEqual(w1.dead_deps, {})
+            self.assertIn(("pa", "typo"), w1.dep_miss)
+            self.assertIn(("pa", "typo2"), w1.dep_miss)
+            self.assertIn(("pa", "brand_new"), w1.dep_miss)
+
+            # 时刻 T0 + 30s：brand_new 在 m3 上新出现，应立即清除 dep_miss 且不误判缺失
+            cur_t[0] = t0 + 30
+            q_m3_new, = self.hosts.queues({"m3_new": ["brand_new|true   # gpus=0 after=r2"]}, "pa")
+            os.makedirs(q_m3_new["state"], exist_ok=True)
+            for w, qs in ((w3, [q_m3, q_m3_new]), (w2, [q_m2]), (w1, [q_m1, q_m1_2hop, q_m1_fresh])):
+                w.peer_t = -1e9
+                w.tick(qs, True)
+            self.assertNotIn(("pa", "brand_new"), w1.dep_miss)
+            self.assertEqual(launched1, [])
+
+            # 时刻 T0 + DEP_MISS_S + 15s：远端 typo 与两跳 typo2 均满宽限期 -> m1 跳过 d1/d2 与 e1/e2 并放行 free1/free2；
+            # brand_new 依赖 r2->typo2 亦随之传播，但先核对 d1/d2 与 e1/e2 的根因均为准确远端缺失任务
+            cur_t[0] = t0 + self.hosts.m.DEP_MISS_S + 15
+            for w, qs in ((w3, [q_m3]), (w2, [q_m2]), (w1, [q_m1, q_m1_2hop])):
+                w.peer_t = -1e9
+                w.tick(qs, True)
+            self.assertEqual(w1.dead_deps.get(("pa", "mid")), ("missing", ("pa", "typo"), ("pa", "typo")))
+            self.assertEqual(w1.dead_deps.get(("pa", "d1")), ("missing", ("pa", "mid"), ("pa", "typo")))
+            self.assertEqual(w1.dead_deps.get(("pa", "d2")), ("missing", ("pa", "mid"), ("pa", "typo")))
+            self.assertEqual(w1.dead_deps.get(("pa", "e1")), ("missing", ("pa", "r1"), ("pa", "typo2")))
+            self.assertIn("free1", launched1)
+            self.assertIn("free2", launched1)
+
+            # 安全护栏：过期离线同伴（age > STATUS_STALE_S）里的远端缺失边绝不触发本机新缺失计时
+            w4 = self.hosts.worker("m4")
+            q_off, = self.hosts.queues({"offq": ["off_mid|true   # gpus=0 after=off_ghost"]}, "pa")
+            os.makedirs(q_off["state"], exist_ok=True)
+            w4.peer_t = -1e9
+            w4.tick([q_off], True)
+            st4 = json.loads(Path(w4.p.status).read_text(encoding="utf-8"))
+            st4["t"] = cur_t[0] - (self.hosts.m.STATUS_STALE_S + 60)
+            Path(w4.p.status).write_text(json.dumps(st4), encoding="utf-8")
+            q_m1_off, = self.hosts.queues({"m1_off": ["# labmon: par=2", "g1|true   # gpus=0 after=off_mid", "g2|true   # gpus=0 after=off_mid", "free_off|true   # gpus=0"]}, "pa")
+            os.makedirs(q_m1_off["state"], exist_ok=True)
+            w1.peer_t = -1e9
+            w1.tick([q_m1_off], True)
+            self.assertNotIn(("pa", "off_ghost"), w1.dep_miss)
+            self.assertNotIn(("pa", "off_mid"), w1.dead_deps)
+            self.assertNotIn("free_off", launched1)
+
 
 class DeadDepScalePerfTest(UnitBase):
     """第 17 维性能回归用例：真实最坏规模（6 主机 × 16 清单 × 200 行 = 3200 节点）下严格线性 O(V + E)。"""

@@ -171,6 +171,25 @@ class AggregateAndStallUnitTest(unittest.TestCase):
         self.assertIsNone(agg_h["held_t"])
         self.assertEqual(agg_h["head"], "j1")
 
+        # 共享车道隔离单机 held 文案的同时，必须保留被 deadline/drain 暂缓的健康具名行的 active_wait（#870）
+        mixed_deadline = [
+            {"name": "b1", "why": "等的 p0 跑失败了", "dep": "failed", "held": None},
+            {"name": "b2", "why": "等的 p0 跑失败了", "dep": "failed", "held": None},
+            {"name": "h1", "why": "截止前跑不完", "dep": None, "held": "deadline"},
+        ]
+        agg_dl = P.aggregate_lane_waiting(mixed_deadline, ovt={"deadline": 5678}, shared=True)
+        self.assertEqual((agg_dl["dep"], agg_dl["head"], agg_dl["held"], agg_dl["held_t"]), ("failed", "b1", None, None))
+        self.assertTrue(agg_dl["active_wait"])
+
+        # 若被 held 暂缓的仅是同一批已在 bad 中的死依赖任务（无额外健康行），active_wait 仍为 False
+        only_bad_held = [
+            {"name": "b1", "why": "等的 p0 跑失败了", "dep": "failed", "held": None},
+            {"name": "b2", "why": "等的 p0 跑失败了", "dep": "failed", "held": None},
+            {"name": "b1", "why": "本机 drain", "dep": None, "held": "drain"},
+        ]
+        agg_bh = P.aggregate_lane_waiting(only_bad_held, ovt={"drain": 1234}, shared=True)
+        self.assertFalse(agg_bh["active_wait"])
+
         # 单机模式（shared=False）照常透传 held 与 held_t
         agg_single = P.aggregate_lane_waiting(all_held, ovt={"drain": 1234}, shared=False)
         self.assertEqual((agg_single["held"], agg_single["held_t"]), ("drain", 1234))
@@ -1665,6 +1684,149 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         wakes = O._cycle_wakes(glob_hosts)
         cycs, _ = W._lane_cycle_alerts(snap)
         self.assertEqual({w["key"] for w in wakes}, set(cycs.keys()))
+
+    def test_shared_pool_deadline_held_healthy_job_not_stalled_or_jobwatch_blocked(self):
+        # 熔断清盘切面 B 回归（P1，真实 Worker.tick -> collect.build -> waits.JobWatch 全链路）：
+        # par=2 共享清单跳过两条 failed 死依赖（b1/b2）后，后段健康任务 h1 仅因本机临时 deadline 暂缓；
+        # 1) shared=True 仍隔离单机 held 文案（lane.held / lane.paused 为 None），但 active_wait=True 必须保留健康行信息；
+        # 2) par_dead_dep_stall 返回 None（不误报 0/2 停摆），_job_state_core 保持 h1 为 queued；
+        # 3) 连续 2 份新鲜快照喂给真实 JobWatch，绝不终结等待；
+        # 4) 临时 deadline 到期清除后，无需修复失败上游，h1 在下一轮立即放行。
+        now = time.time()
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        mh_dir = Path(self.tmp.name) / "mh_deadline_hold"
+        mh_dir.mkdir(parents=True, exist_ok=True)
+        hosts = Hosts(mh_dir)
+        w1 = hosts.worker("m1")
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
+        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q_dn, = hosts.queues(
+            {
+                "dn": [
+                    "# labmon: par=2",
+                    "prep_fail|true   # gpus=0",
+                    "b1|true   # gpus=0 est_min=5 after=prep_fail",
+                    "b2|true   # gpus=0 est_min=5 after=prep_fail",
+                    "h1|true   # gpus=0 est_min=120",
+                ],
+            },
+            "p1",
+        )
+        os.makedirs(q_dn["state"], exist_ok=True)
+        Path(q_dn["state"], "prep_fail.failed").write_text("", encoding="utf-8")
+        sh_dir = hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        # 本机临时 deadline（30 分钟后截止）：est_min=5 的 b1/b2 不受 deadline 挡住仍报 dep=failed，est_min=120 的 h1 被 deadline 暂缓
+        Path(w1.p.overrides).write_text(json.dumps([{
+            "id": "dl_tmp", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时续租截止",
+        }]), encoding="utf-8")
+        launched = []
+
+        def _fake_launch(r, cards):
+            q = r["q"]
+            os.makedirs(q["state"], exist_ok=True)
+            pid = os.getpid()
+            launched.append(r["name"])
+            w1.running[r["key"]] = {
+                "kind": "queue", "key": r["key"], "project": r["project"], "name": r["name"],
+                "q": q, "pid": pid, "t0": now, "gpus": [c["uuid"] for c in cards],
+                "ngpu": r["ngpu"], "vram": r["vram"], "ram": r["ram"], "tag": r["tag"],
+                "excl": r["excl"], "est_min": r["est_min"], "cpus": r["cpus"], "io": r["io"],
+                "est": r["est"], "deps": list(r.get("deps") or ()),
+                "deps_any": list(r.get("deps_any") or ()), "cmd": r.get("cmd") or "",
+                "use": {}, "stop": q.get("stop", "boundary"),
+            }
+            cur_p = Path(q["state"], "current")
+            prev = cur_p.read_text(encoding="utf-8") if cur_p.exists() else ""
+            cur_p.write_text(prev + f"{r['name']} {pid} 2026-12-08 00:00:00 m1\n", encoding="utf-8")
+
+        def _build_snap(st_dict, gen_t, out_sub):
+            od = Path(self.tmp.name) / out_sub
+            od.mkdir(parents=True, exist_ok=True)
+            hf = od / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+                + (f'[pools.{sid}]\nlabel = "算力池 {sid}"\nhosts = ["m1"]\n' if use_pool else ""),
+                encoding="utf-8",
+            )
+            raw_dn = P.queue_gpu_queue({"id": "dn_lane", "type": "gpu_queue", "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "pool": True, "me": "m1"})
+            probes = {
+                host_id: (None, None),
+                "m1": ({"t": gen_t, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"dn_lane": raw_dn}, "errors": []}, None),
+            }
+            glob = {"t": gen_t, "hosts": [{"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": st_dict}]}
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+                base_cfg = CF.load(od / "m.toml", text='id = "p1"\ntitle = "临时截止联动"\ninterval = 60\n')
+                dn_q = {
+                    "id": "dn_lane", "name": "共享训练", "host": host_id, "type": "gpu_queue",
+                    "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": sid, "project": "p1",
+                }
+                if not use_pool:
+                    dn_q["reg_home"] = "/shared/wh"
+                cfg = CF.with_queues(base_cfg, [dn_q])
+                with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1"}, "returned": set()}), \
+                     mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                    snap = C.build(cfg, probes, od, glob_snap=glob)
+            snap["generated"] = gen_t
+            return snap
+
+        try:
+            with mock.patch.object(w1, "launch", _fake_launch), \
+                 mock.patch.object(w1, "alive_job", lambda j: True):
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                self.assertEqual(launched, [])
+                st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+                by_name = {w["name"]: w for w in st1.get("waiting") or [] if w.get("name")}
+                self.assertEqual(by_name["b1"]["dep"], "failed")
+                self.assertEqual(by_name["b2"]["dep"], "failed")
+                self.assertIsNone(by_name["h1"]["dep"])
+                self.assertEqual(by_name["h1"]["held"], "deadline")
+
+                snap1 = _build_snap(st1, now + 10, "out_dl_1")
+                ln1 = snap1["lanes"][0]
+                self.assertEqual((ln1["dep"], ln1["head"], ln1["running_n"]), ("failed", "b1", 0))
+                self.assertIsNone(ln1.get("held"))
+                self.assertIsNone(ln1.get("paused"))
+                self.assertTrue(ln1.get("active_wait"))
+                self.assertIsNone(P.par_dead_dep_stall(ln1))
+                self.assertEqual([a["key"] for a in snap1["alerts"] if a["key"].startswith("dep:")], ["dep:dn_lane:b1:failed"])
+                self.assertEqual(W._job_state_core(snap1, "h1", [])["st"], "queued")
+                self.assertEqual(W._job_state_core(snap1, "b1", [])["st"], "blocked")
+
+                # 真实 JobWatch 连续喂入 2 份新鲜快照：h1 绝不能被终结为 blocked
+                jw_out = Path(self.tmp.name) / "jw_dl"
+                jw_out.mkdir(parents=True, exist_ok=True)
+                ov_p = Path(self.tmp.name) / "ov_dl.json"
+                save_json(ov_p, {"wake": []})
+                cfg_jw = {"id": "p1", "interval": 60, "alerts": {"stale_min": 10}}
+                jw = W.JobWatch(cfg_jw, jw_out, ["h1"], overview=ov_p)
+                jw.t0 = now
+                with mock.patch.object(W.PJ, "archived_msg", return_value=None), \
+                     mock.patch.object(W.DB, "query_usage", return_value=[]):
+                    save_json(jw_out / "snapshot.json", snap1)
+                    res1 = jw.check()
+                    self.assertFalse(res1[("p1", "h1")]["final"])
+                    self.assertEqual(res1[("p1", "h1")]["st"], "queued")
+
+                    snap2 = _build_snap(st1, now + 20, "out_dl_2")
+                    save_json(jw_out / "snapshot.json", snap2)
+                    res2 = jw.check()
+                    self.assertFalse(res2[("p1", "h1")]["final"])
+                    self.assertEqual(res2[("p1", "h1")]["st"], "queued")
+
+                # 临时 deadline 清除后，无需修复 prep_fail，下一轮 h1 立刻放行
+                Path(w1.p.overrides).write_text("[]", encoding="utf-8")
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                self.assertEqual(launched, ["h1"])
+        finally:
+            hosts.close()
 
 
 if __name__ == "__main__":

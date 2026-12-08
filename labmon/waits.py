@@ -25,7 +25,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
-from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key, list_path, path_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -686,8 +686,9 @@ def board_deps_snapshot(
 
     # 5. 叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑）
     lanes_out: list[dict] = []
-    # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属
-    for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], item[0])):
+    seen_lane_keys: set[tuple] = set()
+    # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属及同盘共享清单唯一拓扑（#870）
+    for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], 0 if item[1].get("deps_typed") else 1, item[0])):
         st_t = lw["st_t"]
         is_stale = lw["stale"]
         plan_ends = lw["plan_ends"]
@@ -701,7 +702,12 @@ def board_deps_snapshot(
             held = ln.get("held") if isinstance(ln.get("held"), str) and ln.get("held") else None
             raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
             par = ln.get("par") if isinstance(ln.get("par"), int) and not isinstance(ln.get("par"), bool) and ln.get("par") > 1 else 1
-            if raw_deps or len(jnames) > 1 or ln.get("gang"):
+            lroot, lqueue = ln.get("root"), ln.get("queue")
+            lkey = (lw["home"], pid, path_key(list_path(str(lroot), str(lqueue)))) if (lroot and lqueue) else None
+            dup_lane = lkey is not None and lkey in seen_lane_keys
+            if lkey is not None:
+                seen_lane_keys.add(lkey)
+            if not dup_lane and (raw_deps or len(jnames) > 1 or ln.get("gang")):
                 clean_deps = {}
                 for dn, ds in raw_deps.items():
                     if isinstance(dn, str) and isinstance(ds, list):

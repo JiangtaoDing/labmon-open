@@ -152,6 +152,69 @@ def _intrinsic_cycle_nodes(nodes, hard_adj, gang_adj):
     return cyc
 
 
+def _lane_file_key(ln):
+    """同盘清单的规范文件键 (project, path_key(list_path(root, queue)))；无 root/queue（单元申请或跨盘车道）返回 None。"""
+    proj, root, queue = ln.get("project"), ln.get("root"), ln.get("queue")
+    if proj and root and queue:
+        return (proj, _P.path_key(_P.list_path(root, queue)))
+    return None
+
+
+def _dedup_dep_lanes(raw_lanes, peer_caps=None, local_qkeys=()):
+    """对同盘同一物理清单（含共享清单）的多主机 todo 副本按本机权威与快照新鲜度选定唯一拓扑（#870）。
+
+    规则：
+    - 仅对具有相同 (project, path_key(list_path(root, queue))) 的同盘条目去重；不同清单或无 root/queue 的单元申请互不合并；
+    - 优先级：本机（host is None）> 同伴按 age 越小（t 越新）优先 > 具备 deps2（deps_typed=True）优先 > host 字典序；
+    - 若某清单键在 local_qkeys 中（本机本轮已完整读盘）但本机未产出 todo（盘上已无未认领行），则剥离滞后同伴副本中的旧 deps/deps_any；
+    - 合并非权威同伴副本上正在运行（无 deps）的 gang 成员信息，避免丢失跨机运行中成组成员。"""
+    pcaps = peer_caps or {}
+    loc_set = set(local_qkeys or ())
+    grouped = {}
+    order = []
+    out = []
+    for entry in raw_lanes or ():
+        host, age, t, ln = entry
+        fk = _lane_file_key(ln)
+        if fk is None:
+            out.append(entry)
+            continue
+        if host is None:
+            deps_typed = True
+        elif "deps_typed" in ln:
+            deps_typed = bool(ln["deps_typed"])
+        else:
+            deps_typed = (_C.DEPS_ANY_CAP in pcaps.get(host, ())) or ("deps_any" in ln)
+        rk = (0 if host is None else 1, float(age), 0 if deps_typed else 1, "" if host is None else str(host))
+        if fk not in grouped:
+            grouped[fk] = []
+            order.append(fk)
+        grouped[fk].append((rk, entry))
+    for fk in order:
+        items = grouped[fk]
+        items.sort(key=lambda x: x[0])
+        best_host, best_age, best_t, best_ln = items[0][1]
+        if best_host is not None and fk in loc_set:
+            # 本机本轮已读该清单且无未认领行：滞后同伴副本仅可能贡献正在运行的无依赖行，绝不沿用旧 deps/deps_any
+            stripped = dict(best_ln, deps={})
+            stripped.pop("deps_any", None)
+            best_ln = stripped
+        elif len(items) > 1:
+            extra_gang = {}
+            base_gang = best_ln.get("gang") or {}
+            for _, (_, _, _, pln) in items[1:]:
+                pdeps = pln.get("deps") or {}
+                for gn, gv in (pln.get("gang") or {}).items():
+                    if gn not in base_gang and gn not in pdeps and gn not in extra_gang:
+                        extra_gang[gn] = gv
+            if extra_gang:
+                merged_gang = dict(base_gang)
+                merged_gang.update(extra_gang)
+                best_ln = dict(best_ln, gang=merged_gang)
+        out.append((best_host, best_age, best_t, best_ln))
+    return out
+
+
 def dead_dep_closure(
     dep_idx,
     lanes,
@@ -431,18 +494,45 @@ class DepsMixin:
         last = self.hist_last()
         loc_idx = {k: v for k, (v, _) in last.items()}
         loc_idx.update((k, v if v != "?" else loc_idx.get(k, "failed")) for k, v in self.marks.items())
-        where, lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo
-        for host, age, t, ln in lanes:
+        where, raw_lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo
+        for host, age, t, ln in raw_lanes:
             for n in ln["jobs"]:
                 k = (ln["project"], n)
                 if host is not None and last.get(k, ("", 0))[1] > t:    # 那台写状态之后才跑完的：用量记录说了算
                     continue
                 if k not in where or age < where[k][1]:                 # 几处都有的取本机的、再取状态最新的
                     where[k] = (host, age, ln.get("held"))
+        # 同盘同一物理清单按本机权威与快照新鲜度选定唯一拓扑，避免共享清单修改后被同伴旧 todo 的强边/旧依赖覆盖（#870）
+        local_qkeys = {
+            (q["project"], _P.path_key(_P.list_path(q["root"], q["jobs"])))
+            for q in queues
+            if not q.get("sleeping") and q.get("_jobs_ok") and q.get("project") and q.get("root") and q.get("jobs")
+        }
+        lanes = _dedup_dep_lanes(raw_lanes, getattr(self, "peer_caps", None) or {}, local_qkeys)
         want = {(d[0], d[1]) for ln in self.todo for ds in ln["deps"].values() for d in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
+        peer_hosts = set(self.peer_st)
+        # 沿本机与新鲜同盘同伴车道展开可达显式依赖闭包：既覆盖多跳远端链的休眠标记懒读，也覆盖远端缺失根因计时（#870）
+        fresh_edge_map = {}
+        for host, _, _, ln in lanes:
+            if host is not None and host not in peer_hosts:
+                continue
+            proj = ln.get("project")
+            for n, ds in (ln.get("deps") or {}).items():
+                if ds:
+                    fresh_edge_map.setdefault((proj, n), []).extend(
+                        (d[0], d[1]) for d in ds if isinstance(d, (list, tuple)) and len(d) >= 2
+                    )
+        closure_want = set(want)
+        bfs_q = collections.deque(want)
+        while bfs_q:
+            u = bfs_q.popleft()
+            for dv in fresh_edge_map.get(u, ()):
+                if dv not in closure_want:
+                    closure_want.add(dv)
+                    bfs_q.append(dv)
         # 重启后恢复休眠态的队列尚未缓存 sleep_marks：当有同项目的依赖查询时按需懒读一次该休眠队列的状态目录，
         # 无论 usage.jsonl 是否已有旧记录（如历史失败后手工 .done 或反之），都以本机标记为准并与非休眠队列同口径覆盖 loc_idx（#164）
-        want_p = {p for p, _ in want}
+        want_p = {p for p, _ in closure_want}
         if want_p:
             smarks = getattr(self, "sleep_marks", None)
             if smarks is not None:
@@ -465,7 +555,6 @@ class DepsMixin:
         disk_failed = [k for k, v in loc_idx.items() if v == "failed"]
         disk_pending = list(where)
         local_ts = {k: t1 for k, (_, t1) in last.items()}
-        peer_hosts = set(self.peer_st)
         board_used = set()
         idx = _P.merge_dep_state(
             None, None, None,
@@ -512,6 +601,23 @@ class DepsMixin:
                         continue
                     board_lanes.append(bln)
                     lanes.append((bh or "board", bd["age"], bd["t"], bln))
+                if not bd["stale"] and board_lanes:
+                    # 新鲜看板中转跨盘车道同样纳入可达缺失根因展开（陈旧看板 fail-closed 不展开，#870）
+                    board_edge_map = {}
+                    for bln in board_lanes:
+                        bproj = bln.get("project")
+                        for n, ds in (bln.get("deps") or {}).items():
+                            if ds:
+                                board_edge_map.setdefault((bproj, n), []).extend(
+                                    (d[0], d[1]) for d in ds if isinstance(d, (list, tuple)) and len(d) >= 2
+                                )
+                    bfs_b = collections.deque(closure_want)
+                    while bfs_b:
+                        u = bfs_b.popleft()
+                        for dv in board_edge_map.get(u, []) + fresh_edge_map.get(u, []):
+                            if dv not in closure_want:
+                                closure_want.add(dv)
+                                bfs_b.append(dv)
 
         self.dep_idx = idx
         self.dead = {k for k, v in idx.items() if v == "failed" and k not in board_stale_map}
@@ -520,10 +626,27 @@ class DepsMixin:
         self.dep_board_ends = board_ends
         self.dep_board_stale = board_stale_map
         self.dep_board_lanes = board_lanes
-        self.dep_miss = {k: t for k, t in self.dep_miss.items() if k in want and k not in idx}
-        for k in want:
+        # 仅保留可达且仍不在 idx 中的缺失目标；消费新鲜同盘同伴已观测到的缺失持续时长（用同伴自身时钟差消除跨机时钟偏移，#870）
+        peer_miss_elapsed = {}
+        for _, st in self.peer_st.items():
+            st_t = st.get("t")
+            if not isinstance(st_t, (int, float)):
+                continue
+            for item in st.get("dep_miss") or ():
+                if isinstance(item, (list, tuple)) and len(item) >= 3 and item[0] and item[1] and isinstance(item[2], (int, float)):
+                    el = max(0.0, float(st_t) - float(item[2]))
+                    mk = (item[0], item[1])
+                    if el > peer_miss_elapsed.get(mk, 0.0):
+                        peer_miss_elapsed[mk] = el
+        self.dep_miss = {k: t for k, t in self.dep_miss.items() if k in closure_want and k not in idx}
+        bd_stale = bool(bd["valid"] and bd["stale"])
+        for k in closure_want:
             if k not in idx:
-                self.dep_miss.setdefault(k, now)
+                base_t = self.dep_miss.setdefault(k, now)
+                if not bd_stale and k in peer_miss_elapsed:
+                    eff_t = now - min(peer_miss_elapsed[k], _C.DEP_STALE_S)
+                    if eff_t < base_t:
+                        self.dep_miss[k] = eff_t
         self._slot_deps = {(r.get("project"), r["name"]): dep_keys(r) for r in reqs if r.get("kind") == "slot" and dep_keys(r)}
         self.dead_deps = self.compute_dead_deps(now)
         self._dead_deps_now = now
@@ -753,10 +876,13 @@ class DepsMixin:
         return self._dep_next_cached()[0]
 
     def dep_waiters(self):
-        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机、同盘别的主机与看板中转还会跑的（todo、peer_todo、dep_board_lanes）。
+        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，优先取已去重的 dep_lanes（无则回退 todo、peer_todo、dep_board_lanes）。
         有人等着的行不分到新车道：挪走后等它的何时开始会变（fit --list，#144）。"""
         out = {}
-        for ln in self.todo + [x[3] for x in self.peer_todo] + list(getattr(self, "dep_board_lanes", ()) or ()):
+        src = [ln for _, _, _, ln in self.dep_lanes] if getattr(self, "dep_lanes", None) else (
+            self.todo + [x[3] for x in self.peer_todo] + list(getattr(self, "dep_board_lanes", ()) or ())
+        )
+        for ln in src:
             for n, ds in (ln.get("deps") or {}).items():
                 for k in ds:
                     out.setdefault(tuple(k[:2]), set()).add((ln.get("project"), n))
