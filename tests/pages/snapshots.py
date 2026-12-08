@@ -868,7 +868,7 @@ def project_shared() -> dict:
     d = copy.deepcopy(project())
     sl = "ps/jobs/s.txt"
     d["lanes"].append(dict(d["lanes"][0], id=sl, host="pool", pool=True, fs_skew=None, root="/data/me/proj-a/ps", queue="jobs/s.txt", state_dir="/data/me/proj-a/ps/results/_queue", shared="shared", par=2,
-                           running_n=2, waiting=None, pool_since=None, total=5, done=1, failed=0, unfinished=4, eta_ts=NOW + 100 * 60))
+                           running_n=2, waiting=None, pool_since=None, consumers=["srv-a", "srv-b"], total=5, done=1, failed=0, unfinished=4, eta_ts=NOW + 100 * 60))
     job = lambda id_, status, **kw: {"id": id_, "est_min": 60.0, "status": status, "lane": sl, "hold": False, "group": None, "dur_min": 60.0, "dur_src": "清单估时", **kw}  # noqa: E731
     d["jobs"] += [job("sh_1", "running", host="srv-a", start_ts=NOW - 20 * 60, elapsed_min=20.0, remaining_min=40.0, eta_ts=NOW + 40 * 60, speed=[], eta_source="清单估时"),
                   job("sh_2", "running", host="srv-b", frozen=True, start_ts=NOW - 50 * 60, elapsed_min=50.0, remaining_min=10.0, eta_ts=NOW + 10 * 60, speed=[], eta_source="清单估时"),
@@ -879,7 +879,7 @@ def project_shared() -> dict:
     dl = "pd/jobs/d.txt"
     d["hosts"].append({"id": "domain", "label": "同盘共享清单", "pool": True, "pool_id": "domain", "ok": True, "error": None})
     d["lanes"].append(dict(d["lanes"][0], id=dl, host="domain", pool=True, fs_skew=None, root="/data/me/proj-a/pd", queue="jobs/d.txt", state_dir="/data/me/proj-a/pd/results/_queue",
-                           shared="domain", par=3, running_n=1, waiting=None, pool_since=None, total=2, done=0, failed=0, unfinished=2, eta_ts=NOW + 90 * 60))
+                           shared="domain", par=3, running_n=1, waiting=None, pool_since=None, consumers=["srv-a"], total=2, done=0, failed=0, unfinished=2, eta_ts=NOW + 90 * 60))
     d["jobs"] += [dict(job("dm_1", "running", host="srv-a", start_ts=NOW - 10 * 60, elapsed_min=10.0, remaining_min=50.0, eta_ts=NOW + 50 * 60, speed=[], eta_source="清单估时"), lane=dl),
                   dict(job("dm_2", "queued", plan_start_ts=NOW + 50 * 60, eta_ts=NOW + 90 * 60), lane=dl)]
     return d

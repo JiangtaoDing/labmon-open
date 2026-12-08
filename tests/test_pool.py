@@ -2501,6 +2501,56 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
                          ("h1", True, 1))
 
+    def test_shared_consumers_includes_unclaimed_borrow_and_proj_events(self):
+        """#875 Codex P1 真实上游集成：pool.shared_consumers 复用 claim_sources + consumes，包含掉线池成员与尚未认领任务的同盘借用机，collect._shared_view 下发 lane["consumers"] 且 serve.proj_events 拉取其事件。"""
+        from labmon import collect as CL
+        from labmon import serve as SV
+
+        hosts_cfg = [
+            {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
+            {"id": "h-brw", "label": "h-brw（同盘借用）", "worker_home": "/data/labmon",
+             "borrow": {"holder": "PEER", "for": ["pa"]}},
+            {"id": "h-other", "label": "h-other（别处）", "worker_home": "/other/labmon"},
+        ]
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "members": ["alice"], "worker_home": "/data/labmon"}}
+        regs = [{"host": "pool:p1", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "p1"},
+        ]}]
+        # h1 掉线（无 status）、h-brw 在线带 CLAIM_CAP 能力但尚未认领过任务、h-other 不在同盘
+        wst = {
+            "h1": {"id": "h1", "error": "SSH 超时", "worker_up": False, "status": None},
+            "h-brw": {"id": "h-brw", "error": None, "worker_up": True,
+                      "status": {"caps": [P.CLAIM_CAP], "shared_pools": [], "shared_lists": []}},
+        }
+        scope = lambda p: {"static_hosts": [], "borrowed_hosts": ["h-brw"], "pools": ["p1"]}  # noqa: E731
+        with mock.patch.object(P.CF, "pools", return_value=pm), \
+                mock.patch.object(P.CF, "active_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.PJ, "compute_scope", side_effect=scope), \
+                mock.patch.object(P, "_member_projects", return_value=None):
+            consumers = P.shared_consumers("p1", "pa", wst, regs=regs)
+            self.assertEqual(consumers, ["h-brw", "h1"])
+            sv = CL._shared_view(
+                {"reg_shared": "p1", "project": "pa", "root": "/data/pa", "jobs": "jobs/s.txt"},
+                wst, 1700001000.0, regs=regs,
+            )
+            self.assertEqual(sv["consumers"], ["h-brw", "h1"])
+
+        # serve.proj_events 应把 lane["consumers"] 中的同盘借用机纳入 project_host_events
+        fake_proj = mock.MagicMock()
+        fake_proj.id = "pa"
+        fake_proj.snapshot.return_value = {
+            "hosts": [{"id": "pool:p1", "pool": True}, {"id": "h1"}],
+            "lanes": [{"id": "l1", "host": "pool:p1", "shared": "p1", "consumers": ["h-brw", "h1"]}],
+        }
+        captured = {}
+        with mock.patch.object(SV.U, "owner_of", return_value="alice"), \
+                mock.patch.object(SV, "snapshot", return_value={"hosts": [], "projects": [], "colors": {}}), \
+                mock.patch.object(SV, "user_hosts", return_value=hosts_cfg), \
+                mock.patch.object(SV, "project_host_events", side_effect=lambda pid, hs, *a, **k: captured.setdefault("hs", list(hs)) and {}):
+            SV.proj_events(fake_proj, days=7)
+        self.assertIn("h-brw", captured["hs"])
+        self.assertIn("h1", captured["hs"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1723,5 +1723,55 @@ module.exports = function register(ctx) {
     const singleWhy = run(A, `gapWhy(D.lanes.find(l => l.host === "srv-a"), ${NOW - 6 * H}, ${NOW - 4 * H}, hostBands("srv-a"))`);
     ok(singleWhy.some(x => x.short === "等待：显存不够" && !x.text.includes("srv-a")), "单机车道 wait 文案应保持原行为：" + JSON.stringify(singleWhy));
     ok(singleWhy.some(x => x.short === "队列空" && x.text.includes("队列跑完，清单里没有待办（之后新加的任务才接着跑）")), "单机车道 qend 文案应保持原行为：" + JSON.stringify(singleWhy));
+
+    // 6. Codex P1：后端下发 lane.consumers 含尚未认领过任务的同盘借用机 srv-ext，池成员 srv-a 掉线时不误标全池掉线且能归因 srv-ext 的 wait
+    const dBrw = clone(d);
+    dBrw.hosts.push({id: "srv-ext", label: "srv-ext（同盘借用）", ok: true, borrow: {holder: "组员丙", until: NOW + 2 * H}});
+    const brwLane = dBrw.lanes.find(l => l.id === sl);
+    brwLane.consumers = ["srv-a", "srv-ext"];
+    dBrw.jobs = dBrw.jobs.filter(j => !(j.lane === sl && j.host === "srv-b"));
+    const evBrw = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.2 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-ext": [{t: NOW - 1.5 * H, kind: "wait", host: "srv-ext", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "sh_2", why: "借用机等卡"}],
+    }};
+    const AB = pjCtx(dBrw, evBrw);
+    const whyBrw = run(AB, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(!whyBrw.some(x => /全池|掉线/.test(x.short || "")), "在线借用机在 lane.consumers 中时不应误标全池掉线：" + JSON.stringify(whyBrw));
+    ok(whyBrw.some(x => x.short === "等待：借用机等卡"), "应聚合尚未认领过任务的借用机 wait 原因：" + JSON.stringify(whyBrw));
+
+    // 7. Codex P2-1：按 returned 时刻保留历史空档中的消费机，归还前的历史空档不因单机掉线误标全池掉线
+    const dRet = clone(d);
+    dRet.hosts.find(h => h.id === "srv-b").returned = NOW - 1.3 * H;
+    const evRet = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.9 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.0 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-b": [],
+    }};
+    const AR = pjCtx(dRet, evRet);
+    const whyRet = run(AR, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyRet.length === 1 && whyRet[0].short === "全池掉线" && whyRet[0].t0 === NOW - 1.3 * H && whyRet[0].t1 === NOW - 1.0 * H,
+      "srv-b 归还前在线，仅归还后的 [NOW-1.3H, NOW-1.0H] 应标全池掉线：" + JSON.stringify(whyRet));
+    const dRetAfter = clone(d);
+    dRetAfter.hosts.find(h => h.id === "srv-b").returned = NOW - 10 * 60;
+    const AR2 = pjCtx(dRetAfter, evRet);
+    const whyRetAfter = run(AR2, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(!whyRetAfter.some(x => /全池|掉线/.test(x.short || "")), "srv-b 在整段历史空档之后才归还时，不应误标全池掉线：" + JSON.stringify(whyRetAfter));
+
+    // 8. Codex P2-2：消费机停摆原因交替变化时保留边界分段，不把从未同时掉线的两段合并误标为「全池掉线」
+    const evAlt = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [
+        {t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"},
+        {t: NOW - 1.5 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"},
+        {t: NOW - 1.5 * H, kind: "override", host: "srv-a", msg: "临时指令：暂停 proj-a", act: "add", okind: "pause", target: "proj-a", until: NOW - 1.2 * H, at: NOW - 1.5 * H},
+      ],
+      "srv-b": [
+        {t: NOW - 1.8 * H, kind: "override", host: "srv-b", msg: "临时指令：暂停 proj-a", act: "add", okind: "pause", target: "proj-a", until: NOW - 1.5 * H, at: NOW - 1.8 * H},
+        {t: NOW - 1.5 * H, kind: "host_down", host: "srv-b", msg: "srv-b 掉线"},
+        {t: NOW - 1.2 * H, kind: "host_up", host: "srv-b", msg: "srv-b 恢复"},
+      ],
+    }};
+    const AA = pjCtx(d, evAlt);
+    const whyAlt = run(AA, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyAlt.length === 2 && whyAlt.every(x => x.short === "全池停摆"), "原因交替变化的两段均应标为全池停摆而非全池掉线：" + JSON.stringify(whyAlt));
+    ok(whyAlt.every(x => x.text.includes("暂停") && x.text.includes("掉线")), "悬停应同时保留暂停与掉线原因：" + JSON.stringify(whyAlt));
   });
 };

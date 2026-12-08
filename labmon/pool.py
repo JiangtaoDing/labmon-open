@@ -95,6 +95,49 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
     return out
 
 
+def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None = None, *,
+                     regs: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+                     hosts: list[dict] | None = None) -> list[str]:
+    """会消费共享来源 pid（池 id 或 DOMAIN）下项目 project 的主机 id 列表（唯一实现，#875）：
+    直接复用 claim_sources（配置/权限/共享盘资格，含此刻掉线的池成员与尚未认领过任务的同盘借用机）
+    与 worker.pure.consumes（工作台快照里在线 worker 实际在消费的来源），供 collect._shared_view 下发到
+    项目快照 lane["consumers"]，避免前端另行推断消费资格。"""
+    if not pid:
+        return []
+    pm = CF.pools() if pool_map is None else pool_map
+    hs = CF.active_hosts() if hosts is None else hosts
+    wst = wst or {}
+    out: set[str] = set()
+    scope_cache: dict[str, dict] = {}
+
+    def _scope(p: str) -> dict:
+        if p not in scope_cache:
+            scope_cache[p] = PJ.compute_scope(p)
+        return scope_cache[p]
+
+    for h in hs:
+        hid = str(h.get("id") or "")
+        if not hid:
+            continue
+        e = wst.get(hid) or {}
+        st = e.get("status") or {}
+        if consumes(st, pid, project):
+            out.add(hid)
+            continue
+        caps = st.get("caps") or ()
+        returning = bool((e.get("borrow") or {}).get("returning") or (h.get("borrow") or {}).get("returning"))
+        for src in claim_sources(h, pm, regs, caps=caps, returning=returning, scope=_scope):
+            if src.get("pool") == pid and (src.get("projects") is None or (project and project in src["projects"])):
+                out.add(hid)
+                break
+    for hid, e in wst.items():
+        if hid in out:
+            continue
+        if consumes((e or {}).get("status") or {}, pid, project):
+            out.add(str(hid))
+    return sorted(out)
+
+
 def may_claim(h: dict) -> bool:
     """这台可能从共享清单认领行吗（claim_sources 的前置条件，tick 的失联跟踪同一口径，#671）：独立主机、组员自动接入的不领，别的（池内、自用、借来）都可能领。"""
     return CP.host_caps(h).claim

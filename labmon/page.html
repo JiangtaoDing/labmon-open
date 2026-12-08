@@ -385,23 +385,29 @@ function sharedPoolId(poolHost, lane) {
   if (id === DOMAIN_ID || lane?.shared === DOMAIN_ID) return DOMAIN_ID;
   return poolHost?.pool_id || lane?.shared || (String(id).startsWith("pool:") ? String(id).slice(5) : id);
 }
-// 共享车道关联的真实消费主机 ID 列表（保序去重，唯一实现，#875）：汇总池成员/同盘域主机与实际认领过该车道任务或尝试的物理机
+// 共享车道关联的真实消费主机 ID 列表（保序去重，唯一实现，#875）：
+// 优先复用后端经 pool.shared_consumers（pool.claim_sources / worker.pure.consumes）下发的 lane.consumers，并补充历史认领过该车道任务或尝试的物理机；
+// 仅对缺 consumers 字段的旧快照回退到池成员/同盘域兼容推断（历史快照淘汰后可删）
 function sharedLaneHosts(l) {
   if (!l?.shared) return l?.host ? [l.host] : [];
-  const ph = hostOf(l.host), pid = sharedPoolId(ph, l), isDom = pid === DOMAIN_ID;
   const ids = [], add = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !ids.includes(id)) ids.push(id); };
   const claimIds = [];
   const addClaim = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !claimIds.includes(id)) claimIds.push(id); };
   for (const j of jobsOf(l.id)) if (j.host) addClaim(j.host);
   for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) addClaim(a.host);
-  if (!isDom) {
-    for (const h of D.hosts || []) if (!h.pool && !h.eph_spec && (hostCaps(h).pool === pid || h.pool_id === pid)) add(h.id);
+  if (Array.isArray(l.consumers)) {
+    for (const id of l.consumers) add(id);
   } else {
-    const homes = new Set(claimIds.map(id => { const c = hostCaps(hostOf(id)).home; return c?.[0] === "shared" ? JSON.stringify(c) : ""; }).filter(Boolean));
-    for (const h of D.hosts || []) {
-      if (h.pool || h.eph_spec || isEphemeralHost(h) || isLocalDiskHost(h)) continue;
-      if (homes.size) { const c = hostCaps(h).home; if (c?.[0] === "shared" && homes.has(JSON.stringify(c))) add(h.id); }
-      else add(h.id);
+    const ph = hostOf(l.host), pid = sharedPoolId(ph, l), isDom = pid === DOMAIN_ID;
+    if (!isDom) {
+      for (const h of D.hosts || []) if (!h.pool && !h.eph_spec && (hostCaps(h).pool === pid || h.pool_id === pid)) add(h.id);
+    } else {
+      const homes = new Set(claimIds.map(id => { const c = hostCaps(hostOf(id)).home; return c?.[0] === "shared" ? JSON.stringify(c) : ""; }).filter(Boolean));
+      for (const h of D.hosts || []) {
+        if (h.pool || h.eph_spec || isEphemeralHost(h) || isLocalDiskHost(h)) continue;
+        if (homes.size) { const c = hostCaps(h).home; if (c?.[0] === "shared" && homes.has(JSON.stringify(c))) add(h.id); }
+        else add(h.id);
+      }
     }
   }
   for (const id of claimIds) add(id);
@@ -1271,58 +1277,61 @@ function gapTip(g) {
   if (g.why.length > GAP_TIP_MAX) lines.push(`其余 ${g.why.length - GAP_TIP_MAX} 条已略`);
   return head + "\n" + lines.join("\n");
 }
-// 算力池/同盘共享车道整池停摆区间归因（#875）：仅当全部活跃消费主机在 [a, b] 内同时处于停摆态时才按交集归因，避免单台成员机掉线误标整池停摆
+// 算力池/同盘共享车道整池停摆区间归因（#875）：按扫描线在停摆原因起止点与主机归还时刻切分原子子区间，
+// 仅当该子区间内全部尚未归还的活跃消费主机同时处于停摆态时才归因，且保留原因变化边界、仅合并相邻同类段
 const POOL_OUTAGE_K = new Set(["down", "ephoff", "drain", "pause", "deadline", "ret"]);
 function sharedPoolOutages(hosts, a, b, l, hbCache) {
-  const active = hosts.filter(id => !hostOf(id).returned);
-  if (!active.length) return [];
+  if (!hosts.length || b <= a) return [];
   const getHb = id => {
     if (hbCache?.has(id)) return hbCache.get(id);
     const r = hostBands(id);
     hbCache?.set(id, r);
     return r;
   };
-  const perHost = new Map();
-  let common = [[a, b]];
-  for (const id of active) {
+  const perHost = new Map(), retAt = new Map(), ptSet = new Set([a, b]);
+  for (const id of hosts) {
+    const r = hostOf(id).returned;
+    const rt = typeof r === "number" && Number.isFinite(r) ? r : r ? -Infinity : Infinity;
+    retAt.set(id, rt);
+    if (rt > a && rt < b) ptSet.add(rt);
     const raw = getHb(id).iv.filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 > a)
       .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short}))
-      .sort((x, y) => x.t0 - y.t0);
-    if (!raw.length) return [];
+      .sort((x, y) => (x.t0 - y.t0) || (x.p - y.p));
     perHost.set(id, raw);
-    const merged = [];
-    for (const x of raw) {
-      const last = merged[merged.length - 1];
-      if (last && x.t0 <= last[1]) last[1] = Math.max(last[1], x.t1);
-      else merged.push([x.t0, x.t1]);
-    }
-    const next = [];
-    for (const [s0, s1] of common) {
-      for (const [m0, m1] of merged) {
-        const lo = Math.max(s0, m0), hi = Math.min(s1, m1);
-        if (hi > lo) next.push([lo, hi]);
-      }
-    }
-    common = next;
-    if (!common.length) return [];
+    for (const x of raw) { ptSet.add(x.t0); ptSet.add(x.t1); }
   }
+  const pts = [...ptSet].sort((x, y) => x - y);
   const scope = l.shared === DOMAIN_ID ? "同盘各机" : "全池";
   const kLab = {down: "掉线", ephoff: "无实例", drain: "drain", pause: "暂停", deadline: "截止", ret: "归还"};
-  return common.map(([t0, t1]) => {
+  const segs = [];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const s0 = pts[i], s1 = pts[i + 1];
+    if (s1 <= s0) continue;
+    const live = hosts.filter(id => retAt.get(id) > s0);
+    if (!live.length) continue;
     const ks = new Set(), parts = [];
-    let p = 4;
-    for (const id of active) {
-      const hit = perHost.get(id).filter(x => x.t0 < t1 && x.t1 > t0);
+    let p = 4, okAll = true;
+    for (const id of live) {
+      const hit = perHost.get(id).filter(x => x.t0 <= s0 && x.t1 >= s1);
+      if (!hit.length) { okAll = false; break; }
       const best = hit.sort((x, y) => x.p - y.p)[0];
-      if (!best) continue;
       ks.add(best.k);
       p = Math.min(p, best.p);
       parts.push(`${hostShort(hostOf(id))} ${best.short}`);
     }
-    const short = ks.size === 1 ? `${scope}${kLab[[...ks][0]] || "停摆"}` : `${scope}停摆`;
-    return {k: ks.size === 1 ? [...ks][0] : "down", p, t0, t1, short,
-      text: `${ts(t0)} → ${ts(t1)} ${short}（${active.length} 台消费机均不可用：${parts.join("、")}）`};
-  });
+    if (!okAll) continue;
+    const k = ks.size === 1 ? [...ks][0] : "down";
+    const short = ks.size === 1 ? `${scope}${kLab[k] || "停摆"}` : `${scope}停摆`;
+    const sig = `${k}\0${short}\0${live.length}\0${parts.join("\0")}`;
+    const prev = segs[segs.length - 1];
+    if (prev && prev.t1 === s0 && prev.sig === sig) {
+      prev.t1 = s1;
+    } else {
+      segs.push({k, p, t0: s0, t1: s1, short, sig, n: live.length, parts});
+    }
+  }
+  return segs.map(s => ({k: s.k, p: s.p, t0: s.t0, t1: s.t1, short: s.short,
+    text: `${ts(s.t0)} → ${ts(s.t1)} ${s.short}（${s.n} 台消费机均不可用：${s.parts.join("、")}）`}));
 }
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；重复的等待原因按内容去重并保留最新时刻
 function gapWhy(l, a, b, hb, hbCache) {
