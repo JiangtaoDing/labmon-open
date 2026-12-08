@@ -515,6 +515,25 @@ def _bundle_sha() -> str | None:
         return None
 
 
+def require_current_bundle(hid: str, feature: str) -> str | None:
+    """核对在线 Agent 当前同步的 worker_sha 是否与本看板当前 bundle 一致（不一致返回中文原因，#871）。
+
+    防止将 --dry-run / --cascade-after 等依赖新版 worker/ops.py 的指令派发给旧版 Agent（旧端会忽略新参数直接真实删行）。
+    """
+    want = _bundle_sha()
+    if not want:
+        return None
+    st = _load_state(hid) or {}
+    meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+    got = meta.get("worker_sha")
+    if got == want:
+        return None
+    return (
+        f"Agent 主机 {hid} 的 worker 包尚未同步到当前版本，暂不支持 {feature}；"
+        "请待 Agent 自动同步或重启 labmon_agent 后重试"
+    )
+
+
 # ---------------- 探针规格汇总、状态读取与 put 文件管理 ----------------
 def _apply_hb_overlay(hid: str, sf: Path, raw: dict, *, copy_top: bool = False) -> dict:
     """将进程内受磁盘 file_sig 守卫的纯心跳时间戳叠加到状态字典；copy_top=True 时不改动入参顶层字典。"""

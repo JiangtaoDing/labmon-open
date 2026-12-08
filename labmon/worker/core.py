@@ -1,4 +1,5 @@
 """worker 主类 Worker：整合各职责 Mixin、临时指令、任务启停接管、单元申请与主循环。"""
+import contextlib
 import glob
 import json
 import math
@@ -642,7 +643,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         核归属、起进程、写 current 在登记归属的锁里（reg_lock，与 worker add 同一把）。"""
         st, lg = q["state"], q["logs"]
         tmp_scripts = []
-        with _Q.reg_lock():                          # 核归属到写下 current 一气做完：搬登记（worker add）插不进来（Codex 审查 #120）
+        with _Q.reg_lock(), contextlib.ExitStack() as stack:  # 核归属到写下 current 一气做完：搬登记（worker add）插不进来（Codex 审查 #120）
             if q.get("file") and not os.path.exists(q["file"]):
                 return "这条清单的登记刚搬到别的主机或被移除，这次不放", False
             att = None
@@ -657,9 +658,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if why:
                     return why, False
             else:
+                # 普通队列在同一把清单短锁（cur_lock）内完成：复核行仍在且未标完 → 起进程 → 写 current，
+                # 既与 queue rm 删行清 .failed 原子互斥（#871），也保证开跑写 current 只进一次清单短锁
+                stack.enter_context(_Q.cur_lock(q))
                 mine = {(j["name"], j.get("pid")) for j in self.lane(q["key"])}
                 if any(c[:2] not in mine for c in _Q.read_current(st)):   # 收请求之后别的主机已放了这条清单（两台都登记着，#88）：这次不放
                     return "这条清单的状态目录里已有别的主机放行的 current，这次不放", False
+                if q.get("jobs_path"):
+                    text = _C.read(q["jobs_path"], None)
+                    if text is not None and job["name"] not in {n for n, _ in _Q.parse_jobs(text)}:
+                        return "%s 已不在清单里，这次不放" % job["name"], False
+                try:
+                    ms = set(os.listdir(st))
+                except OSError:
+                    ms = set()
+                if _Q.marked(ms, job["name"]):
+                    return "%s 刚标完，这次不放" % job["name"], False
             if q["key"] not in self.active:
                 _C.write(os.path.join(st, "lock"), str(os.getpid()))
                 self.qlog(q, "队列启动 PID=%d 清单=%s（labmon worker）" % (os.getpid(), q["jobs"]))
@@ -782,11 +796,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     return "%s 刚被显式重试隔离，这次不放" % job["name"], False
             else:
                 # 一行一个在跑的任务（并行清单有几行，#147）；放行的主机：别的主机据此不动它（run_elsewhere）
-                # current 读不了（不是没有）不能当成空的整份重写：会吞掉别的行（并行清单的其余行、原地转换时池内别的主机的认领，#581）；写不下就停掉刚起的进程，这次不放
+                # 已在上方通过 stack 持有 cur_lock(q)：current 读不了（不是没有）不能当成空的整份重写；写不下就停掉刚起的进程，这次不放
                 cf = os.path.join(st, "current")
                 try:
-                    with _Q.cur_lock(q):
-                        _C.write(cf, "".join(l + "\n" for l in (_C.read(cf, "", True) or "").splitlines() if l.split()) + _Q.cur_line(job["name"], pr.pid, t0, self.host) + "\n")
+                    _C.write(cf, "".join(l + "\n" for l in (_C.read(cf, "", True) or "").splitlines() if l.split()) + _Q.cur_line(job["name"], pr.pid, t0, self.host) + "\n")
                 except OSError as e:
                     try:
                         _OS.stop_process_tree(pr.pid, force=True)

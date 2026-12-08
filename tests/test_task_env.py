@@ -68,7 +68,7 @@ def _worker_ctx(tmp: Path, *, host: str = "h1", standalone: bool = False, data_r
         yield w, dr, str(local)
 
 
-def _make_queue(tmp: Path, root: Path, *, project: str = "demo", env_text: str = "") -> dict:
+def _make_queue(tmp: Path, root: Path, *, project: str = "demo", env_text: str = "", jobs_text: str = "") -> dict:
     root.mkdir(parents=True, exist_ok=True)
     st = tmp / "q_state"
     lg = tmp / "q_logs"
@@ -80,7 +80,7 @@ def _make_queue(tmp: Path, root: Path, *, project: str = "demo", env_text: str =
         encoding="utf-8",
     )
     jobs_file = root / "jobs.txt"
-    jobs_file.write_text("", encoding="utf-8")
+    jobs_file.write_text(jobs_text, encoding="utf-8")
     return {
         "key": f"{root}:jobs.txt",
         "project": project,
@@ -153,6 +153,7 @@ class WorkerTaskEnvTest(unittest.TestCase):
                 tmp,
                 proj_root,
                 env_text='FROM_DOTENV_PROJ="$LABMON_PROJ"\nFROM_DOTENV_SHARED="$LABMON_SHARED"\n',
+                jobs_text="j_shared | echo ok\n",
             )
             py = sys.executable
             cmd = (
@@ -179,7 +180,7 @@ class WorkerTaskEnvTest(unittest.TestCase):
             work_root = tmp / "local_work"
             proj_root = work_root / "projects" / "demo"
             out_json = tmp / "out_sa.json"
-            q = _make_queue(tmp, proj_root)
+            q = _make_queue(tmp, proj_root, jobs_text="j_sa | echo ok\n")
             py = sys.executable
             cmd = (
                 'set -u; '
@@ -239,7 +240,7 @@ class WorkerTaskEnvTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             proj_root = tmp / "win_proj"
-            q = _make_queue(tmp, proj_root)
+            q = _make_queue(tmp, proj_root, jobs_text="j_win | python train.py\n")
             q["root"] = r"D:\labmon\projects\demo"
             job = {"name": "j_win", "cmd": "python train.py", "ngpu": 0, "est": {"ram": 0, "vram": 0, "cpus": 1}}
             captured: dict = {}

@@ -379,6 +379,99 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(evs[0].get("actor"), "amy")
         self.assertEqual(evs[0].get("project"), "pa")
 
+    def test_rm_cascade_dry_run_and_http_passthrough(self):
+        """回归 #871：单机清单 rm_jobs 与 HTTP POST /api/queue/rm 端到端级联移除、--dry-run、状态标记清理、漏删拦截与 CLI 透传。"""
+        amy = self._ident("amy", "user")
+        st_dir = self.pa_root / "results" / "_q1"
+        q1 = self.pa_root / "q1.txt"
+        orig = (
+            "j1 | echo 1\n"
+            "jf | echo fail\n"
+            "jd1 | echo d1 # after=jf\n"
+            "jd2 | echo d2 # after=jd1\n"
+            "ja | echo any # afterany=jf\n"
+            "jkeep | echo keep\n"
+        )
+        q1.write_text(orig, encoding="utf-8")
+        (st_dir / "j1.done").write_text("0\n", encoding="utf-8")
+        (st_dir / "jf.failed").write_text("1\n", encoding="utf-8")
+        (st_dir / "jf.rc").write_text("1\n", encoding="utf-8")
+        (st_dir / "jd1.verify").write_text("1\n", encoding="utf-8")
+
+        # 未传 cascade_after 时拦截漏删下游
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.rm_jobs(amy, "pa", "h1", "q1.txt", ["jf"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("jd1", cm.exception.msg)
+        self.assertIn("jd2", cm.exception.msg)
+        self.assertNotIn("ja", cm.exception.msg)
+        self.assertEqual(q1.read_text(encoding="utf-8"), orig)
+
+        # HTTP POST /api/queue/rm --dry-run 与真实级联移除
+        srv = SV.Server(("127.0.0.1", 0), [])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        amy_op = bearer_opener(self.amy_tok)
+        try:
+            # --dry-run：预览但不写盘、不写审计
+            evs_before = len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"])
+            with amy_op.open(post_req(f"{base}/api/queue/rm", json.dumps({
+                "project": "pa", "host": "h1", "jobs": "q1.txt",
+                "names": ["jf"], "cascade_after": True, "dry_run": True,
+            }).encode())) as r:
+                self.assertEqual(r.status, 200)
+                dry_r = json.loads(r.read())
+            self.assertTrue(dry_r["dry_run"])
+            self.assertEqual(dry_r["removed"], ["jf", "jd1", "jd2"])
+            self.assertEqual(dry_r["cascaded"], ["jd1", "jd2"])
+            self.assertEqual(sorted(dry_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
+            self.assertIn("[dry-run]", dry_r["out"])
+            self.assertEqual(q1.read_text(encoding="utf-8"), orig)
+            self.assertTrue((st_dir / "jf.failed").exists())
+            self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before)
+
+            # 真实级联移除：清标记、保留 .done 与 afterany=、写审计
+            with amy_op.open(post_req(f"{base}/api/queue/rm", json.dumps({
+                "project": "pa", "host": "h1", "jobs": "q1.txt",
+                "names": ["jf"], "cascade_after": True,
+            }).encode())) as r:
+                self.assertEqual(r.status, 200)
+                go_r = json.loads(r.read())
+            self.assertFalse(go_r["dry_run"])
+            self.assertEqual(go_r["removed"], ["jf", "jd1", "jd2"])
+            self.assertEqual(go_r["cascaded"], ["jd1", "jd2"])
+            self.assertEqual(sorted(go_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        after = q1.read_text(encoding="utf-8")
+        self.assertNotIn("jf |", after)
+        self.assertNotIn("jd1 |", after)
+        self.assertNotIn("jd2 |", after)
+        self.assertIn("ja |", after)
+        self.assertIn("j1 |", after)
+        self.assertIn("jkeep |", after)
+        self.assertFalse((st_dir / "jf.failed").exists())
+        self.assertFalse((st_dir / "jf.rc").exists())
+        self.assertFalse((st_dir / "jd1.verify").exists())
+        self.assertTrue((st_dir / "j1.done").exists())
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]
+        self.assertEqual(len(evs), evs_before + 1)
+        self.assertEqual(evs[0].get("action"), "rm")
+        self.assertEqual(evs[0].get("cascaded"), ["jd1", "jd2"])
+
+        # CLI 参数解析与请求载荷透传
+        calls = []
+        with mock.patch.object(CLI, "_call", side_effect=lambda m, p, b=None: (calls.append((m, p, b)), {"ok": True, "out": ""})[1]):
+            self.assertEqual(CLI.cmd_queue([
+                "rm", "h1", "q1.txt", "--project", "pa", "--job", "jf", "--cascade-after", "--dry-run",
+            ]), 0)
+        self.assertEqual(calls, [("POST", "/api/queue/rm", {
+            "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["jf"],
+            "cascade_after": True, "dry_run": True,
+        })])
+
     def test_move_success_target_fail_and_dep_before_guard(self):
         amy = self._ident("amy", "user")
 
@@ -2562,6 +2655,66 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertTrue(dom_res["ok"])
         self.assertEqual(len(dom_res["queues"]), 2, f"跨盘 domain 不应被误合并：{dom_res['queues']}")
         self.assertEqual(sorted(dom_calls), sorted([home_a, home_b]))
+
+    def test_shared_pool_rm_cascade_and_running_guard(self):
+        """回归 #871：算力池共享清单（pool:gpu）多波次 after= 级联移除、afterany= 豁免、
+        池认领 .verify/.aN.rc 清理、级联命中在跑认领行原子拒绝 409 与 --dry-run 不写盘。"""
+        orig = (
+            "# labmon: par=4\n"
+            "j_done | echo done\n"
+            "j_fail | echo fail\n"
+            "j_w1 | echo w1 # after=j_fail\n"
+            "j_w2 | echo w2 # after=j_w1\n"
+            "j_any | echo any # afterany=j_fail\n"
+            "j_keep | echo keep\n"
+        )
+        self.q_file.write_text(orig, encoding="utf-8")
+        (self.st_dir / "j_done.done").write_text("0\n", encoding="utf-8")
+        (self.st_dir / "j_fail.failed").write_text("1\n", encoding="utf-8")
+        (self.st_dir / "j_fail.a1.rc").write_text("1\n", encoding="utf-8")
+        (self.st_dir / "j_w1.verify").write_text("1\n", encoding="utf-8")
+        (self.st_dir / "j_w1.a2.rc").write_text("1\n", encoding="utf-8")
+        # 池内另一台主机 h2 正在认领运行 j_w2 → 级联删除必须原子拒绝 409
+        (self.st_dir / "current").write_text("j_w2 222 1700000000 0 h2 a1\n", encoding="utf-8")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.rm_jobs(self.amy, "pa", "pool:gpu", "q1.txt", ["j_fail"], cascade_after=True, snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("j_w2", cm.exception.msg)
+        self.assertEqual(self.q_file.read_text(encoding="utf-8"), orig)
+        self.assertTrue((self.st_dir / "j_fail.failed").exists())
+
+        # 移除 current 后：dry-run 预览不写盘不记审计
+        (self.st_dir / "current").unlink()
+        evs_before = len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"])
+        dry = QCTL.rm_jobs(
+            self.amy, "pa", "pool:gpu", "q1.txt", ["j_fail"],
+            cascade_after=True, dry_run=True, snap=self.snap, ssh_fn=self._ssh,
+        )
+        self.assertTrue(dry["ok"] and dry["dry_run"])
+        self.assertEqual(dry["removed"], ["j_fail", "j_w1", "j_w2"])
+        self.assertEqual(dry["cascaded"], ["j_w1", "j_w2"])
+        self.assertEqual(sorted(dry["cleaned_marks"]), ["j_fail.a1.rc", "j_fail.failed", "j_w1.a2.rc", "j_w1.verify"])
+        self.assertEqual(self.q_file.read_text(encoding="utf-8"), orig)
+        self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before)
+
+        # 真实执行级联移除：清理全部残留标记并保留 .done 与 afterany= 行
+        go = QCTL.rm_jobs(
+            self.amy, "pa", "pool:gpu", "q1.txt", ["j_fail"],
+            cascade_after=True, snap=self.snap, ssh_fn=self._ssh,
+        )
+        self.assertTrue(go["ok"] and not go["dry_run"])
+        self.assertEqual(go["removed"], ["j_fail", "j_w1", "j_w2"])
+        after = self.q_file.read_text(encoding="utf-8")
+        self.assertNotIn("j_fail |", after)
+        self.assertNotIn("j_w1 |", after)
+        self.assertNotIn("j_w2 |", after)
+        self.assertIn("j_done |", after)
+        self.assertIn("j_any |", after)
+        self.assertIn("j_keep |", after)
+        for dead_mark in ("j_fail.failed", "j_fail.a1.rc", "j_w1.verify", "j_w1.a2.rc"):
+            self.assertFalse((self.st_dir / dead_mark).exists(), dead_mark)
+        self.assertTrue((self.st_dir / "j_done.done").exists())
+        self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before + 1)
 
 
 if __name__ == "__main__":

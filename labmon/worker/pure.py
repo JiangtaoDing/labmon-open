@@ -838,6 +838,46 @@ def list_dep_marks(names, done, failed, running=()):
     return m_done, m_failed, m_pending
 
 
+def after_closure(parsed, project, roots, done=()):
+    """计算同清单未完成行中经 after= 依赖传递指向 roots 的全部下游任务名（Python 3.8 纯标准库，唯一实现，#871）。
+
+    严格规则：
+    - 仅追踪强依赖 after=（job_hints(cmd)["deps"]），严格排除 afterany=（deps_any）；
+    - 仅匹配同项目（dp == project）的依赖目标；
+    - 跳过已完成行（nm in done）；
+    - 按清单原有行顺序返回新增的下游任务名列表（不含 roots 自身，去重）。
+    """
+    proj = project or ""
+    root_set = set(roots or ())
+    done_set = set(done or ())
+    order = []
+    seen = set()
+    deps_of = {}
+    for _, nm, cmd, _ in (parsed or ()):
+        if nm in done_set:
+            continue
+        if nm not in seen:
+            seen.add(nm)
+            order.append(nm)
+        h = job_hints(cmd)
+        ds = deps_of.setdefault(nm, set())
+        for a in h["deps"]:
+            dp, dn = job_key(a, proj)
+            if dp == proj:
+                ds.add(dn)
+    closure = set(root_set)
+    changed = True
+    while changed:
+        changed = False
+        for nm in order:
+            if nm in closure:
+                continue
+            if deps_of.get(nm) & closure:
+                closure.add(nm)
+                changed = True
+    return [nm for nm in order if nm in closure and nm not in root_set]
+
+
 def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400):
     """解析看板下发的跨主机依赖状态快照 deps_board.json（Python 3.8 纯函数，唯一实现，#731）。
 

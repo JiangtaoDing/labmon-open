@@ -2837,12 +2837,17 @@ class Handler(BaseHTTPRequestHandler):
                 jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
                 if jnames is None and body.get("job") is not None:
                     jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
+                cascade_after = bool(body.get("cascade_after"))
+                dry_run = bool(body.get("dry_run"))
                 res = QCTL.rm_jobs(
                     who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    jnames, root=s("root").strip() or None, snap=snapshot(),
+                    jnames, cascade_after=cascade_after, dry_run=dry_run,
+                    root=s("root").strip() or None, snap=snapshot(),
                 )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：rm {s('project')} {s('host')}:{s('jobs')} -{len(res.get('removed') or [])}")
+                if not dry_run:
+                    self.board.overview.wake.set()
+                tag = "rm(dry-run)" if dry_run else "rm"
+                log(f"队列 API（{who.name}）：{tag} {s('project')} {s('host')}:{s('jobs')} -{len(res.get('removed') or [])}")
                 return self._json(200, res)
             if act == "queue/move":
                 jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
