@@ -239,6 +239,79 @@ class AgentParentGuardTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertLess(elapsed, 3.0, f"Agent 守卫未及时退出：elapsed={elapsed:.2f}s")
 
+    def test_agent_run_forever_rebuilds_guard_after_bundle_ready(self):
+        """单文件 Agent 启动时若共享 osutil 尚未就绪，首轮 sync_once 拉取就绪后应以最初启动时刻补建守卫并优雅退出。"""
+        tmp = FX.mkdtemp(self, prefix="labmon-agent-late-guard-")
+        fake_home = tmp / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        ag = LA.LabmonAgent(
+            host_id="ag-late-guard",
+            urls=["http://127.0.0.1:1"],
+            token="lma_test_only",
+            worker_home=str(tmp / "wh"),
+            data_root=str(tmp / "data"),
+            interval=30.0,
+        )
+        ready = {"on": False}
+
+        def fake_load(_wh=None):
+            return WOS if ready["on"] else None
+
+        def fake_sync():
+            time.sleep(0.16)
+            ready["on"] = True
+            return True, 200
+
+        with mock.patch.dict(os.environ, {
+            "HOME": str(fake_home),
+            "USERPROFILE": str(fake_home),
+            "LABMON_MAX_LIFE_S": "0.15",
+        }, clear=False), \
+             mock.patch.object(LA, "_load_worker_osutil", side_effect=fake_load), \
+             mock.patch.object(ag, "sync_once", side_effect=fake_sync), \
+             mock.patch.object(ag, "_poll_loop", return_value=None):
+            t0 = time.monotonic()
+            rc = ag.run_forever()
+            elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 2.0, f"共享模块就绪后未以启动时刻补建守卫及时退出：elapsed={elapsed:.2f}s")
+
+    def test_ephemeral_agent_rebuilds_guard_after_worker_bundle_ready(self):
+        """临时 Agent 启动时若共享 osutil 尚未就绪，start_local_worker 就绪后应以最初启动时刻补建守卫并走 _shutdown 收尾。"""
+        tmp = FX.mkdtemp(self, prefix="labmon-eph-late-guard-")
+        ag = LA.EphemeralAgent(
+            urls=["http://127.0.0.1:1"],
+            project="proj-a",
+            host_id="eph-late-guard",
+            token="tok_test_only",
+            worker_dir=str(tmp / "wdir"),
+            interval=30.0,
+        )
+        ready = {"on": False}
+        shutdown_called = []
+
+        def fake_load(_wh=None):
+            return WOS if ready["on"] else None
+
+        def fake_start():
+            time.sleep(0.16)
+            ready["on"] = True
+
+        with mock.patch.dict(os.environ, {"LABMON_MAX_LIFE_S": "0.15"}, clear=False), \
+             mock.patch.object(LA, "_load_worker_osutil", side_effect=fake_load), \
+             mock.patch.object(ag, "register", return_value=None), \
+             mock.patch.object(ag, "start_local_worker", side_effect=fake_start), \
+             mock.patch.object(ag, "sync_once", return_value=(True, 200)), \
+             mock.patch.object(ag, "_poll_loop", return_value=None), \
+             mock.patch.object(ag, "_check_lifecycle", return_value=False), \
+             mock.patch.object(ag, "_shutdown", side_effect=lambda **kw: shutdown_called.append(kw)):
+            t0 = time.monotonic()
+            rc = ag.run_ephemeral()
+            elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 2.0, f"临时 Agent 共享模块就绪后未补建守卫及时退出：elapsed={elapsed:.2f}s")
+        self.assertEqual(len(shutdown_called), 1)
+
 
 class FixturesCleanupHelperTest(unittest.TestCase):
     """验证 tests/fixtures.py 唯一清理辅助：ps -axww 防截断、严格路径边界绝不误伤宿主进程、mkdtemp 自动清理。"""
