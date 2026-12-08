@@ -1393,6 +1393,32 @@ feature/untracked|
             ["refs/remotes/origin/feat/stale-2", "refs/remotes/origin/fix/stale-1"],
         )
 
+        # 自定义 fetch refspec（如 PR 引用映射 + 单分支 refspec）：按真实源引用核对，绝不误删合法 PR 跟踪引用
+        ls_all = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tHEAD\n"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/pull/7/head\n"
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.0\n"
+            "dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v1.0^{}\n"
+        )
+        remote_all = DP.parse_ls_remote_refs(ls_all)
+        self.assertEqual(remote_all, {"refs/heads/main", "refs/pull/7/head", "refs/tags/v1.0"})
+        local_custom = "\n".join([
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/pr/7",
+            "refs/remotes/origin/pr/9",
+            "refs/remotes/origin/fix/stale-1",
+        ])
+        specs = [
+            "+refs/heads/main:refs/remotes/origin/main",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        ]
+        self.assertEqual(
+            DP.find_stale_remote_refs(local_custom, remote_all, fetch_refspecs=specs),
+            ["refs/remotes/origin/fix/stale-1", "refs/remotes/origin/pr/9"],
+        )
+
     def test_filter_cleanup_branches_squashed_and_remote_keep(self):
         candidates = DP.filter_cleanup_branches(
             gone_branches={"fix/gone"},
@@ -1530,6 +1556,62 @@ class AutoCleanBranchesRepoTest(unittest.TestCase):
 
         self.assertEqual(deleted, 0)
         self.assertIn("feat/sq-plus-wip", self._local_branches())
+
+    def test_squash_branch_with_whitespace_indent_change_is_kept(self):
+        """squash 合入后仅修改 Python 缩进（改变控制流语义）的分支，即使 git cherry 忽略空白判为等价，也必须保留不误删。"""
+        commit(self.cli, "mod.py", "def f(x):\n    pass\n", "add mod.py")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/sq-indent", "main")
+        commit(self.cli, "mod.py", "def f(x):\n    if x:\n        return 1\n    return 2\n", "impl f")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/sq-indent")
+        sh_git(self.cli, "commit", "-q", "-m", "squash impl f")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 将 return 2 缩进移入 if 块：仅空白变化但 f(False) 从 2 变为 None
+        sh_git(self.cli, "checkout", "-q", "feat/sq-indent")
+        commit(self.cli, "mod.py", "def f(x):\n    if x:\n        return 1\n        return 2\n", "indent return 2")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            self.assertFalse(DP.is_squashed_into("feat/sq-indent", "origin/main"))
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("feat/sq-indent", self._local_branches())
+
+    def test_custom_fetch_refspec_pr_tracking_branch_is_kept(self):
+        """配置 +refs/pull/*/head:refs/remotes/origin/pr/* 时，远端仍存在的 PR 跟踪引用及其本地跟踪分支绝不误删，已消失的 PR 引用才清理。"""
+        sh_git(self.cli, "checkout", "-q", "-b", "tmp/pr7", "main")
+        pr7_sha = commit(self.cli, "pr7.txt", "pr7\n", "pr 7 commit")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "branch", "-D", "tmp/pr7")
+
+        # 在裸仓创建 refs/pull/7/head 与 refs/pull/9/head
+        sh_git(self.cli, "push", "-q", "origin", f"{pr7_sha}:refs/pull/7/head")
+        sh_git(self.cli, "push", "-q", "origin", f"{pr7_sha}:refs/pull/9/head")
+
+        # 配置单分支 main + PR refspec 并拉取
+        sh_git(self.cli, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        sh_git(self.cli, "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*")
+        sh_git(self.cli, "fetch", "-q", "origin")
+
+        # 本地分支跟踪 origin/pr/7 并带有未推送提交
+        sh_git(self.cli, "checkout", "-q", "-b", "review/pr-7", "--track", "origin/pr/7")
+        commit(self.cli, "pr7_local.txt", "local edit\n", "unpushed local edit")
+        sh_git(self.cli, "checkout", "-q", "main")
+
+        # 模拟远端删掉 PR 9（保留 PR 7）
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/pull/9/head")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("review/pr-7", self._local_branches())
+        self.assertIn("refs/remotes/origin/pr/7", self._remote_refs())
+        self.assertNotIn("refs/remotes/origin/pr/9", self._remote_refs())
 
     def test_offline_remote_unreachable_degrades_gracefully(self):
         """远端不可达/离线时温和降级不阻断部署，不删本地已知远端跟踪引用，也不误删对应分支或未合并分支。"""
