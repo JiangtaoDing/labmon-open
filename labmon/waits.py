@@ -192,8 +192,9 @@ def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
             continue
         if ln.get("id") is not None:
             lids.add(str(ln["id"]))
+        cycles = ln.get("cycles") or []
         bad = ln.get("bad") or {}
-        names = sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else [])
+        names = sorted(cycles) if cycles else (sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else []))
         host = ln.get("host") or ""
         key = cycle_wake_key(host, ln.get("root"), ln.get("queue"), names)
         hlabel = labels.get(host, host)

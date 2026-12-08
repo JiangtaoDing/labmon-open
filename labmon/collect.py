@@ -18,6 +18,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -318,7 +319,7 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
         jobs.append(row)
     lane = {"alive": bool(raw.get("lock_alive")), "pid": raw.get("lock_pid"), "state_dir": raw.get("state_dir"), "logs_dir": raw.get("logs_dir"),
             "paused": raw.get("paused") if not raw.get("lock_alive") else None,
-            "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "stuck": wk.get("stuck"),
+            "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "cycles": wk.get("cycles") or [], "stuck": wk.get("stuck"),
             "cpu_wait": wk.get("cpu"),      # 队首一直因 CPU 被挡满 10 分钟（worker 定）后已挡的秒数
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
     return lane, jobs
@@ -1371,6 +1372,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
                     waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                     head=None if paused else sv["head"], bad={} if paused else sv["bad"],
+                    cycles=[] if paused else sv["cycles"],
                     cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
         if sv.get("consumer_spans"):
             lane["consumer_spans"] = sv["consumer_spans"]
@@ -1471,8 +1473,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
 
 
 def _dep_stall_retry_cmd(ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]]) -> str:
-    """为并行窗口 failed 死依赖停摆生成上游重跑命令：优先按 bad 任务的 after= 硬依赖定位失败上游所在真实车道，
-    跨项目或无法唯一确定上游清单时保留上游位置占位符，绝不把下游车道硬套给上游任务（#869）。"""
+    """为并行窗口 failed 死依赖停摆生成上游重跑命令：优先按 bad 任务的 after= 硬依赖跨车道定位失败上游所在真实 (host, root, queue)，
+    多任务逐项展开 --job（queue retry --job 为 action='append'），已知唯一 root 时带 --root 消歧；
+    跨项目或存在多个不同上游车道歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务（#869）。"""
     pid = cfg["id"]
     bad_names = set((ln.get("bad") or {}).keys())
     deps: list[tuple[str, str]] = []
@@ -1489,22 +1492,24 @@ def _dep_stall_retry_cmd(ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str
             if k not in seen_dep:
                 seen_dep.add(k)
                 deps.append(k)
-    resolved: dict[tuple[str, str, str], list[str]] = {}
+    resolved: dict[tuple[str, str, str, str], list[str]] = {}
     unresolved: list[tuple[str, str]] = []
     for dp, dn in deps:
         if dp == pid:
             up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host") and x.get("queue")]
-            uniq = {(x["host"], x["queue"]): x for x in up_lns}
+            uniq = {(x["host"], str(x.get("root") or ""), x["queue"]): x for x in up_lns}
             if len(uniq) == 1:
-                uh, uq = next(iter(uniq))
-                resolved.setdefault((uh, uq, pid), []).append(dn)
+                uh, ur, uq = next(iter(uniq))
+                resolved.setdefault((uh, ur, uq, pid), []).append(dn)
             else:
                 unresolved.append((dp, dn))
         else:
             unresolved.append((dp, dn))
     if len(resolved) == 1 and not unresolved:
-        (uh, uq, up), names = next(iter(resolved.items()))
-        return f"labmon queue retry {uh} {uq} --project {up} --job {' '.join(names[:3])}"
+        (uh, ur, uq, up), names = next(iter(resolved.items()))
+        root_arg = f" --root {shlex.quote(ur)}" if ur else ""
+        job_args = " ".join(f"--job {n}" for n in names[:3])
+        return f"labmon queue retry {uh} {uq} --project {up}{root_arg} {job_args}"
     if not resolved and len(unresolved) == 1:
         dp, dn = unresolved[0]
         return f"labmon queue retry <上游主机|pool> <上游清单> --project {dp} --job {dn}"
@@ -1528,9 +1533,11 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
         if stall:
             q_host = ln.get("host") or "<主机|pool>"
             q_file = ln.get("queue") or "<清单>"
+            q_root = str(ln.get("root") or "")
+            rm_root_arg = f" --root {shlex.quote(q_root)}" if q_root else ""
             behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
             kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
-            rm_cmd = f"labmon queue rm {q_host} {q_file} --project {cfg['id']} --job <阻塞任务>"
+            rm_cmd = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg} --job <阻塞任务>"
             if stall["dep"] == "failed":
                 retry_cmd = _dep_stall_retry_cmd(ln, cfg, snap, failed_lanes)
                 fix = f"请按需执行 {retry_cmd}、{rm_cmd} 或修改清单中的 after="
@@ -1730,7 +1737,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
     )
     wait_items: list[dict] = []
-    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cpu_wait": None, "stuck": None, "par": None, "up": False,
+    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
@@ -1755,7 +1762,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)
     agg = aggregate_lane_waiting(wait_items, shared=True)
-    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cpu_wait=agg["cpu"])
+    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"], cpu_wait=agg["cpu"])
     return out
 
 

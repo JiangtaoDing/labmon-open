@@ -59,7 +59,8 @@
     "stuck": null,                               // worker 推演里排不上的原因（放不下、截止前跑不完等）：此时 eta_ts 为 null
     "cpu_wait": null,                            // 队首一直因 CPU 被挡满 10 分钟后已挡的秒数（worker 的 cpu_wait，阈值只在 worker）：出 cpu: 告警
     "par": 1, "running_n": 1,                    // 清单声明的并行数（worker 状态 queues[] 的 par，不归 worker 管的为 1）与此刻在跑几行（#147）；waiting、held、dep、head 取这条清单的第一条等待项，窗口里有依赖等不来的取它，cpu_wait 取最久的；
-    "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
+    "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑；窗口占满停摆判定用完整 bad）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
+    "cycles": [],                                // 仅 dep == "cycle" 的死锁任务名排序列表（#869，混合阻塞下供 waits._lane_cycle_alerts 与 overview._cycle_wakes 生成完全一致的 cycle_wake_key）
     "holding": false, "has_hold": false,         // 正在跑暂停任务 / 未完成任务里有暂停任务
     "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知；总览里临时主机的推演车道（status.plan.lanes[]）同名字段同义，t1 只给占用条画，各处“预计全部跑完”按未知算
     "state_dir": "/root/…/results/_queue",

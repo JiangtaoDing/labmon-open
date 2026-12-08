@@ -514,13 +514,14 @@ _DEAD_DEP_RANK = {d: i for i, d in enumerate(DEAD_DEPS)}
 
 def aggregate_lane_waiting(items, ovt=None, shared=False):
     """把同一条车道的一组 waiting 条目规约为统一车道等待视图（probe.worker_view 与 collect._shared_view 唯一实现，#869）：
-    返回 {"wait", "held", "held_t", "dep", "head", "cpu", "bad"}。
+    返回 {"wait", "held", "held_t", "dep", "head", "cpu", "bad", "cycles"}。
     - 不可自愈依赖（dep in DEAD_DEPS）全部记入 bad 且优先于普通等待（None / "wait"）成为主项，严重度 cycle > failed > missing；
+    - cycles 独立保留排序后的真实 dep == "cycle" 任务名列表，供 waits._lane_cycle_alerts 与 overview._cycle_wakes 生成完全一致的 cycle_wake_key；
     - cpu 取各条里最大的 cpu_wait；
     - shared=True（算力池共享车道）：① 若存在非 held 条目则仅聚合非 held 条目，避免单机 drain/pause/deadline/guest 污染全池，
       即使全员被 held 也不透传单机 held/held_t；② 按严重度与任务名确定性选取主项，保证多成员机上报顺序无关；
       无 bad 时优先保留正常排队等待项（dep is None）再回退 dep == "wait"。"""
-    out = {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None, "bad": {}}
+    out = {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None, "bad": {}, "cycles": []}
     if not items:
         return out
     ovt = ovt or {}
@@ -532,6 +533,7 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     cpu = None
     bad = {}
     bad_rank = {}
+    cycles = set()
     best_bad = None
     best_bad_key = None
     best_norm = None
@@ -546,6 +548,8 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         if dep in _DEAD_DEP_RANK:
             rk = _DEAD_DEP_RANK[dep]
             if name is not None:
+                if dep == "cycle":
+                    cycles.add(name)
                 prev_rk = bad_rank.get(name)
                 if prev_rk is None or rk < prev_rk or (rk == prev_rk and str(why or "") < str(bad.get(name) or "")):
                     bad[name] = why
@@ -574,6 +578,7 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         )
     out["cpu"] = cpu
     out["bad"] = bad
+    out["cycles"] = sorted(cycles)
     return out
 
 
@@ -640,9 +645,12 @@ def worker_view(path, stale):
     for k, items in by_q.items():
         agg = aggregate_lane_waiting(items, ovt, shared=False)
         bad = agg.pop("bad", None)
+        cycles = agg.pop("cycles", None)
         out[k].update(agg)
         if bad:                                 # 依赖等不来的行：并行清单窗口里别的行照跑，按行记（看板 wait --job 只把这一行判成不会再跑，#147）
             out[k]["bad"] = bad
+        if cycles:
+            out[k]["cycles"] = cycles
     return out
 
 
