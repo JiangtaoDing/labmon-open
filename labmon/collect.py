@@ -319,9 +319,11 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
         jobs.append(row)
     lane = {"alive": bool(raw.get("lock_alive")), "pid": raw.get("lock_pid"), "state_dir": raw.get("state_dir"), "logs_dir": raw.get("logs_dir"),
             "paused": raw.get("paused") if not raw.get("lock_alive") else None,
-            "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "cycles": wk.get("cycles") or [], "stuck": wk.get("stuck"),
+            "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "stuck": wk.get("stuck"),
             "cpu_wait": wk.get("cpu"),      # 队首一直因 CPU 被挡满 10 分钟（worker 定）后已挡的秒数
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
+    if wk.get("cycles"):
+        lane["cycles"] = wk["cycles"]
     return lane, jobs
 
 
@@ -1372,10 +1374,13 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
                     waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                     head=None if paused else sv["head"], bad={} if paused else sv["bad"],
-                    cycles=[] if paused else sv["cycles"],
                     cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
         if sv.get("consumer_spans"):
             lane["consumer_spans"] = sv["consumer_spans"]
+        if not paused and sv["cycles"]:
+            lane["cycles"] = sv["cycles"]
+        else:
+            lane.pop("cycles", None)
         nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
         if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
             lane.update(managed=True, waiting=None if lane.get("paused") else nm)
