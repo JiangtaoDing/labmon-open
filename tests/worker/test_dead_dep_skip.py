@@ -735,7 +735,7 @@ class DeadDepParallelWindowTest(UnitBase):
             ln_par["id"], ln_par["host"], ln_par["label"] = "l_par", "t", "par"
             for j in jobs_par:
                 j["lane"] = "l_par"
-            self.assertFalse(ln_par["win_deadlock"])
+            self.assertFalse(ln_par.get("win_deadlock"))
             self.assertEqual(ln_par["dep"], "cycle")
             self.assertGreaterEqual(len(ln_par["bad"]), ln_par["par"])
             j_w = next(j for j in jobs_par if j["id"] == "W")
@@ -759,7 +759,7 @@ class DeadDepParallelWindowTest(UnitBase):
             ln_wl["id"], ln_wl["host"], ln_wl["label"] = "l_wl", "t", "wlock"
             for j in jobs_wl:
                 j["lane"] = "l_wl"
-            self.assertTrue(ln_wl["win_deadlock"])
+            self.assertTrue(ln_wl.get("win_deadlock"))
             snap_wl = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_wl], "jobs": jobs_wl}
             st_c1 = W.job_state(snap_wl, "c1", [])
             self.assertEqual(st_c1["st"], "blocked")
