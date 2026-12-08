@@ -56,7 +56,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_of, wait_state, waiting_gpu_n
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -1219,15 +1219,23 @@ def _voided(hosts: list[dict], t: float) -> list[dict]:
 
 
 def _cycle_wakes(hosts: list[dict]) -> list[dict]:
-    """各在线主机中出现 dep == "cycle" 的死锁项，按 (项目, 主机, 清单) 聚合为项目级 wake 消息（#334）。
+    """各在线主机中出现 dep == "cycle" 的死锁项，按 (项目, 逻辑主机, 清单) 聚合为项目级 wake 消息（#334、#869）。
+    共享清单（status.shared_lists）统一归并到逻辑宿主 source_host(pool)（pool:<id> 或 domain），
+    与项目快照及 waits._lane_cycle_alerts 生成完全一致的 cycle_wake_key，防止多成员机或全局/项目双链路重复唤醒。
     不限 host 过滤条件，确保无论 labmon wait 是否只盯住下游车道或末尾任务，只要项目任意已登记车道出现死锁都能主动唤醒。"""
     grouped: dict[tuple[str, str, str], dict] = {}
     for e in hosts:
         if not e.get("worker_up", True):
             continue
+        st = e.get("status") or {}
         hid = str(e.get("id") or "")
         hlabel = e.get("label") or hid
-        for w in (e.get("status") or {}).get("waiting") or []:
+        shared_src = {
+            list_path(x.get("root"), x.get("jobs")): x.get("pool")
+            for x in st.get("shared_lists") or []
+            if x.get("root") and x.get("jobs") and x.get("pool")
+        }
+        for w in st.get("waiting") or []:
             if w.get("dep") != "cycle":
                 continue
             proj = w.get("project")
@@ -1235,8 +1243,15 @@ def _cycle_wakes(hosts: list[dict]) -> list[dict]:
                 continue
             root, queue, name = w.get("root"), w.get("queue"), w.get("name")
             loc = list_path(root, queue) if root and queue else (name or "")
-            gk = (proj, hid, loc)
-            g = grouped.setdefault(gk, {"project": proj, "host": hid, "label": hlabel, "root": root, "queue": queue,
+            sid = shared_src.get(loc)
+            if sid:
+                lane_host = source_host(sid)
+                lane_label = DOMAIN_LABEL if sid == DOMAIN else f"{POOL_LABEL} {sid}"
+            else:
+                lane_host = hid
+                lane_label = hlabel
+            gk = (proj, lane_host, loc)
+            g = grouped.setdefault(gk, {"project": proj, "host": lane_host, "label": lane_label, "root": root, "queue": queue,
                                         "names": [], "why": w.get("why") or ""})
             if name and name not in g["names"]:
                 g["names"].append(name)
@@ -1244,7 +1259,7 @@ def _cycle_wakes(hosts: list[dict]) -> list[dict]:
                 g["why"] = w["why"]
     out: list[dict] = []
     for g in grouped.values():
-        names = g["names"]
+        names = sorted(g["names"])
         who = "、".join(names[:3]) + (f" 等 {len(names)} 个任务" if len(names) > 3 else "")
         q_desc = g["queue"] or (names[0] if names else "队列")
         key = cycle_wake_key(g["host"], g["root"], g["queue"], names)

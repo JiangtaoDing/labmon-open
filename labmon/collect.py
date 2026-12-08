@@ -1242,6 +1242,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
@@ -1455,24 +1456,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
                 eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
     snap["lanes"].append(lane)
-    if lane.get("dep") in DEAD_DEPS:             # 队首/窗口等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
-        stall = par_dead_dep_stall(lane)
-        if stall:
-            q_host = lane.get("host") or q.get("host") or "<主机|pool>"
-            q_file = lane.get("queue") or q.get("jobs") or "<清单>"
-            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
-            kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
-            fix = (f"请按需执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job <上游任务>、"
-                   f"labmon queue rm {q_host} {q_file} --project {cfg['id']} --job <阻塞任务> 或修改清单中的 after=")
-            # key 升级为 dep:<qid>:<head>:stall:<dep>：cycle 仍以 :cycle 结尾兼容 cycle_wake_key 去重，
-            # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
-            alerts.append(alert(
-                f"dep:{q['id']}:{lane.get('head')}:stall:{lane['dep']}", "agent",
-                f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{lane['waiting']}；{fix}",
-            ))
-        else:
-            # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
-            alerts.append(alert(f"dep:{q['id']}:{lane.get('head')}:{lane['dep']}", "agent", f"{where} 卡在依赖上：{lane['waiting']}"))
     if returned:
         if unfinished:
             left = f"{hcfg[q['host']]['label']} 已归还，{q['name']} 还有 {unfinished} 个任务没跑完"
@@ -1485,6 +1468,85 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     elif host_ok and unfinished and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused"):
         # key 带锁里的 PID（#129）：拉起后又挂是新的一件；没有锁文件时不带
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
+
+
+def _dep_stall_retry_cmd(ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]]) -> str:
+    """为并行窗口 failed 死依赖停摆生成上游重跑命令：优先按 bad 任务的 after= 硬依赖定位失败上游所在真实车道，
+    跨项目或无法唯一确定上游清单时保留上游位置占位符，绝不把下游车道硬套给上游任务（#869）。"""
+    pid = cfg["id"]
+    bad_names = set((ln.get("bad") or {}).keys())
+    deps: list[tuple[str, str]] = []
+    seen_dep: set[tuple[str, str]] = set()
+    for j in snap.get("jobs") or []:
+        if j.get("lane") != ln.get("id") or j.get("id") not in bad_names:
+            continue
+        for d in j.get("deps") or []:
+            if not isinstance(d, (list, tuple)) or len(d) < 2:
+                continue
+            if len(d) >= 3 and d[2] == "any":       # afterany= 上游失败亦算满足，不是导致 failed 死依赖的上游
+                continue
+            k = (str(d[0]), str(d[1]))
+            if k not in seen_dep:
+                seen_dep.add(k)
+                deps.append(k)
+    resolved: dict[tuple[str, str, str], list[str]] = {}
+    unresolved: list[tuple[str, str]] = []
+    for dp, dn in deps:
+        if dp == pid:
+            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host") and x.get("queue")]
+            uniq = {(x["host"], x["queue"]): x for x in up_lns}
+            if len(uniq) == 1:
+                uh, uq = next(iter(uniq))
+                resolved.setdefault((uh, uq, pid), []).append(dn)
+            else:
+                unresolved.append((dp, dn))
+        else:
+            unresolved.append((dp, dn))
+    if len(resolved) == 1 and not unresolved:
+        (uh, uq, up), names = next(iter(resolved.items()))
+        return f"labmon queue retry {uh} {uq} --project {up} --job {' '.join(names[:3])}"
+    if not resolved and len(unresolved) == 1:
+        dp, dn = unresolved[0]
+        return f"labmon queue retry <上游主机|pool> <上游清单> --project {dp} --job {dn}"
+    return "labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>"
+
+
+def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
+    """所有车道汇总完毕后统一生成 dep: 告警（#869）：可跨车道定位上游失败任务所在真实清单，生成准确的处置指引。"""
+    alerts, hcfg = snap["alerts"], work["hcfg"]
+    lanes_by_id = {ln["id"]: ln for ln in snap["lanes"] if ln.get("id") is not None}
+    failed_lanes: dict[str, list[dict]] = {}
+    for j in snap["jobs"]:
+        if j.get("status") == "failed" and j.get("lane") in lanes_by_id:
+            failed_lanes.setdefault(j["id"], []).append(lanes_by_id[j["lane"]])
+    for ln in snap["lanes"]:
+        if ln.get("missing") or ln.get("dep") not in DEAD_DEPS:
+            continue
+        hlabel = (hcfg.get(ln.get("host")) or {}).get("label") or ln.get("host") or ""
+        where = f"{hlabel} {ln.get('label') or ln.get('id')}"
+        stall = par_dead_dep_stall(ln)
+        if stall:
+            q_host = ln.get("host") or "<主机|pool>"
+            q_file = ln.get("queue") or "<清单>"
+            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+            kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
+            rm_cmd = f"labmon queue rm {q_host} {q_file} --project {cfg['id']} --job <阻塞任务>"
+            if stall["dep"] == "failed":
+                retry_cmd = _dep_stall_retry_cmd(ln, cfg, snap, failed_lanes)
+                fix = f"请按需执行 {retry_cmd}、{rm_cmd} 或修改清单中的 after="
+            elif stall["dep"] == "cycle":
+                fix = f"请按需执行 {rm_cmd} 或修改清单中的 after= 与任务顺序"
+            else:
+                fix = f"请核对上游清单是否已登记，或按需执行 {rm_cmd} / 修改清单中的 after="
+            # key 升级为 dep:<qid>:<head>:stall:<dep>：cycle 仍以 :cycle 结尾兼容 cycle_wake_key 去重，
+            # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
+            alerts.append(alert(
+                f"dep:{ln['id']}:{ln.get('head')}:stall:{ln['dep']}", "agent",
+                f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{ln['waiting']}；{fix}",
+            ))
+        else:
+            # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
+            alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}"))
 
 
 def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
