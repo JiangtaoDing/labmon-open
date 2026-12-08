@@ -749,7 +749,7 @@ def job_hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
-def par_window_blocks(lanes, active, gangs=None):
+def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
     """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
 
     参数：
@@ -759,6 +759,8 @@ def par_window_blocks(lanes, active, gangs=None):
       - par：清单并行数（>= 1）
     - active：{(项目, 任务), ...}，当前所有仍在排/在跑的活跃任务集合（仅关心落在此集合内的依赖）
     - gangs：可选 {(项目, 任务): {(项目, 任务), ...}}，同组成组任务集合
+    - skip_dead：可选 {(项目, 任务), ...}，固有不可自愈死依赖集合（#870，由 deps.dead_dep_closure 唯一计算）：
+      在 par > 1 车道中不占窗口槽位（避免因死依赖占格对正常等待行误报窗口死锁），且自身永不可放行（不进入 ok）。
 
     通过可放行性不动点迭代：每轮将「所有 active 内依赖已解、且在所在每条清单剩余未完成列表中下标 < par
     （成组时同组活跃成员须同时满足）」的任务移入可解集 ok；收敛后，凡 par > 1 且剩余未完成数 > par 的清单，
@@ -766,7 +768,9 @@ def par_window_blocks(lanes, active, gangs=None):
     """
     act = set(active or ())
     gang_map = gangs or {}
-    rems = [list(jobs) for _, jobs, _, _ in lanes]
+    dead_set = set(skip_dead or ())
+    rems = [[n for n in jobs if not (par and par > 1 and (proj, n) in dead_set)]
+            for proj, jobs, _, par in lanes]
     node_deps = {}
     node_lanes = {}
     for i, (proj, jobs, deps, _par) in enumerate(lanes):
@@ -790,6 +794,8 @@ def par_window_blocks(lanes, active, gangs=None):
             in_win.append({(proj, n) for n in rems[i][:p_eff]})
         ready = set()
         for k in nodes - ok:
+            if k in dead_set:
+                continue
             if not node_deps.get(k, set()).issubset(ok):
                 continue
             if all(k in in_win[i] for i in node_lanes[k]):
@@ -958,18 +964,28 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
                     clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
                     if clean_ds:
                         deps_out[dn] = clean_ds
+            raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
+            deps_any_out = {}
+            for dn, ds in raw_any.items():
+                if isinstance(dn, str) and isinstance(ds, list):
+                    clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                    if clean_ds:
+                        deps_any_out[dn] = clean_ds
             par = ln.get("par")
             par = int(par) if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1
             held = ln.get("held")
             held = str(held) if isinstance(held, str) and held else None
-            lanes_out.append({
+            row_out = {
                 "project": proj,
                 "host": host,
                 "jobs": clean_jobs,
                 "deps": deps_out,
                 "par": par,
                 "held": held,
-            })
+            }
+            if deps_any_out:
+                row_out["deps_any"] = deps_any_out
+            lanes_out.append(row_out)
     return {
         "valid": True,
         "t": bt,

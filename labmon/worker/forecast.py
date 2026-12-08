@@ -94,7 +94,43 @@ def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *, ext_unk
     return fallback
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None):
+def _sim_dead_deps(queues, ends, dead, dead_deps):
+    """推演（simulate 与 backlog_sched 共用）获取固有不可自愈死依赖任务集合（#870）：
+    - 若调用方已显式传入 dead_deps（如 Worker.forecast 透传 self.dead_deps），直接复用、零重复计算；
+    - 否则若存在 par > 1 队列且存在已失败集 dead 或依赖边，调用唯一 deps.dead_dep_closure() 推导传递闭包。"""
+    if dead_deps is not None:
+        return set(dead_deps)
+    if not any((q.get("par") or 1) > 1 for q in queues or ()):
+        return set()
+    has_dep = bool(dead) or any(x.get("deps") or x.get("deps_any") for q in queues or () for x in q.get("jobs") or ())
+    if not has_dep:
+        return set()
+    dep_idx = {k: "done" for k, v in (ends or {}).items() if v == 0}
+    for k in dead or ():
+        dep_idx[k] = "failed"
+    lanes_in, active = [], set()
+    for q in queues or ():
+        proj = q.get("project")
+        jnames, dmap, any_map = [], {}, {}
+        for x in q.get("jobs") or ():
+            nm = x["name"]
+            jnames.append(nm)
+            k = (proj, nm)
+            active.add(k)
+            dep_idx[k] = "pending"
+            dk = _DP.dep_keys(dict(x, project=proj))
+            if dk:
+                dmap[nm] = [[p, n] for p, n, _ in dk]
+                hard_set = {(p, n) for p, n, a in dk if not a}
+                any_only = [[p, n] for p, n, a in dk if a and (p, n) not in hard_set]
+                if any_only:
+                    any_map[nm] = any_only
+        if jnames:
+            lanes_in.append((proj, jnames, dmap, any_map, q.get("par") or 1))
+    return set(_DP.dead_dep_closure(dep_idx, lanes_in, dep_where=active))
+
+
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None):
     """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
     缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
@@ -125,10 +161,12 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     pruns = list(peer_runs or ())
     pwait = set(peer_wait or ())
     S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
-    out, freed, last, blocked = [], [], {}, {}
+    dset = _sim_dead_deps(queues, ends, dead, dead_deps)
+    out, freed, last, blocked, dead_blocked = [], [], {}, {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
     stuck_res = {}          # 队列 key → 最后一次是不是卡在资源上（等时长不明的任务腾资源时据此解释）
     put, since = {q["key"]: set() for q in queues}, {q["key"]: q["since"] for q in queues}   # 各队列已排上的行（下标）、开始等的时刻
+    dead_idx = {q["key"]: {i for i, x in enumerate(q["jobs"]) if (q.get("par") or 1) > 1 and (q["project"], x["name"]) in dset} for q in queues}
     rows = [(y["project"], y["cards"], y["t0"], y["t1"]) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的）：算项目层全量用量
     sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     t = now
@@ -277,18 +315,23 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
             for q in queues:
                 k = q["key"]
+                par_q = q.get("par") or 1
                 gu = q.get("gpar_until")
                 gactive = gu is None or t < gu
                 eff_wpar = q.get("wpar") if gactive else None
                 eff_gpar = q.get("gpar") if gactive else None
-                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and len(put[k]) < len(q["jobs"]):
+                has_live = len(put[k]) + len(dead_idx[k]) < len(q["jobs"])
+                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and has_live:
                     push(gu)                      # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
                 xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
-                if len(put[k]) < len(q["jobs"]):
+                if has_live:
                     for e in q.get("ext") or ():
                         if e is not None and e > t:
                             push(e)
-                win = [i for i in range(len(q["jobs"])) if i not in put[k]][:max(0, (eff_wpar or q.get("par") or 1) - busy.get(k, 0) - xb)]   # 窗口（同 next_jobs；wpar 为限流缩小的窗口上限）
+                rem = [i for i in range(len(q["jobs"])) if i not in put[k]]
+                win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, (eff_wpar or par_q) - busy.get(k, 0) - xb, dset)   # 窗口（同 next_jobs，#870）
+                if first_dead is not None and k not in dead_blocked:
+                    dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
                 if win:
                     blocked.pop(k, None)
                 for i in win:
@@ -327,7 +370,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         launch(h["x"], h["cards"])
                 else:
                     push(g["at"])
-            if not any(len(put[q["key"]]) < len(q["jobs"]) for q in queues):
+            if not any(len(put[q["key"]]) + len(dead_idx[q["key"]]) < len(q["jobs"]) for q in queues):
                 return False
             # 开始时已超时的在跑任务（t1 <= now）或刚放行的 0 时长/已就绪占位任务（t1 <= t）：在当前时刻立刻释放并重排
             if not any(y["t1"] is not None and y["t1"] <= t for y in S["jobs"]):
@@ -347,7 +390,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         if len(put[q["key"]]) >= len(q["jobs"]):
             continue
         k = q["key"]
-        y, b, g = never.get(k), blocked.get(k), gstuck.get(k)
+        y, b, g = never.get(k), blocked.get(k) or dead_blocked.get(k), gstuck.get(k)
         fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and stuck_res.get(k)
                     else "推演到 %d 天后还没轮到" % (horizon / 86400) if hit_end
                     else "一直排不上，" + last.get(k, "原因不明"))
@@ -652,7 +695,7 @@ def spec_key(r):
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None):
     """算力池共享清单还没认领的行（积压，#671 PR2；#799 接入公平份额与人员权重）在各消费者上何时开跑、何时跑完：积压推演机（pure.backlog_host 挑的那台）调，
     结果进它的 plan（项目页排队行的预计时刻、别的主机 after= 它们的依赖），只是展示与依赖用的估计，不驱动任何挪动。
     多消费者的列表调度（Graham list scheduling），按离散事件推进（pure.event_clock，同 simulate）：在哪台、哪几张卡放得下由准入核心 place 判
@@ -701,6 +744,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     pwait = set(peer_wait or ())
     sv = _S.starve_s(pol)
     ends, out = dict(ends or {}), []
+    dset = _sim_dead_deps(lists, ends, dead, dead_deps)
     H = {h: _RoomHost(v) for h, v in views.items() if v}
     ev = [u for x in H.values() for u in x.times()]
     ev += [row[2] for row in active_peer if row[2] is not None and now < row[2] < now + horizon]
@@ -709,7 +753,10 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     for L in sorted(lists, key=lambda L: (L["since"], L["key"])):
         run = [list(x) for x in L.get("run") or ()]
         ev += [x[2] for x in run]
+        par_l = L.get("par") or 1
+        dead_i = {i for i, x in enumerate(L["jobs"]) if par_l > 1 and (L["project"], x["name"]) in dset}
         st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
+                   "dead_i": dead_i, "dead_blocked": None,
                    "since": L["since"], "blocked": None, "gang": None, "never": None, "why": None,
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
@@ -754,8 +801,11 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if not s["left"] or not s["hosts"]:
                 continue
             L = s["L"]
+            par_l = L.get("par") or 1
             nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
-            win = s["left"][:max(0, (L.get("par") or 1) - nrun)]
+            win, first_dead = _Q.pick_window_indices(s["left"], L["jobs"], L["project"], par_l, par_l - nrun, dset)
+            if first_dead is not None and s["dead_blocked"] is None:
+                s["dead_blocked"] = first_dead
             if win:
                 s["blocked"] = s["gang"] = None
             for i in win:
@@ -817,7 +867,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         if not cands:
             if cuse0 is not None:
                 prev_contended[0] = is_contended_at(t, ())
-            return any(s["left"] for s in st)
+            return any(any(i not in s["dead_i"] for i in s["left"]) for s in st)
 
         d_fac = 0.5 ** ((t - now) / pol["hl"])
         u = {p: v * d_fac for p, v in use0.items()}
@@ -894,7 +944,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
 
         if cuse0 is not None:
             prev_contended[0] = is_contended_at(t, cands)
-        return any(s["left"] for s in st)
+        return any(any(i not in s["dead_i"] for i in s["left"]) for s in st)
 
     _P.event_clock(now, tick, ev, now + horizon)
     stuck = {}
@@ -902,12 +952,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         if not s["left"]:
             continue
         L, never, k = s["L"], s["never"], s["L"]["key"]
-        b = None if s["blocked"] is None else L["jobs"][s["blocked"]]
+        bi = s["blocked"] if s["blocked"] is not None else s["dead_blocked"]
+        b = None if bi is None else L["jobs"][bi]
         g = None if s["gang"] is None else L["jobs"][s["gang"]]
         g_why = ("%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"])) if g else None
         fallback = ("领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"]
                     else "推演到 %d 天后还没轮到%s" % (horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else ""))
-        stuck[k] = _stuck_reason(k, never, b, g, on_dep, L["project"], s["dk"][s["blocked"]] if b else (),
+        stuck[k] = _stuck_reason(k, never, b, g, on_dep, L["project"], s["dk"][bi] if b else (),
                                  ext_unk=(any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"])),
                                  gang_why=g_why, fallback=fallback)
     return out, stuck
@@ -1017,7 +1068,7 @@ class ForecastMixin:
         return out
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
-                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None):
+                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None):
         """算力池共享清单（#671 PR2）：本机的容量快照（shared_room，self.shv，状态 shared_room）与能接各条的最早时刻（backlog_next，shq 的 next，只用来挑推演机），
         本机是积压推演机的（按池选，pool_cands）那几条再合上别的消费者上一轮报的（peers 状态的 shared_room），一次按列表调度推还没认领的行（backlog_sched）：
         池里各条清单的积压在同一次里记账，同一台的容量只记一份。各条只派给领它的台（状态 take：本机的取 shq，别的取 peers 的）。
@@ -1054,7 +1105,7 @@ class ForecastMixin:
             hosts = [h for h, p in speers[k].items() if h != self.host and p.get("take")] + ([self.host] if v["take"] else [])
             run = [(y["project"], y["name"], y["t1"]) for y in base["jobs"] if (y.get("lane") or y["key"]) == k] + list(x["ext"] or ())
             lists.append(dict(x, hosts=hosts, run=run))
-        bl_kw = {"pol": pol, "focus": focus, "use": use, "cuse": cuse, "peer_runs": peer_runs, "peer_wait": peer_wait}
+        bl_kw = {"pol": pol, "focus": focus, "use": use, "cuse": cuse, "peer_runs": peer_runs, "peer_wait": peer_wait, "dead_deps": dead_deps}
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
         return backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, **bl_kw) if lists else ([], {})
 
@@ -1144,8 +1195,12 @@ class ForecastMixin:
         if not hints:
             return {}
         o2 = rerun({k: h["n"] for k, h in hints.items()})
+        dd = getattr(self, "dead_deps", None) or ()
         for k, h in list(hints.items()):
-            a, b = lane_end(out, k, len(full[k]["jobs"])), lane_end(o2, k, len(full[k]["jobs"]))
+            fq = full[k]
+            n_live = sum(1 for x in fq["jobs"] if not ((fq.get("par") or 1) > 1 and (fq["project"], x["name"]) in dd))
+            n_chk = n_live or len(fq["jobs"])
+            a, b = lane_end(out, k, n_chk), lane_end(o2, k, n_chk)
             if a is not None and b is not None and a - b < _C.PAR_GAIN_MIN_S:
                 del hints[k]
                 continue
@@ -1175,6 +1230,7 @@ class ForecastMixin:
         算力池共享清单（#581、#671 PR2）还没认领的行不进本机的 simulate：各消费者把推演口径的快照与本机 plan 的记账行报进状态 shared_room，
         积压推演机（pure.backlog_host 挑的）把各台的拼回快照、经准入核心 place 推（backlog_sched），结果进它的 plan；本机在跑的认领行照常在 simulate 里。"""
         self.load_eta()
+        dd = self._dead_deps_at(now)
         wait = [r for r in reqs if r["key"] not in self.running]
         base_ends = self.dep_base_ends()
         peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))   # 跨主机依赖预计结束（按分取整）：变了当轮重推（#166）
@@ -1184,6 +1240,7 @@ class ForecastMixin:
                tuple(sorted((k, j["name"]) for k, j in self.running.items())),
                tuple(q["key"] for q in queues),
                self.durs_key, json.dumps(self.ovr, sort_keys=True), self.eta_m, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
+               frozenset((k, v[0]) for k, v in dd.items()),   # 固有不可自愈死依赖闭包（#870）：missing 满时限或跨机传递跃迁当轮重推
                frozenset((getattr(self, "dep_board_stale", None) or {}).keys()),
                peer_key,
                json.dumps(self.todo),         # 还会跑的行（删了 .failed 重跑时清单与队首都没变）：plan 与写进状态的 todo 同一轮对得上（#25）
@@ -1348,11 +1405,11 @@ class ForecastMixin:
             book = []                             # 这一遍排上的各行的记账行（共享清单的容量快照原样报它们）
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
                                   gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book,
-                                  cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait)
+                                  cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd)
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs, peer_wait=bl_peer_wait)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs, peer_wait=bl_peer_wait, dead_deps=dd)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
@@ -1384,7 +1441,7 @@ class ForecastMixin:
             q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
             if any(k in pars for k in (q["key"] for q in qs)):
                 o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus,
-                                 cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait)
+                                 cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd)
             lists, views, ends, bl_kw = self.blin
             if any(L["key"] in pars for L in lists):
                 o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]

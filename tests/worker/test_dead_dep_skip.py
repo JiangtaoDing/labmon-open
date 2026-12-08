@@ -1,0 +1,698 @@
+"""Issue #870：并行清单与共享清单遇不可自愈 after= 死依赖时跳过窗口占格的全面离线单测。
+
+覆盖：
+1. dead_dep_closure 唯一传递闭包（多波次 after= 传递、afterany= 严格区分、混合强弱边、固有显式环与纯成组环排除、深链防递归栈溢出）；
+2. 单机与算力池共享并行清单（par > 1）跳过不可自愈死依赖占格、告警零闪烁、仅剩死依赖不标 empty、上游 queue retry 自动复活；
+3. 正常 wait（含上游在跑/排队、未满 DEP_MISS_S、上游时长不明、陈旧 deps_board）仍占窗口格，串行清单（par = 1）绝不跳过；
+4. DEP_MISS_S 到期同轮跃迁与 plan_key 缓存失效联动；
+5. 固有显式环跳过 vs #334 并行窗口死锁不跳过 + 混合死依赖消除假窗口死锁；
+6. 真放行、simulate、backlog_sched、fit --list（fit_deps）、waits._job_state_core 口径一致；
+7. 真实上游集成测试（waits.board_deps_snapshot -> overview._deps_board_payload -> pure.parse_deps_board -> Worker.dep_state）与滚动升级兼容；
+8. 最坏规模性能基准与回归断言（6 主机 × 16 清单 × 200 行 = 3200 节点，严格线性 O(V + E)）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from helpers import UnitBase  # noqa: E402
+from labmon import overview as O  # noqa: E402
+from labmon import probe as P  # noqa: E402
+from labmon import waits as W  # noqa: E402
+from labmon.worker import pure as WP  # noqa: E402
+
+
+def _fake_launch_factory(worker, launched):
+    """返回替代 Worker.launch 的轻量桩（兼容 Windows 与 Linux，不拉真实子进程），同步写入 running 与 current。"""
+    def _launch(r, cards):
+        q = r["q"]
+        os.makedirs(q["state"], exist_ok=True)
+        now = worker._tick_now if hasattr(worker, "_tick_now") else time.time()
+        pid = 90000 + len(launched) + 1
+        j = {
+            "key": r["key"], "kind": "queue", "q": q, "project": r["project"], "name": r["name"],
+            "pid": pid, "t0": now, "gpus": [c["uuid"] for c in cards], "ngpu": r["ngpu"],
+            "vram": r["vram"], "ram": r["ram"], "tag": r["tag"], "excl": r["excl"],
+            "est_min": r["est_min"], "cpus": r["cpus"], "io": r["io"], "est": r["est"],
+            "deps": list(r.get("deps") or ()), "deps_any": list(r.get("deps_any") or ()),
+            "cmd": r.get("cmd") or "", "use": {}, "stop": q.get("stop", "boundary"),
+        }
+        worker.running[r["key"]] = j
+        cur_p = Path(q["state"], "current")
+        prev = cur_p.read_text(encoding="utf-8") if cur_p.exists() else ""
+        cur_p.write_text(prev + f"{r['name']} {pid} 2026-12-08 00:00:00 {worker.host}\n", encoding="utf-8")
+        launched.append(r["name"])
+        return None
+    return _launch
+
+
+class DeadDepClosureUnitTest(UnitBase):
+    """唯一纯函数 dead_dep_closure 与 par_window_blocks(skip_dead=...) 单元测试。"""
+
+    def test_transitive_after_vs_afterany_and_mixed(self):
+        # root_fail 失败 -> w1(after=root_fail) -> w2(after=w1) -> w3(after=w2) 全部传递判 failed；
+        # b_any(afterany=root_fail) 视为已满足，其下游 c_ok(after=b_any) 保持活节点；
+        # both_j 同时写 after=root_fail 与 afterany=root_fail 时强依赖优先判 failed。
+        dep_idx = {
+            ("pa", "root_fail"): "failed",
+            ("pa", "w1"): "pending",
+            ("pa", "w2"): "pending",
+            ("pa", "w3"): "pending",
+            ("pa", "b_any"): "pending",
+            ("pa", "c_ok"): "pending",
+            ("pa", "both_j"): "pending",
+            ("pa", "u1"): "pending",
+        }
+        lanes = [(
+            "pa",
+            ["w1", "w2", "w3", "b_any", "c_ok", "both_j", "u1"],
+            {
+                "w1": [["pa", "root_fail"]],
+                "w2": [["pa", "w1"]],
+                "w3": [["pa", "w2"]],
+                "b_any": [["pa", "root_fail"]],
+                "c_ok": [["pa", "b_any"]],
+                "both_j": [["pa", "root_fail"]],
+            },
+            {
+                "b_any": [["pa", "root_fail"]],
+                # both_j 显式同时有 after=root_fail 时，list_state 不会把 root_fail 放进 deps_any
+            },
+            4,
+        )]
+        dd = self.m.dead_dep_closure(dep_idx, lanes)
+        self.assertEqual(set(dd), {("pa", "w1"), ("pa", "w2"), ("pa", "w3"), ("pa", "both_j")})
+        self.assertEqual(dd[("pa", "w1")], ("failed", ("pa", "root_fail"), ("pa", "root_fail")))
+        self.assertEqual(dd[("pa", "w2")], ("failed", ("pa", "w1"), ("pa", "root_fail")))
+        self.assertEqual(dd[("pa", "w3")], ("failed", ("pa", "w2"), ("pa", "root_fail")))
+        self.assertNotIn(("pa", "b_any"), dd)
+        self.assertNotIn(("pa", "c_ok"), dd)
+        self.assertNotIn(("pa", "u1"), dd)
+
+        # 上游已终态 failed 且同时残留在另一车道 todo 时，afterany= 下游仍已满足，不沿 rev 误判死
+        dd_dup = self.m.dead_dep_closure(
+            {("pa", "root_fail"): "failed", ("pa", "b_any"): "pending"},
+            [("pa", ["root_fail", "b_any"], {"b_any": [["pa", "root_fail"]]}, {"b_any": [["pa", "root_fail"]]}, 2)],
+        )
+        self.assertNotIn(("pa", "b_any"), dd_dup)
+
+    def test_intrinsic_cycle_vs_pure_gang_and_par_window_blocks_skip_dead(self):
+        # 纯成组互等不算死环；显式环 x <-> y 及其下游 tail 均判 cycle；
+        # par_window_blocks 扣除 skip_dead 后：混合场景不误报窗口死锁，#334 纯窗口死锁仍检出。
+        dep_idx = {("pa", n): "pending" for n in ("g1", "g2", "x", "y", "tail", "u1")}
+        lanes = [("pa", ["g1", "g2", "x", "y", "tail", "u1"], {"x": [["pa", "y"]], "y": [["pa", "x"]], "tail": [["pa", "x"]]}, {}, 2)]
+        gang_map = {("pa", "g1"): {("pa", "g1"), ("pa", "g2")}, ("pa", "g2"): {("pa", "g1"), ("pa", "g2")}}
+        dd = self.m.dead_dep_closure(dep_idx, lanes, gang_map=gang_map)
+        self.assertEqual(set(dd), {("pa", "x"), ("pa", "y"), ("pa", "tail")})
+        self.assertEqual(dd[("pa", "tail")], ("cycle", ("pa", "x"), ("pa", "x")))
+        self.assertNotIn(("pa", "g1"), dd)
+        self.assertNotIn(("pa", "g2"), dd)
+
+        # 混合：D1(死) + W1(after=U1) + U1，par=2 -> 跳过 D1 后无窗口死锁
+        mix_lanes = [("pa", ["D1", "W1", "U1"], {"W1": [["pa", "U1"]]}, 2)]
+        act_mix = {("pa", n) for n in ("D1", "W1", "U1")}
+        self.assertEqual(WP.par_window_blocks(mix_lanes, act_mix, skip_dead={("pa", "D1")}), {})
+        # 若 D1 不是死依赖而是正常等待，则会触发窗口死锁
+        self.assertEqual(WP.par_window_blocks(mix_lanes, act_mix, skip_dead=set()), {})  # D1 无活跃依赖
+        mix_lanes2 = [("pa", ["D1", "W1", "U1"], {"D1": [["pa", "U1"]], "W1": [["pa", "U1"]]}, 2)]
+        self.assertEqual(WP.par_window_blocks(mix_lanes2, act_mix, skip_dead=set()), {0: (["D1", "W1"], ["U1"])})
+        self.assertEqual(WP.par_window_blocks(mix_lanes2, act_mix, skip_dead={("pa", "D1")}), {})
+
+    def test_deep_chain_no_recursion_error(self):
+        # 1500 波次超深依赖链，迭代版 Tarjan SCC + BFS 绝不触及 Python 递归栈上限
+        n_depth = 1500
+        jobs = [f"w{i}" for i in range(n_depth)]
+        dep_idx = {("pa", "root_fail"): "failed"}
+        dmap = {"w0": [["pa", "root_fail"]]}
+        for i in range(n_depth):
+            dep_idx[("pa", f"w{i}")] = "pending"
+            if i > 0:
+                dmap[f"w{i}"] = [["pa", f"w{i - 1}"]]
+        dd = self.m.dead_dep_closure(dep_idx, [("pa", jobs, dmap, {}, 8)])
+        self.assertEqual(len(dd), n_depth)
+        self.assertEqual(dd[("pa", f"w{n_depth - 1}")][0], "failed")
+        self.assertEqual(dd[("pa", f"w{n_depth - 1}")][2], ("pa", "root_fail"))
+
+
+class DeadDepParallelWindowTest(UnitBase):
+    """并行清单与共享并行清单真放行、推演、fit 与告警联动测试。"""
+
+    def tearDown(self):
+        # 桩 launch 写入的是虚拟 PID（无真实子进程），清理 running 避免 Windows 下 hosts.close 调 os.WNOHANG
+        self.w.running.clear()
+        super().tearDown()
+
+    def test_par_list_skips_multiwave_dead_deps_and_keeps_alerts_stable(self):
+        # par=2 混合清单：root_fail 失败 -> w1 -> w2 -> w3 均为传递死依赖，后段 u1/u2/u3 无依赖；
+        # 1) 首轮 tick 立即跳过 w1/w2/w3 放行 u1/u2，且 status.waiting 保留全部 w1/w2/w3 (dep="failed")；
+        # 2) 第 2 轮 u1/u2 仍在跑（窗口满 need=0），w1/w2/w3 仍稳定留在 waiting 不闪烁；
+        # 3) u1 完赛后 u3 滑入窗口；
+        # 4) u1/u2/u3 全完赛后清单仅剩 w1/w2/w3，绝不标 empty=True 且持续告警；
+        # 5) 删除 root_fail.failed（模拟 queue retry）后，w1/w2/w3 立即退出 dead_deps 恢复正常 wait 占格！
+        self.cards(40000)
+        qs = self.hosts.queues({
+            "up": ["root_fail|true   # gpus=0 est_min=1"],
+            "mix": [
+                "# labmon: par=2",
+                "w1|true   # gpus=0 est_min=10 after=root_fail",
+                "w2|true   # gpus=0 est_min=10 after=w1",
+                "w3|true   # gpus=0 est_min=10 after=w2",
+                "u1|true   # gpus=0 est_min=10",
+                "u2|true   # gpus=0 est_min=10",
+                "u3|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        Path(qs[0]["state"], "root_fail.failed").write_text("boom\n", encoding="utf-8")
+
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            # 第 1 轮：当轮零延迟跳过 w1/w2/w3，放行 u1/u2
+            self.w.tick(qs, True)
+            self.assertEqual(sorted(launched), ["u1", "u2"])
+            st1 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap1 = {w["name"]: w for w in st1["waiting"]}
+            for nm in ("w1", "w2", "w3"):
+                self.assertIn(nm, wmap1, f"{nm} 应持续留在 waiting 中供告警")
+                self.assertEqual(wmap1[nm]["dep"], "failed")
+            self.assertIn("上游 root_fail 跑失败了", wmap1["w2"]["why"])
+            self.assertIn("上游 root_fail 跑失败了", wmap1["w3"]["why"])
+            # 推演同步排出 u1/u2/u3，且 stuck 保留对死依赖的说明
+            plan_lane = next(ln for ln in st1["plan"]["lanes"] if ln.get("root") == qs[1]["root"])
+            self.assertEqual([j["name"] for j in plan_lane["jobs"]], ["u1", "u2", "u3"])
+            self.assertIn("w1", plan_lane["stuck"] or "")
+            # 真实上游 probe.worker_view 也能完整汇总 bad 与 dep
+            wv = P.worker_view(self.w.p.status, 180)
+            k_mix = os.path.normcase(os.path.normpath(os.path.join(qs[1]["root"], qs[1]["jobs"])))
+            self.assertEqual(wv[k_mix]["dep"], "failed")
+            self.assertEqual(set(wv[k_mix]["bad"]), {"w1", "w2", "w3"})
+
+            # 第 2 轮：u1/u2 正在跑（窗口已满 need=0），w1/w2/w3 绝不闪烁消失
+            self.hosts.advance(10)
+            self.w.tick(qs, False)
+            st2 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap2 = {w["name"]: w for w in st2["waiting"]}
+            self.assertEqual({w for w, v in wmap2.items() if v["dep"] == "failed"}, {"w1", "w2", "w3"})
+
+            # 第 3 轮：u1 完赛 -> u3 滑入窗口
+            u1_key = next(k for k, j in self.w.running.items() if j["name"] == "u1")
+            del self.w.running[u1_key]
+            Path(qs[1]["state"], "u1.done").write_text("", encoding="utf-8")
+            Path(qs[1]["state"], "current").write_text(f"u2 90002 2026-12-08 00:00:00 {self.w.host}\n", encoding="utf-8")
+            self.hosts.advance(10)
+            self.w.tick(qs, False)
+            self.assertEqual(sorted(launched), ["u1", "u2", "u3"])
+
+            # 第 4 轮：u2/u3 也完赛，清单只剩死依赖 w1/w2/w3 -> 不标 empty
+            self.w.running.clear()
+            for nm in ("u2", "u3"):
+                Path(qs[1]["state"], f"{nm}.done").write_text("", encoding="utf-8")
+            Path(qs[1]["state"], "current").unlink(missing_ok=True)
+            self.hosts.advance(10)
+            self.w.tick(qs, False)
+            st4 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            q_mix_st = next(q for q in st4["queues"] if q["root"] == qs[1]["root"])
+            self.assertFalse(q_mix_st["empty"])
+            self.assertEqual({w["name"] for w in st4["waiting"] if w["dep"] == "failed"}, {"w1", "w2", "w3"})
+
+            # 第 5 轮：模拟 queue retry 删掉 root_fail.failed -> w1/w2/w3 自动复活回正常 wait 占格
+            Path(qs[0]["state"], "root_fail.failed").unlink()
+            self.hosts.advance(10)
+            self.w.tick(qs, False)
+            st5 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap5 = {w["name"]: w for w in st5["waiting"] if w["root"] == qs[1]["root"]}
+            # par=2 且已复活为正常 wait，窗口只取前 2 格 w1/w2，均为 wait！
+            self.assertEqual(set(wmap5), {"w1", "w2"})
+            self.assertEqual(wmap5["w1"]["dep"], "wait")
+            self.assertEqual(wmap5["w2"]["dep"], "wait")
+
+    def test_normal_wait_still_holds_slot_and_serial_never_skips(self):
+        # 1) par=2：[d1(dead), w_ok(normal wait), u1, u2] -> 仅 d1 跳过，w_ok 占第 1 格，u1 占第 2 格，u2 不得越过！
+        # 2) par=1 串行：[sd1(dead), su1] -> sd1 占队首，su1 绝不放行！
+        # 3) afterany=root_fail 视为已满足，下游 c_ok 正常 wait 占格。
+        self.cards(40000)
+        qs = self.hosts.queues({
+            "up": ["root_fail|true   # gpus=0 est_min=1", "live_up|true   # gpus=0 est_min=30"],
+            "mix": [
+                "# labmon: par=2",
+                "d1|true   # gpus=0 est_min=10 after=root_fail",
+                "w_ok|true   # gpus=0 est_min=10 after=live_up",
+                "u1|true   # gpus=0 est_min=10",
+                "u2|true   # gpus=0 est_min=10",
+            ],
+            "serial": [
+                "sd1|true   # gpus=0 est_min=10 after=root_fail",
+                "su1|true   # gpus=0 est_min=10",
+            ],
+            "any_par": [
+                "# labmon: par=2",
+                "b_any|true   # gpus=0 est_min=10 afterany=root_fail",
+                "c_ok|true   # gpus=0 est_min=10 after=b_any",
+                "u_after|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        Path(qs[0]["state"], "root_fail.failed").write_text("boom\n", encoding="utf-8")
+
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs, True)
+            # live_up（来自 up）、u1（来自 mix，w_ok 占第 1 格所以 u2 不放）、b_any（afterany 满足）放行；
+            # su1（串行不跳过）与 u2（被正常 wait 挡住）、u_after（被 b_any+c_ok 占满 par=2 挡住）均不放行！
+            self.assertEqual(sorted(launched), ["b_any", "live_up", "u1"])
+            self.assertNotIn("u2", launched)
+            self.assertNotIn("su1", launched)
+            self.assertNotIn("u_after", launched)
+            st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st["waiting"]}
+            self.assertEqual(wmap["d1"]["dep"], "failed")
+            self.assertEqual(wmap["w_ok"]["dep"], "wait")
+            self.assertEqual(wmap["sd1"]["dep"], "failed")
+            self.assertEqual(wmap["c_ok"]["dep"], "wait")
+            # 串行清单的推演也绝不越过 sd1 排 su1
+            serial_ln = next(ln for ln in st["plan"]["lanes"] if ln.get("root") == qs[2]["root"])
+            self.assertEqual(serial_ln["jobs"], [])
+            self.assertIn("sd1", serial_ln["stuck"] or "")
+
+    def test_missing_grace_period_transition_and_plan_recompute(self):
+        # DEP_MISS_S 宽限期内 m1/m2 保持 wait 占格，u1/u2 不放且不排；
+        # 推进到 DEP_MISS_S 后，当轮跃迁为 missing 跳过占格，u1/u2 立即放行且 plan_key 失效当轮重推！
+        self.cards(40000)
+        qs = self.hosts.queues({
+            "miss": [
+                "# labmon: par=2",
+                "m1|true   # gpus=0 est_min=10 after=ghost_x",
+                "m2|true   # gpus=0 est_min=10 after=m1",
+                "u1|true   # gpus=0 est_min=10",
+                "u2|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs, True)
+            self.assertEqual(launched, [])
+            st1 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            self.assertEqual({w["name"]: w["dep"] for w in st1["waiting"]}, {"m1": "wait", "m2": "wait"})
+            self.assertEqual(st1["plan"]["lanes"][0]["jobs"], [])
+
+            # 推进至 DEP_MISS_S - 5：仍在宽限期，照旧占格
+            self.hosts.advance(self.m.DEP_MISS_S - 5)
+            self.w.tick(qs, False)
+            self.assertEqual(launched, [])
+
+            # 再推进 6 秒跨过 DEP_MISS_S（注意总计仅 121s，即使 FORECAST_EVERY 未必另触，plan_key 因 dead_deps 变而重推）
+            self.hosts.advance(6)
+            self.w.tick(qs, False)
+            self.assertEqual(sorted(launched), ["u1", "u2"])
+            st2 = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            self.assertEqual({w["name"]: w["dep"] for w in st2["waiting"]}, {"m1": "missing", "m2": "missing"})
+            self.assertEqual([j["name"] for j in st2["plan"]["lanes"][0]["jobs"]], ["u1", "u2"])
+
+    def test_intrinsic_cycle_skips_while_window_deadlock_still_blocks(self):
+        # 1) 固有显式环 x <-> y 及环下游 tail -> 均标 cycle 并跳过占格，u1/u2 放行；
+        # 2) #334 窗口死锁 a(after=b), b(after=c), c -> 无固有死依赖，仍标 cycle 且不跳过，c 不放行；
+        # 3) 混合消除假窗口死锁：d1(after=root_fail), w1(after=u3), u3 -> 跳过 d1，u3 放行，w1 仅为正常 wait！
+        self.cards(40000)
+        qs = self.hosts.queues({
+            "up": ["root_fail|true   # gpus=0 est_min=1"],
+            "cyc": [
+                "# labmon: par=2",
+                "x|true   # gpus=0 est_min=10 after=y",
+                "y|true   # gpus=0 est_min=10 after=x",
+                "tail|true   # gpus=0 est_min=10 after=x",
+                "u1|true   # gpus=0 est_min=10",
+                "u2|true   # gpus=0 est_min=10",
+            ],
+            "wlock": [
+                "# labmon: par=2",
+                "a|true   # gpus=0 est_min=10 after=b",
+                "b|true   # gpus=0 est_min=10 after=c",
+                "c|true   # gpus=0 est_min=10",
+            ],
+            "mix_ok": [
+                "# labmon: par=2",
+                "d1|true   # gpus=0 est_min=10 after=root_fail",
+                "w1|true   # gpus=0 est_min=10 after=u3",
+                "u3|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        Path(qs[0]["state"], "root_fail.failed").write_text("boom\n", encoding="utf-8")
+
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs, True)
+            self.assertEqual(sorted(launched), ["u1", "u2", "u3"])
+            self.assertNotIn("c", launched)
+            st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st["waiting"]}
+            for nm in ("x", "y", "tail"):
+                self.assertEqual(wmap[nm]["dep"], "cycle")
+            for nm in ("a", "b"):
+                self.assertEqual(wmap[nm]["dep"], "cycle")
+                self.assertIn("窗口内任务均在等窗口外靠后的任务", wmap[nm]["why"])
+            self.assertEqual(wmap["d1"]["dep"], "failed")
+            self.assertEqual(wmap["w1"]["dep"], "wait")
+
+    def test_unknown_duration_upstream_still_holds_slot_in_simulate_and_backlog(self):
+        # 严格防误跳：上游正常在跑但时长不明（dep_end 返回 None，但不在 dead_deps 中）时，
+        # simulate 与 backlog_sched 均必须让等待行占格，绝不放行后面的无依赖行！
+        now = time.time()
+        self.cards(40000)
+        snap = self.w.snapshot({})
+        q_sim = {
+            "key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2,
+            "jobs": [
+                self.w.job_spec("w1", self.m.hints("true   # gpus=0 est_min=10 after=unk_up"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+                self.w.job_spec("w2", self.m.hints("true   # gpus=0 est_min=10 after=unk_up"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+                self.w.job_spec("u1", self.m.hints("true   # gpus=0 est_min=10"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+            ],
+        }
+        # unk_up 在 ends 中为 None（正常在跑、时长不明），dead 为空
+        out, stuck = self.m.simulate(now, snap, [q_sim], set(), ends={("pa", "unk_up"): None}, dead=set())
+        self.assertEqual(out, [])
+        self.assertIn("q1", stuck)
+
+        # 同理验证 backlog_sched：w1/w2 等 unk_up（时长不明）占满 par=2，u1 不排；
+        # 换成 dead={(pa, root_fail)} 且 w1(after=root_fail), w2(after=w1) 时，u1 立即排出！
+        view = self.m.shared_room(self.m.sim_snapshot(snap, None), [], now)
+        bl_unk = [{"key": "s1", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["t"], "jobs": q_sim["jobs"]}]
+        bout1, bstuck1 = self.m.backlog_sched(now, bl_unk, {"t": view}, ends={("pa", "unk_up"): None}, dead=set())
+        self.assertEqual(bout1, [])
+        self.assertIn("s1", bstuck1)
+
+        bl_dead_jobs = [
+            self.w.job_spec("w1", self.m.hints("true   # gpus=0 est_min=10 after=root_fail"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+            self.w.job_spec("w2", self.m.hints("true   # gpus=0 est_min=10 after=w1"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+            self.w.job_spec("u1", self.m.hints("true   # gpus=0 est_min=10"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+            self.w.job_spec("u2", self.m.hints("true   # gpus=0 est_min=10"), {"vram": 0, "src": "", "ram": 1, "ram_src": "", "cpus": 1, "cpu_src": ""}, 10),
+        ]
+        bl_dead = [{"key": "s2", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["t"], "jobs": bl_dead_jobs}]
+        bout2, bstuck2 = self.m.backlog_sched(now, bl_dead, {"t": view}, ends={}, dead={("pa", "root_fail")})
+        self.assertEqual([e["name"] for e in bout2], ["u1", "u2"])
+        self.assertIn("s2", bstuck2)
+        self.assertIn("w1", bstuck2["s2"])
+
+    def test_shared_pool_multihost_skip_and_backlog_consistency(self):
+        # 多主机共享池（pool，无冒号兼容 Windows 与 Linux）：
+        # 本机 t 与 peer o 同消费 pool 共享清单（par=2）：w1(after=root_fail), w2(after=w1), u1, u2；
+        # 1) 真放行跳过 w1/w2，t 放行 u1/u2（或被 o 认领 1 格后 t 放行 u2）；
+        # 2) 积压推演（Worker.forecast -> shared_backlog -> backlog_sched）同步跳过 w1/w2 并排出 u1/u2。
+        self.cards(40000)
+        now = time.time()
+        # 配 sched.json 让 t 认领默认池 pool
+        Path(self.w.p.sched).write_text(json.dumps({
+            "pool": "pool", "pool_hosts": ["t", "o"],
+            "claim": [{"pool": "pool", "projects": None}],
+        }), encoding="utf-8")
+        # 建共享清单目录 HOME/hosts/pool/shared/
+        sdir = Path(self.m.HOME, "hosts", "pool", "shared")
+        sdir.mkdir(parents=True, exist_ok=True)
+        root = Path(self.hosts.d, "pool_mix")
+        (root / "jobs").mkdir(parents=True, exist_ok=True)
+        (root / "jobs" / "q.txt").write_text("\n".join([
+            "# labmon: par=2",
+            "w1|true   # gpus=0 est_min=10 after=root_fail",
+            "w2|true   # gpus=0 est_min=10 after=w1",
+            "u1|true   # gpus=0 est_min=10",
+            "u2|true   # gpus=0 est_min=10",
+        ]) + "\n", encoding="utf-8")
+        (root / "jobs" / "q.env").write_text("QUEUE_STATE=state\nQUEUE_LOGS=logs\n", encoding="utf-8")
+        (root / "state").mkdir(exist_ok=True)
+        reg_file = sdir / (self.m.qslug(str(root), "jobs/q.txt") + ".json")
+        reg_file.write_text(json.dumps({"root": str(root), "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8")
+
+        # 外部同盘 peer o 上记录 root_fail 已失败，且 o 也在消费 pool
+        self.hosts.usage("o", [{"project": "pa", "name": "root_fail", "rc": "1", "t0": now - 100, "t1": now - 50, "ram_peak": 1.0}])
+        self.w.reload_hist()
+        view_o = self.m.shared_room(self.m.sim_snapshot(self.w.snapshot({}), None), [], now)
+        self.hosts.status(
+            "o",
+            caps=list(self.m.CAPS),
+            shared_pools=["pool"],
+            shared_scope={"pool": None},
+            shared_lists=[{"root": str(root), "jobs": "jobs/q.txt", "project": "pa", "pool": "pool", "par": 2, "take": True, "next": round(now + 600), "fc": False}],
+            shared_room=view_o,
+        )
+
+        # 模拟 o 已经认领 u1 在跑，t 应跳过 w1/w2 仅放行 u2（且 waiting 保留 w1/w2），
+        # 同时 t 作为积压推演机排出剩余待跑行！
+        (root / "state" / "current").write_text(f"u1 88888 2026-12-08 00:00:00 o a1\n", encoding="utf-8")
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            qs = self.w.registry()
+            self.w.tick(qs, True)
+            self.assertEqual(launched, ["u2"])
+            st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st["waiting"]}
+            self.assertEqual({k for k, v in wmap.items() if v["dep"] == "failed"}, {"w1", "w2"})
+
+    def test_fit_deps_detects_transitive_dead_dep_and_fresh_dep_miss(self):
+        # fit --list（fit_deps）复用唯一 dep_state / dep_block，准确识别多波次传递死依赖与本机 dep_miss
+        self.cards(40000)
+        now = time.time()
+        qs = self.hosts.queues({
+            "up": ["root_fail|true   # gpus=0"],
+            "q": [
+                "# labmon: par=2",
+                "w1|true   # gpus=0 after=root_fail",
+                "w2|true   # gpus=0 after=w1",
+                "m1|true   # gpus=0 after=ghost_z",
+                "m2|true   # gpus=0 after=m1",
+                "u1|true   # gpus=0",
+            ],
+        }, "pa")
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        Path(qs[0]["state"], "root_fail.failed").write_text("err\n", encoding="utf-8")
+        # 写入本机新鲜状态，记录 ghost_z 已持续缺失满 DEP_MISS_S
+        Path(self.w.p.status).write_text(json.dumps({
+            "t": now,
+            "info": self.w.info,
+            "dep_miss": [["pa", "ghost_z", int(now - self.m.DEP_MISS_S - 5)]],
+            "todo": [],
+        }), encoding="utf-8")
+        rows = self.m.list_jobs(qs[1])
+        hist = [{"project": "pa", "name": "root_fail", "rc": "1", "t1": now - 60}]
+        dw = self.m.fit_deps(self.w.p, qs[1], rows, hist, now)
+        blk = {n: dw.dep_block(dict(self.m.job_of(n, c), project="pa", name=n), now) for n, c in rows}
+        self.assertEqual(blk["w1"][0], "failed")
+        self.assertEqual(blk["w2"][0], "failed")
+        self.assertIn("上游 root_fail 跑失败了", blk["w2"][1])
+        self.assertEqual(blk["m1"][0], "missing")
+        self.assertEqual(blk["m2"][0], "missing")
+        self.assertIsNone(blk["u1"])
+
+    def test_cross_host_deps_board_preserves_deps_any_end_to_end(self):
+        # 真实上游集成测试：waits.board_deps_snapshot -> overview._deps_board_payload -> pure.parse_deps_board -> Worker.dep_state
+        # 外部独立机 ext1 上：root_fail 失败；mid_any(afterany=root_fail) 待跑；mid_hard(after=root_fail) 待跑；
+        # 本机 t（独立 home）并行清单：
+        #   w_any_down(after=mid_any) 必须保持正常 wait 占格（绝不误判为死依赖！）；
+        #   w_hard_down(after=mid_hard) 必须经传递闭包判为 failed 并跳过占格！
+        now = time.time()
+        ext_todo = [{
+            "project": "pa",
+            "root": "/ext/proj",
+            "queue": "q.txt",
+            "jobs": ["mid_any", "mid_hard"],
+            "deps": {
+                "mid_any": [["pa", "root_fail"]],
+                "mid_hard": [["pa", "root_fail"]],
+            },
+            "deps_any": {
+                "mid_any": [["pa", "root_fail"]],
+            },
+            "gang": {},
+            "held": None,
+            "par": 2,
+        }]
+        # 核对新版 worker 写出的 todo.deps 始终保持 2 元组（兼容旧版 worker 解包）
+        qs_local = self.hosts.queues({
+            "local": [
+                "# labmon: par=2",
+                "w_hard_down|true   # gpus=0 est_min=10 after=mid_hard",
+                "w_any_down|true   # gpus=0 est_min=10 after=mid_any",
+                "u_free|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        self.w.queue_durs(qs_local)
+        self.w.list_state(qs_local)
+        for ds in self.w.todo[0]["deps"].values():
+            for d in ds:
+                self.assertEqual(len(d), 2)
+
+        # 真实上游构造：waits.board_deps_snapshot
+        ov_snap = {
+            "hosts": [
+                {
+                    "id": "ext1",
+                    "online": True,
+                    "worker_up": True,
+                    "status": {"t": now, "todo": ext_todo, "plan": {"t": now, "lanes": []}},
+                },
+                {
+                    "id": "t",
+                    "online": True,
+                    "worker_up": True,
+                    "status": {"t": now, "todo": self.w.todo, "plan": {"t": now, "lanes": []}},
+                },
+            ],
+        }
+        psnaps = {
+            "pa": {
+                "lanes": [{"id": "l1", "host": "ext1"}],
+                "jobs": [{"id": "root_fail", "lane": "l1", "status": "failed", "end_ts": now - 30}],
+            },
+        }
+        hosts_cfg = [
+            {"id": "ext1", "standalone": True, "data_root": "/ext1/work", "worker_home": "/ext1/home"},
+            {"id": "t", "standalone": True, "data_root": "/t/work", "worker_home": "/t/home"},
+        ]
+        # 写入真实项目快照与 SQLite 空查询，走完整 board_deps_snapshot -> _deps_board_payload -> parse_deps_board -> Worker.dep_state
+        bstate = Path(self.hosts.d, "board_state")
+        pdir = bstate / "pa"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "snapshot.json").write_text(json.dumps(psnaps["pa"]), encoding="utf-8")
+        with mock.patch("labmon.waits.PJ.registered", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.project_ids", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.out_dir", lambda pid: bstate / pid), \
+             mock.patch("labmon.waits.DB.query_usage", lambda **kw: []):
+            bd_snap = W.board_deps_snapshot(
+                ov_snap,
+                t=now,
+                ephemeral_recs=[],
+                host_homes={"ext1": ("local", "ext1"), "t": ("local", "t")},
+            )
+        # 确认 board_deps_snapshot 保留了 deps_any
+        ext_ln = next(ln for ln in bd_snap["lanes"] if ln["host"] == "ext1")
+        self.assertEqual(ext_ln.get("deps_any"), {"mid_any": [["pa", "root_fail"]]})
+
+        # 真实上游构造：overview._deps_board_payload -> 落盘 deps_board.json
+        with mock.patch("labmon.overview._host_allowed_projects", lambda h: None):
+            payload = O._deps_board_payload(hosts_cfg[1], bd_snap, [{"id": "pa", "lanes": []}], now, ov_snap)
+        self.assertIsNotNone(payload)
+        Path(self.w.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
+
+        # worker 读取 deps_board.json 并运行 tick
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs_local, True)
+            # w_hard_down 跳过占格；w_any_down 正常 wait 占第 1 格；u_free 占第 2 格开跑！
+            self.assertEqual(launched, ["u_free"])
+            st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st["waiting"]}
+            self.assertEqual(wmap["w_hard_down"]["dep"], "failed")
+            self.assertEqual(wmap["w_any_down"]["dep"], "wait")
+
+    def test_waits_job_state_intrinsic_cycle_skip_vs_window_deadlock(self):
+        # 衔接核对 waits._job_state_core：
+        # 1) 固有显式环 A/B 占 len(bad)=2>=par=2，但已被跳过、u1 有排程或车道在跑 -> A/B 判 blocked，u1 仍为 queued；
+        # 2) #334 窗口死锁（无排程、无在跑） -> 窗口外 u1 仍判 blocked（"并行窗口已死锁"）。
+        now = time.time()
+        ln_cyc = {
+            "id": "p2", "host": "h1", "label": "p2", "par": 2, "dep": "cycle",
+            "waiting": "依赖成环，谁也轮不到：A 等 B，B 等 A",
+            "bad": {"A": "成环", "B": "成环"},
+        }
+        snap_active = {
+            "hosts": [{"id": "h1", "label": "h1"}],
+            "lanes": [ln_cyc],
+            "jobs": [
+                {"id": "A", "lane": "p2", "status": "queued"},
+                {"id": "B", "lane": "p2", "status": "queued"},
+                {"id": "u1", "lane": "p2", "status": "queued", "start_ts": now + 60, "eta_ts": now + 660},
+            ],
+        }
+        self.assertEqual(W.job_state(snap_active, "A", [])["st"], "blocked")
+        self.assertEqual(W.job_state(snap_active, "u1", [])["st"], "queued")
+
+        ln_wlock = {
+            "id": "p2w", "host": "h1", "label": "p2w", "par": 2, "dep": "cycle",
+            "waiting": "依赖成环：窗口内任务均在等窗口外靠后的任务",
+            "bad": {"A": "死锁", "B": "死锁"},
+        }
+        snap_wlock = {
+            "hosts": [{"id": "h1", "label": "h1"}],
+            "lanes": [ln_wlock],
+            "jobs": [
+                {"id": "A", "lane": "p2w", "status": "queued"},
+                {"id": "B", "lane": "p2w", "status": "queued"},
+                {"id": "u1", "lane": "p2w", "status": "queued"},
+            ],
+        }
+        st_u1 = W.job_state(snap_wlock, "u1", [])
+        self.assertEqual(st_u1["st"], "blocked")
+        self.assertIn("并行窗口已死锁", st_u1["text"])
+
+
+class DeadDepScalePerfTest(UnitBase):
+    """第 17 维性能回归用例：真实最坏规模（6 主机 × 16 清单 × 200 行 = 3200 节点）下严格线性 O(V + E)。"""
+
+    def test_worst_case_dead_dep_closure_and_simulate_perf(self):
+        # 构造 16 条清单 × 每条 200 行（共 3200 节点），每条清单前 100 行为 50 层 2 路传递死依赖 + 后 100 行为无依赖行
+        n_lanes, n_rows = 16, 200
+        dep_idx = {("pa", "root_fail"): "failed"}
+        lanes = []
+        for li in range(n_lanes):
+            jobs, dmap, any_map = [], {}, {}
+            for ri in range(n_rows):
+                nm = f"l{li}_j{ri}"
+                jobs.append(nm)
+                dep_idx[("pa", nm)] = "pending"
+                if ri == 0:
+                    dmap[nm] = [["pa", "root_fail"]]
+                elif ri < 100:
+                    dmap[nm] = [["pa", f"l{li}_j{ri - 1}"]]
+                elif ri == 100:
+                    dmap[nm] = [["pa", "root_fail"]]
+                    any_map[nm] = [["pa", "root_fail"]]
+            lanes.append(("pa", jobs, dmap, any_map, 8))
+
+        t0 = time.monotonic()
+        dd = self.m.dead_dep_closure(dep_idx, lanes)
+        dt_closure = time.monotonic() - t0
+        self.assertEqual(len(dd), n_lanes * 100)
+        self.assertNotIn(("pa", "l0_j100"), dd)  # afterany=root_fail 不判死
+        # 3200 节点线性 O(V+E)，留足 CI 余量（实测仅数毫秒，上限 1.0s）
+        self.assertLess(dt_closure, 1.0, f"dead_dep_closure 耗时过大: {dt_closure:.3f}s")
+
+        # 推演：单条 par=16 混合清单（100 行传递死依赖 + 50 行无依赖）耗时回归
+        now = time.time()
+        self.cards(80000)
+        snap = self.w.snapshot({})
+        jobs_spec = []
+        for ri in range(150):
+            nm = f"l0_j{ri}"
+            if ri == 0:
+                h = self.m.hints("true   # gpus=0 est_min=5 after=root_fail")
+            elif ri < 100:
+                h = self.m.hints(f"true   # gpus=0 est_min=5 after=l0_j{ri - 1}")
+            else:
+                h = self.m.hints("true   # gpus=0 est_min=5")
+            jobs_spec.append(self.w.job_spec(nm, h, {"vram": 0, "src": "", "ram": 0.5, "ram_src": "", "cpus": 1, "cpu_src": ""}, 5))
+        q_sim = {"key": "q_perf", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 16, "jobs": jobs_spec}
+        t1 = time.monotonic()
+        out, stuck = self.m.simulate(now, snap, [q_sim], set(), ends={}, dead={("pa", "root_fail")}, dead_deps=dd)
+        dt_sim = time.monotonic() - t1
+        self.assertEqual(len(out), 50)
+        self.assertIn("q_perf", stuck)
+        self.assertLess(dt_sim, 1.0, f"simulate 跳过死依赖耗时过大: {dt_sim:.3f}s")
+
+
+if __name__ == "__main__":
+    unittest.main()

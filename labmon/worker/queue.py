@@ -280,28 +280,83 @@ def job_of(name, cmd):
     return dict(h, name=name, cmd=cmd.strip())
 
 
-def next_jobs(q, busy=(), rows=None):
-    """清单的窗口（#147）：按清单顺序取没有 .done / .failed / .verify、也不在跑（busy：这条清单此刻在跑的任务名）的前 par − 在跑数 行，[任务（job_of）]。
-    同名的只认第一条（first_rows 同一口径：同名的后一条不会和它同时跑）。par=1 时就是以前的队首（不在跑时一行，在跑时没有）。
-    窗口里等依赖的行照样占一格（同以前队首等依赖就挡住整条清单）。rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
+def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
+    """清单的窗口（#147、#870）：按清单顺序取没有 .done / .failed / .verify、也不在跑（busy：这条清单此刻在跑的任务名）的前 par − 在跑数 行，[任务（job_of）]。
+    同名的只认第一条（first_rows 同一口径：同名的后一条不会和它同时跑）。par=1 时就是以前的队首（不在跑时一行，在跑时没有，遇死依赖也照样占格挡住整条清单）。
+    par > 1（含算力池/域共享并行清单）且给定固有不可自愈死依赖集合 skip_dead（{(项目, 任务), ...}，由 deps.dead_dep_closure 唯一计算）时：
+    - 正常 wait 行仍按清单顺序占一格（保留 #147 / #166 语义）；
+    - 不可自愈死依赖行跳过窗口占格、不消耗 par 配额，允许后续无依赖或已就绪行滑入窗口；
+    - 在有效窗口前缘越过的死依赖行随 return_dead=True 返回，即使当前已跑满 par（need == 0）也持续上报供 waiting 与 dep: 告警零闪烁展示。
+    rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
     try:
         ms = set(os.listdir(q["state"]))
     except FileNotFoundError:
         ms = set()
     except OSError:                              # 状态目录读不了（不是没有）：不知道哪些行已标完，这一轮窗口为空（不把跑完的行再放一遍）
-        return []
+        return ([], []) if return_dead else []
     rows = list_jobs(q) if rows is None else rows
-    out, seen, n = [], set(busy), q["par"] - len(set(busy))
+    par = q.get("par") or 1
+    busy_set = set(busy)
+    need = max(0, par - len(busy_set))
+    dead_set = skip_dead if (par > 1 and skip_dead) else None
+    out, dead_out, seen = [], [], set()
+    if dead_set is None:
+        seen.update(busy_set)
+        for name, cmd in rows:
+            if len(out) >= need:
+                break
+            # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry
+            if name in seen or marked(ms, name):
+                seen.add(name)
+                continue
+            seen.add(name)
+            out.append(job_of(name, cmd))
+        return (out, dead_out) if return_dead else out
+
+    proj = q.get("project")
+    busy_in_rows = sum(1 for name in first_rows(rows) if name in busy_set and not marked(ms, name))
+    seen_busy = 0
     for name, cmd in rows:
-        if len(out) >= n:
+        if len(out) >= need and (seen_busy + len(out) >= par or seen_busy >= busy_in_rows):
             break
-        # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry
         if name in seen or marked(ms, name):
             seen.add(name)
             continue
         seen.add(name)
-        out.append(job_of(name, cmd))
-    return out
+        if name in busy_set:
+            seen_busy += 1
+            continue
+        if (proj, name) in dead_set:
+            dead_out.append(job_of(name, cmd))
+            continue
+        if len(out) < need:
+            out.append(job_of(name, cmd))
+    return (out, dead_out) if return_dead else out
+
+
+def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None):
+    """推演（simulate 与 backlog_sched 共用）按清单顺序挑并行窗口下标（唯一实现，#147、#870，与 next_jobs 同口径）：
+    - par <= 1（串行清单）：不跳过死依赖，取前 cap 项；
+    - par > 1（并行清单，含共享并行清单）：若给定不可自愈死依赖集合 dead_deps，
+      跳过属于 dead_deps 的行（不占 cap 配额）并记录首个被跳过的死依赖行下标供 stuck 归因；
+      正常 wait 行（含上游时长不明但未死的行）仍占格。
+    返回 (win_indices, first_dead_idx)。"""
+    n = max(0, int(cap))
+    if (par or 1) <= 1 or not dead_deps:
+        return list(indices[:n]), None
+    win, first_dead = [], None
+    for i in indices:
+        if (project, jobs[i]["name"]) in dead_deps:
+            if first_dead is None:
+                first_dead = i
+            continue
+        if len(win) < n:
+            win.append(i)
+            if len(win) >= n:
+                break
+        else:
+            break
+    return win, first_dead
 
 
 def new_req(kind, key, project, name, **kw):

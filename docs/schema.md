@@ -59,7 +59,7 @@
     "stuck": null,                               // worker 推演里排不上的原因（放不下、截止前跑不完等）：此时 eta_ts 为 null
     "cpu_wait": null,                            // 队首一直因 CPU 被挡满 10 分钟后已挡的秒数（worker 的 cpu_wait，阈值只在 worker）：出 cpu: 告警
     "par": 1, "running_n": 1,                    // 清单声明的并行数（worker 状态 queues[] 的 par，不归 worker 管的为 1）与此刻在跑几行（#147）；waiting、held、dep、head、bad、cycles、cpu_wait 统一由 probe.aggregate_lane_waiting 规约（单机与共享车道同口径，优先报不可自愈依赖 cycle > failed > missing，cpu_wait 取最久的，共享车道隔离单机 held，#869）；
-    "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑；窗口占满停摆判定用完整 bad）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
+    "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑；窗口占满停摆判定用完整 bad；并行清单里此类固有死依赖在真放行与推演中跳过不占 par 窗口槽位，#870）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
     "cycles": [],                                // 可选，仅在存在 dep == "cycle" 死锁成员时附带，为真实死锁任务名排序列表（#869，供 waits._lane_cycle_alerts 与 overview._cycle_wakes 同键去重）
     "holding": false, "has_hold": false,         // 正在跑暂停任务 / 未完成任务里有暂停任务
     "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知；总览里临时主机的推演车道（status.plan.lanes[]）同名字段同义，t1 只给占用条画，各处“预计全部跑完”按未知算
@@ -183,8 +183,8 @@
   `queues[]` 的 `par` 是清单声明的并行数（`# labmon: par=N`，没写为 1，#147）：并行清单在 `running[]`、等待项与 `plan.lanes[].jobs` 里同一条清单可有几项（车道仍按 `root`、`queue` 认），窗口占满、领它的台此刻还能再放行、调大 `par` 早得够多时那条车道带 `more`（`{par, n, left, hosts, from, to}`，[worker.md「调 par 提示」](worker.md#调-par-提示)，#671 PR3），状态目录的 `current` 一行一个在跑的；`sleeping` 为真表示该登记空满 2 天已转休眠，`empty_since` 为连续空置起点（epoch 秒，非空为 null）；顶层 `reg_idle` 记各空置队列的 `{since, sig, rsig, sleep}` 供 worker 重启接管恢复（#164）；
   等待项的 `miss` 为真表示缺本地文件又补不了（看板的提醒与主机页按它认，不按 `why` 的文字）；`dep` 是依赖没满足（`wait`，以及出提醒的 `failed`、`missing`、`cycle`，见 [worker.md「依赖」](worker.md#依赖)）；
   `dep_miss` 是依赖等的、哪里都找不到的任务与起算时刻 `[[项目, 任务, epoch 秒]]`（满 2 分钟才报找不到，worker 接管时从上一份状态找回，见 [worker.md「依赖」](worker.md#依赖)）；
-  顶层 `caps[]` 声明 worker 协议能力（`shq1`、`shq2`、`dom1`、`deps1`，其中 `deps1` 表示支持消费看板中转的 `hosts/<主机>/deps_board.json`，#731）；`deps_board.json` 紧凑格式为 `{v: 1, t: epoch（按目标机整分钟时钟差换算）, r?: 5 分钟保活刷新桶, jobs: {项目: {任务: {s: "d"|"f"|"p", h: 主机, t1?: 结束时刻, e?: 60s 取整预计结束, held?: 停滞原因, st?: 上游过时状态时刻}}}, lanes: [{p, h, jobs, deps?, par?, held?}]}`（纯单共享盘集群无外部主机时不落盘，超过 `DEPS_BOARD_STALE_S = 900s` 未更新时 worker 走 fail-closed 不放行跨主机依赖）；
-  `todo` 是这台还会跑的任务（每条清单一项 `{project, root, queue, jobs 在跑的在前、其余按清单顺序, deps {任务: [[项目, 任务]]}, gang {任务: [组名, 人数（没写为 null）]}（成组的行，#180）, held paused|pause|drain|null, par（并行清单才有，#147：依赖成环的判断里窗口内的行不算互相排队）}`，在跑、在等的单元各一项，root、queue 为 null；别的主机的依赖按它认）；`local[]` 的 `how` 是 `copy`（有主副本可拷）、`redo`（命令会自己重算）、`mixed` 或 null（补不了），
+  顶层 `caps[]` 声明 worker 协议能力（`shq1`、`shq2`、`dom1`、`deps1`，其中 `deps1` 表示支持消费看板中转的 `hosts/<主机>/deps_board.json`，#731）；`deps_board.json` 紧凑格式为 `{v: 1, t: epoch（按目标机整分钟时钟差换算）, r?: 5 分钟保活刷新桶, jobs: {项目: {任务: {s: "d"|"f"|"p", h: 主机, t1?: 结束时刻, e?: 60s 取整预计结束, held?: 停滞原因, st?: 上游过时状态时刻}}}, lanes: [{p, h, jobs, deps?, deps_any?, par?, held?}]}`（纯单共享盘集群无外部主机时不落盘，超过 `DEPS_BOARD_STALE_S = 900s` 未更新时 worker 走 fail-closed 不放行跨主机依赖；`deps_any` 仅在存在纯 `afterany=` 时可选透传，#870）；
+  `todo` 是这台还会跑的任务（每条清单一项 `{project, root, queue, jobs 在跑的在前、其余按清单顺序, deps {任务: [[项目, 任务]]}, deps_any? {任务: [[项目, 任务]]}（仅存在纯 afterany= 时附带，保持 deps 为 2 元组兼容旧版 worker，#870）, gang {任务: [组名, 人数（没写为 null）]}（成组的行，#180）, held paused|pause|drain|null, par（并行清单才有，#147：依赖成环的判断里窗口内的行不算互相排队；固有死依赖在真放行与推演里跳过窗口占格，#870）}`，在跑、在等的单元各一项，root、queue 为 null；别的主机的依赖按它认）；`local[]` 的 `how` 是 `copy`（有主副本可拷）、`redo`（命令会自己重算）、`mixed` 或 null（补不了），
   `external[]`（旧 `gpu_queue.sh` 正在跑的）的开始时刻同样是 `t0`（worker 读状态目录的 `current` 时就换算，`read_current`；探针 `probe.py` 读 `current` 时同样给 `t0`）；
   `done[]` 是这台 `usage.jsonl` 的尾巴（最近 60 行），起止是 `t0` / `t1`（epoch 秒，整数），`min` 已扣除 SIGSTOP 挂起时长并另记 `sus`（挂起秒数，整数；旧行没有，#149）。
   `info.press` 是主机的 CPU 与读写压力（[worker.md「CPU 与读写」](worker.md#cpu-与读写)）：`{thr 被限流的周期 %, psi {cpu, io, memory} 或 null,

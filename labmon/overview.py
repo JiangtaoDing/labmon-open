@@ -905,6 +905,8 @@ def _deps_board_payload(
         row: dict = {"p": pid, "h": ln.get("host") or "", "jobs": list(jlist)}
         if ln.get("deps"):
             row["deps"] = ln["deps"]
+        if ln.get("deps_any"):
+            row["deps_any"] = ln["deps_any"]
         if (ln.get("par") or 1) > 1:
             row["par"] = int(ln["par"])
         if ln.get("held"):

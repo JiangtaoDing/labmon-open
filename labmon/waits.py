@@ -264,7 +264,7 @@ def _job_state_core(
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
             stall = par_dead_dep_stall(ln)
@@ -695,7 +695,14 @@ def board_deps_snapshot(
                         cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
                         if cds:
                             clean_deps[dn] = cds
-                lanes_out.append({
+                raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
+                clean_any = {}
+                for dn, ds in raw_any.items():
+                    if isinstance(dn, str) and isinstance(ds, list):
+                        cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                        if cds:
+                            clean_any[dn] = cds
+                lane_row = {
                     "project": pid,
                     "host": hid,
                     "home": lw["home"],
@@ -703,7 +710,10 @@ def board_deps_snapshot(
                     "deps": clean_deps,
                     "par": par,
                     "held": held,
-                })
+                }
+                if clean_any:
+                    lane_row["deps_any"] = clean_any
+                lanes_out.append(lane_row)
             for nm in jnames:
                 k = (pid, nm)
                 cur = jobs_out.get(k)

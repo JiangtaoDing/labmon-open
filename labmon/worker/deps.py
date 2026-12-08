@@ -1,4 +1,5 @@
 """worker 任务依赖（after= / afterany=）与成组起跑（gang=）。"""
+import collections
 import json
 import os
 
@@ -89,6 +90,201 @@ def dep_names(keys, project):
     return "、".join(n if p == project else "%s/%s" % (p, n) for p, n, _ in keys)
 
 
+def _intrinsic_cycle_nodes(nodes, hard_adj, gang_adj):
+    """在不含并行窗口边的结构图（硬边=显式依赖/串行顺序，软边=成组）中，
+    用迭代版 Tarjan 强连通分量算法在 O(V + E) 线性时间内找出所有处于至少含一条硬边的有向环上的节点。"""
+    index, low, on_stack, scc_stack = {}, {}, set(), []
+    next_idx = 0
+    sccs = []
+    for start in nodes:
+        if start in index:
+            continue
+        nbrs = hard_adj.get(start, ())
+        gnbrs = gang_adj.get(start, ())
+        all_n = list(nbrs) + list(gnbrs) if gnbrs else list(nbrs)
+        index[start] = low[start] = next_idx
+        next_idx += 1
+        scc_stack.append(start)
+        on_stack.add(start)
+        call_stack = [[start, all_n, 0]]
+        while call_stack:
+            frame = call_stack[-1]
+            u, adj_list, pos = frame[0], frame[1], frame[2]
+            if pos < len(adj_list):
+                frame[2] = pos + 1
+                v = adj_list[pos]
+                if v not in index:
+                    index[v] = low[v] = next_idx
+                    next_idx += 1
+                    scc_stack.append(v)
+                    on_stack.add(v)
+                    vn = hard_adj.get(v, ())
+                    vg = gang_adj.get(v, ())
+                    call_stack.append([v, list(vn) + list(vg) if vg else list(vn), 0])
+                elif v in on_stack:
+                    if index[v] < low[u]:
+                        low[u] = index[v]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if low[u] < low[parent]:
+                        low[parent] = low[u]
+                if low[u] == index[u]:
+                    comp = []
+                    while True:
+                        w = scc_stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == u:
+                            break
+                    sccs.append(comp)
+    cyc = set()
+    for comp in sccs:
+        if len(comp) == 1:
+            u = comp[0]
+            if u in hard_adj.get(u, ()):
+                cyc.add(u)
+        else:
+            cset = set(comp)
+            if any(v in cset for u in comp for v in hard_adj.get(u, ())):
+                cyc.update(cset)
+    return cyc
+
+
+def dead_dep_closure(
+    dep_idx,
+    lanes,
+    *,
+    dep_where=None,
+    dep_miss=None,
+    now=None,
+    miss_s=None,
+    board_stale=(),
+    gang_map=None,
+    extra_deps=None,
+):
+    """固有不可自愈死依赖的唯一传递闭包判定（#870，Python 3.8 纯标准库，严格 O(V + E) 线性时间）。
+
+    真放行（Worker.dep_state / dep_block / next_jobs）、本机推演（simulate）、共享积压推演（backlog_sched）、
+    并行窗口死锁判定（par_window_blocks）与 fit --list（fit_deps）全部共用此唯一判定：
+    1. 直接不可自愈源头：
+       - failed：存在强依赖 after=d 且 dep_idx[d] == "failed"（afterany=d 在上游已失败且非陈旧时视为已满足，绝不判死）；
+       - missing：存在依赖 d 不在 dep_idx 中且已在 dep_miss 持续缺失满 miss_s（默认 DEP_MISS_S）；
+       - cycle：在不含并行窗口“窗”边的结构图（显式活跃依赖 + 串行清单 par<=1 相邻顺序 + 成组）中，
+         由迭代版 Tarjan SCC 检出的固有环节点（纯成组环不算）。
+    2. 多波次传递闭包：
+       - 凡活跃（pending）任务 u 已被判定为不可自愈死依赖，其永不启动也不会产出终态，
+         沿显式依赖反向边 BFS 传播至所有未满足等待 u 的下游，优先级 failed > missing > cycle。
+    返回 {(project, name): (kind, direct_dep, root_dep)}，其中 kind 为 "failed" | "missing" | "cycle"。"""
+    miss_lim = _C.DEP_MISS_S if miss_s is None else miss_s
+    idx = dep_idx or {}
+    stale_set = set(board_stale or ())
+    miss_map = dep_miss or {}
+    node_edges = {}
+    active = set(dep_where) if dep_where is not None else set()
+    hard_adj = {}
+
+    for item in lanes or ():
+        if len(item) >= 5:
+            proj, jobs, dmap, any_map, par = item[:5]
+        else:
+            proj, jobs, dmap, par = item[:4]
+            any_map = {}
+        dmap = dmap or {}
+        any_map = any_map or {}
+        for j, n in enumerate(jobs or ()):
+            k = (proj, n)
+            active.add(k)
+            if (par or 1) <= 1 and j > 0:
+                prev_k = (proj, jobs[j - 1])
+                hard_adj.setdefault(k, set()).add(prev_k)
+            ds = dmap.get(n)
+            if not ds:
+                continue
+            any_set = {(d[0], d[1]) for d in (any_map.get(n) or ()) if isinstance(d, (list, tuple)) and len(d) >= 2}
+            cur_edges = node_edges.setdefault(k, {})
+            for d in ds:
+                if not isinstance(d, (list, tuple)) or len(d) < 2:
+                    continue
+                dk = (d[0], d[1])
+                is_any = (dk in any_set) if len(d) < 3 else bool(d[2])
+                # 若同一上游同时出现在 after= 与 afterany=，强依赖（False）优先
+                if dk in cur_edges:
+                    cur_edges[dk] = cur_edges[dk] and is_any
+                else:
+                    cur_edges[dk] = is_any
+
+    for k, ds in (extra_deps or {}).items():
+        active.add(k)
+        cur_edges = {}
+        for p, n, anyok in ds or ():
+            dk = (p, n)
+            if dk in cur_edges:
+                cur_edges[dk] = cur_edges[dk] and bool(anyok)
+            else:
+                cur_edges[dk] = bool(anyok)
+        node_edges[k] = cur_edges
+
+    rev = {}
+    for k, emap in node_edges.items():
+        hset = hard_adj.setdefault(k, set())
+        for dk in emap:
+            if dk in active and idx.get(dk) not in ("done", "failed", "stale"):
+                hset.add(dk)
+                rev.setdefault(dk, []).append(k)
+
+    gang_adj = {}
+    if gang_map:
+        for k, mates in gang_map.items():
+            if k not in active:
+                continue
+            ms = [m for m in mates if m != k and m in active]
+            if ms:
+                gang_adj[k] = ms
+
+    cycle_nodes = _intrinsic_cycle_nodes(active, hard_adj, gang_adj)
+
+    # 直接死依赖标记（严格优先级：failed > missing > cycle）
+    prio = {"failed": 0, "missing": 1, "cycle": 2}
+    dead_map = {}
+
+    def _mark(k, kind, direct, root):
+        old = dead_map.get(k)
+        if old is None or prio[kind] < prio[old[0]]:
+            dead_map[k] = (kind, direct, root)
+            return True
+        return False
+
+    for k, emap in node_edges.items():
+        for dk, anyok in emap.items():
+            v = idx.get(dk)
+            if v == "failed" and not anyok:
+                _mark(k, "failed", dk, dk)
+            elif v is None and now is not None and dk in miss_map and now - miss_map[dk] >= miss_lim:
+                _mark(k, "missing", dk, dk)
+            elif v == "stale" or (v == "failed" and anyok and dk in stale_set):
+                continue
+
+    for k in cycle_nodes:
+        _mark(k, "cycle", k, k)
+
+    if not dead_map:
+        return {}
+
+    # 按优先级分桶反向 BFS，保证高优先级死因（failed > missing > cycle）稳定传播且严格 O(V + E)
+    for kind in ("failed", "missing", "cycle"):
+        q = collections.deque(k for k, info in dead_map.items() if info[0] == kind)
+        while q:
+            u = q.popleft()
+            root = dead_map[u][2]
+            for v in rev.get(u, ()):
+                if _mark(v, kind, u, root):
+                    q.append(v)
+
+    return dead_map
+
+
 class DepsMixin:
 
     def list_state(self, queues, reqs=()):
@@ -140,6 +336,10 @@ class DepsMixin:
                     d = dep_keys(dict(h, project=q["project"]))
                     if d:
                         ln["deps"][n] = [[p, x] for p, x, _ in d]
+                        hard_set = {(p, x) for p, x, a in d if not a}
+                        any_only = [[p, x] for p, x, a in d if a and (p, x) not in hard_set]
+                        if any_only:
+                            ln.setdefault("deps_any", {})[n] = any_only
                 if h.get("gang") and not _C.is_hold(n):
                     ln["gang"][n] = [h["gang"], h.get("gn")]
                     gl.setdefault((q["project"], n), {"key": _Q.run_key(q, n), "lane": q["key"], "gang": h["gang"], "n": h.get("gn"), "root": q["root"], "queue": q["jobs"]})
@@ -207,6 +407,7 @@ class DepsMixin:
                 and not any(ln.get("deps") for ln in (bd["lanes"] if bd["valid"] and not bd["expired"] else ()))):
             self.dep_idx, self.dead, self.dep_where, self.dep_lanes, self.dep_miss = {}, set(), {}, [], {}
             self.dep_board_ends, self.dep_board_stale, self.dep_board_lanes = {}, {}, []
+            self.dead_deps, self._dead_deps_now = {}, now
             return
         last = self.hist_last()
         loc_idx = {k: v for k, (v, _) in last.items()}
@@ -219,7 +420,7 @@ class DepsMixin:
                     continue
                 if k not in where or age < where[k][1]:                 # 几处都有的取本机的、再取状态最新的
                     where[k] = (host, age, ln.get("held"))
-        want = {(p, x) for ln in self.todo for ds in ln["deps"].values() for p, x in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
+        want = {(d[0], d[1]) for ln in self.todo for ds in ln["deps"].values() for d in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
         # 重启后恢复休眠态的队列尚未缓存 sleep_marks：当有同项目的依赖查询时按需懒读一次该休眠队列的状态目录，
         # 无论 usage.jsonl 是否已有旧记录（如历史失败后手工 .done 或反之），都以本机标记为准并与非休眠队列同口径覆盖 loc_idx（#164）
         want_p = {p for p, _ in want}
@@ -301,6 +502,41 @@ class DepsMixin:
         self.dep_board_stale = board_stale_map
         self.dep_board_lanes = board_lanes
         self.dep_miss = {k: t for k, t in self.dep_miss.items() if k in want and k not in idx}
+        for k in want:
+            if k not in idx:
+                self.dep_miss.setdefault(k, now)
+        self._slot_deps = {(r.get("project"), r["name"]): dep_keys(r) for r in reqs if r.get("kind") == "slot" and dep_keys(r)}
+        self.dead_deps = self.compute_dead_deps(now)
+        self._dead_deps_now = now
+
+    def compute_dead_deps(self, now):
+        """基于本轮 dep_state 产出的全图信息调用唯一 dead_dep_closure()，计算固有不可自愈死依赖集合（#870）。"""
+        lanes_in, grp = [], {}
+        for _, _, _, ln in self.dep_lanes:
+            lanes_in.append((ln["project"], ln["jobs"], ln.get("deps") or {}, ln.get("deps_any") or {}, ln.get("par") or 1))
+            for n, (g, _) in (ln.get("gang") or {}).items():
+                grp.setdefault((ln["project"], g), set()).add((ln["project"], n))
+        mate = {k: ks for ks in grp.values() for k in ks}
+        return dead_dep_closure(
+            self.dep_idx,
+            lanes_in,
+            dep_where=self.dep_where,
+            dep_miss=self.dep_miss,
+            now=now,
+            miss_s=_C.DEP_MISS_S,
+            board_stale=getattr(self, "dep_board_stale", None) or (),
+            gang_map=mate,
+            extra_deps=getattr(self, "_slot_deps", None),
+        )
+
+    def _dead_deps_at(self, now):
+        """获取时刻 now 下的最新固有不可自愈死依赖表：当 now 推进跨过 DEP_MISS_S 边界或 dep_miss 被外部更新时懒刷新。"""
+        dd = getattr(self, "dead_deps", None)
+        last_now = getattr(self, "_dead_deps_now", None)
+        if dd is None or (self.dep_miss and (last_now is None or now != last_now)):
+            dd = self.dead_deps = self.compute_dead_deps(now)
+            self._dead_deps_now = now
+        return dd
 
     def dep_base_ends(self):
         """依赖推演的基础预计结束表 {(项目, 任务): 时刻}（forecast 与 fit_deps 共用）：已跑完的（dep_state 认的）为 0；
@@ -374,6 +610,23 @@ class DepsMixin:
         ring = pend and self.dep_cycle(r, [k[:2] for k in pend])
         if ring:
             return "cycle", "依赖成环，谁也轮不到：%s。改清单顺序或 after= 后下一轮生效" % ring
+        if pend:
+            dd = self._dead_deps_at(now)
+            prio = {"failed": 0, "missing": 1, "cycle": 2}
+            hit = None
+            for k in pend:
+                info = dd.get(k[:2])
+                if info is not None and (hit is None or prio[info[0]] < prio[hit[0][0]]):
+                    hit = (info, k[:2])
+            if hit is not None:
+                (dkind, _dmid, droot), ddirect = hit
+                d_s = dep_names([ddirect + (False,)], r["project"])
+                r_s = dep_names([droot + (False,)], r["project"])
+                if dkind == "failed":
+                    return "failed", "等的 %s 跑不成（上游 %s 跑失败了），不会放行：修好后用 labmon queue retry 重跑 %s 即接着等；不等了就删掉这一行的 after=" % (d_s, r_s, r_s)
+                if dkind == "missing":
+                    return "missing", "等的 %s 跑不成（上游找不到 %s），不会放行：改对 after= 后下一轮生效" % (d_s, r_s)
+                return "cycle", "等的 %s 陷入依赖成环，不会放行：改清单顺序或 after= 后下一轮生效" % d_s
         why = []
         if pend:
             e = dep_end(pend, now, self.ends, self.dead)
@@ -409,12 +662,12 @@ class DepsMixin:
             for n, (g, _) in (ln.get("gang") or {}).items():
                 grp.setdefault((ln["project"], g), set()).add((ln["project"], n))
         mate = {k: ks for ks in grp.values() for k in ks}
-        win_blk = _P.par_window_blocks(lanes_in, set(self.dep_where), mate)
+        win_blk = _P.par_window_blocks(lanes_in, set(self.dep_where), mate, skip_dead=getattr(self, "dead_deps", None))
 
         def nxt(k):                               # k 在等的：写的依赖里还会跑的、串行清单里排在它前面的、并行窗口死锁里占满窗口的、与它成组的
             for i, j in pos.get(k, []):
                 ln = self.dep_lanes[i][3]
-                yield from (((p, x), "等") for p, x in (ln.get("deps") or {}).get(k[1], []) if (p, x) in self.dep_where)
+                yield from (((d[0], d[1]), "等") for d in (ln.get("deps") or {}).get(k[1], []) if (d[0], d[1]) in self.dep_where)
                 if (ln.get("par") or 1) <= 1:     # 串行清单：排在它前面的都要先跑完
                     yield from (((ln["project"], x), "排") for x in ln["jobs"][:j])
                 elif i in win_blk and k[1] in win_blk[i][1]:   # 并行清单窗口死锁：窗口内全部槽位均被依赖卡住，窗口外任务永远进不了窗口
