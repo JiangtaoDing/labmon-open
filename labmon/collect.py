@@ -1495,15 +1495,18 @@ def _lane_supports(ln: dict, hcfg: dict, snap_hosts: dict[str, dict], feature: s
 
 def _dep_stall_retry_plan(
     ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]],
-    hcfg: dict, snap_hosts: dict[str, dict], job_statuses: dict[str, set[str]],
+    hcfg: dict, snap_hosts: dict[str, dict], lanes_by_id: dict[str, dict], labels: dict[str, str],
 ) -> tuple[list[str], list[str]]:
     """为并行窗口 failed 死依赖停摆生成上游恢复方案，返回 (可执行的 queue retry 命令列表, 不支持 job_retry 的上游恢复说明列表)。
 
     规则（#869）：
-    - 按 bad 任务的 after= 硬依赖跨车道定位失败上游所在真实 (host, root, queue)，跳过 afterany= 与同项目已确认非失败的前置任务；
+    - 按 bad 任务的 after= 硬依赖收集上游，跳过 afterany=；
+    - 同项目上游统一复用 waits._job_state_core 归并项目级最终状态，仅对有效终态仍为 failed 的上游定位重跑车道（排除旧车道残余 failed 但新车道已 done/running/queued 的同名任务，及找不到的 missing 任务）；
     - 经 caps.supports(..., "job_retry") 筛选可重跑上游，绝不为推模式临时实例生成不可执行的 labmon queue retry；
     - 同一可重跑上游车道内的全部已定位失败上游完整展开为多个 --job（绝不截断），已知唯一 root 时带 --root 消歧；
-    - 跨项目或存在同名多车道歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务。"""
+    - 跨项目或存在同名多车道同时失败歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务。"""
+    from . import waits as WT                    # waits 经 overview 在上层 import 本模块，这里延迟 import
+
     pid = cfg["id"]
     bad_names = set((ln.get("bad") or {}).keys())
     deps: list[tuple[str, str]] = []
@@ -1525,10 +1528,12 @@ def _dep_stall_retry_plan(
     unresolved: list[tuple[str, str]] = []
     for dp, dn in deps:
         if dp == pid:
-            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host")]
-            if not up_lns and job_statuses.get(dn):
-                # 同项目快照里明确存在且非 failed（如已完成或仍在排队/运行），不是导致 failed 停摆的上游
+            core = WT._job_state_core(snap, dn, [], lanes=lanes_by_id, labels=labels)
+            if core["st"] != "failed":
+                # 经唯一实现归并后有效终态已非 failed（done/running/queued/blocked 或快照中不存在的 missing），
+                # 绝不选中旧车道残留 failed 误导重跑，也不为 missing 任务生成不可执行的 queue retry
                 continue
+            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host")]
             retry_lns = []
             no_retry_lns = []
             for x in up_lns:
@@ -1587,15 +1592,12 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
     """所有车道汇总完毕后统一生成 dep: 告警（#869）：可跨车道定位上游失败任务所在真实清单，生成准确的处置指引。"""
     alerts, hcfg = snap["alerts"], work["hcfg"]
     snap_hosts = {str(h["id"]): h for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id")}
+    labels = {hid: h.get("label") or hid for hid, h in snap_hosts.items()}
     lanes_by_id = {ln["id"]: ln for ln in snap["lanes"] if ln.get("id") is not None}
     failed_lanes: dict[str, list[dict]] = {}
-    job_statuses: dict[str, set[str]] = {}
     for j in snap["jobs"]:
-        jid = j.get("id")
-        if jid:
-            job_statuses.setdefault(jid, set()).add(str(j.get("status") or ""))
-        if j.get("status") == "failed" and j.get("lane") in lanes_by_id:
-            failed_lanes.setdefault(jid, []).append(lanes_by_id[j["lane"]])
+        if j.get("status") == "failed" and not j.get("from_usage") and j.get("lane") in lanes_by_id:
+            failed_lanes.setdefault(j["id"], []).append(lanes_by_id[j["lane"]])
     for ln in snap["lanes"]:
         if ln.get("missing") or ln.get("dep") not in DEAD_DEPS:
             continue
@@ -1612,7 +1614,7 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             rm_base = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg}"
             rm_cmd = f"{rm_base} --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
             if stall["dep"] == "failed":
-                retry_cmds, non_retry_hints = _dep_stall_retry_plan(ln, cfg, snap, failed_lanes, hcfg, snap_hosts, job_statuses)
+                retry_cmds, non_retry_hints = _dep_stall_retry_plan(ln, cfg, snap, failed_lanes, hcfg, snap_hosts, lanes_by_id, labels)
                 if retry_cmds and non_retry_hints:
                     fix = f"请按需执行 {'、'.join(retry_cmds)}，且{'；'.join(non_retry_hints)}；或按需执行 {rm_cmd} / 修改清单中的 after="
                 elif non_retry_hints:
