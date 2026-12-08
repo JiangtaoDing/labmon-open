@@ -443,6 +443,13 @@ def path_under(path, base):
     return p.startswith(prefix)
 
 
+def on_shared_disk(root, shared, data_root):
+    """清单（目录 root、登记的共享来源 shared）是不是同盘几台读到的同一份物理文件（唯一实现，#870：worker._dedup_dep_lanes 与 waits.board_deps_snapshot
+    跨机去重同一清单的多份 todo 只认它）：算力池/域共享清单（shared 有值）一定是；其余要在共享盘工作根 data_root 之下——
+    同共享盘 HOME 的几台各自登记的容器本地盘私有清单路径相同也各是各的；data_root 为空（独立主机）的都不算。"""
+    return bool(shared) or bool(data_root and root and path_under(root, data_root))
+
+
 def list_path(root, jobs):
     """认清单：目录 + 清单路径按跨平台规则规整后拼起来（兼容 POSIX 与 Windows 盘符/反斜杠路径）。"""
     r = norm_path(root)

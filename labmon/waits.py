@@ -25,7 +25,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
-from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key, list_path, path_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -685,8 +685,10 @@ def board_deps_snapshot(
                 }
 
     # 5. 叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑）
-    lanes_out: list[dict] = []
-    seen_lane_keys: set[tuple] = set()
+    # 同盘共享物理清单（同共享盘 HOME 且 pure.on_shared_disk：共享清单或在该盘工作根下）的几份副本先归组（lanes_out 里先放组键占位），
+    # 循环后按新鲜度裁决唯一拓扑（同 worker.deps._dedup_dep_lanes）；容器本地盘私有清单与独立主机的各台各列，互不合并（#870）
+    lanes_out: list = []
+    lane_groups: dict[tuple, list[tuple[list[str], dict | None]]] = {}
     # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属及同盘共享清单唯一拓扑（#870）
     for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], 0 if item[1].get("deps_typed") else 1, item[0])):
         st_t = lw["st_t"]
@@ -703,11 +705,12 @@ def board_deps_snapshot(
             raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
             par = ln.get("par") if isinstance(ln.get("par"), int) and not isinstance(ln.get("par"), bool) and ln.get("par") > 1 else 1
             lroot, lqueue = ln.get("root"), ln.get("queue")
-            lkey = (lw["home"], pid, path_key(list_path(str(lroot), str(lqueue)))) if (lroot and lqueue) else None
-            dup_lane = lkey is not None and lkey in seen_lane_keys
-            if lkey is not None:
-                seen_lane_keys.add(lkey)
-            if not dup_lane and (raw_deps or len(jnames) > 1 or ln.get("gang")):
+            home = lw["home"]
+            lkey = None
+            if lroot and lqueue and home[0] == "shared" and on_shared_disk(str(lroot), ln.get("shared"), str(home[1]).rsplit("/", 1)[0]):
+                lkey = (home, pid, path_key(list_path(str(lroot), str(lqueue))))
+            lane_row = None
+            if raw_deps or len(jnames) > 1 or ln.get("gang"):
                 clean_deps = {}
                 for dn, ds in raw_deps.items():
                     if isinstance(dn, str) and isinstance(ds, list):
@@ -734,7 +737,14 @@ def board_deps_snapshot(
                     lane_row["deps_any"] = clean_any
                 if lw.get("deps_typed") or ("deps_any" in ln):
                     lane_row["deps_typed"] = True
-                lanes_out.append(lane_row)
+            if lkey is None:
+                if lane_row is not None:
+                    lanes_out.append(lane_row)
+            else:
+                if lkey not in lane_groups:
+                    lane_groups[lkey] = []
+                    lanes_out.append(lkey)
+                lane_groups[lkey].append((jnames, lane_row))
             for nm in jnames:
                 k = (pid, nm)
                 cur = jobs_out.get(k)
@@ -763,7 +773,29 @@ def board_deps_snapshot(
                     "from_snap": True,
                 }
 
-    return {"t": t, "jobs": jobs_out, "lanes": lanes_out}
+    # 同一共享清单取最新鲜的、产出拓扑的那份（只列在跑无依赖单行的副本不占位吞掉别的副本的未认领行与依赖边）；
+    # 比它更新鲜的副本也列着的行以更新鲜的为准（那份没写依赖：清单改过或已开跑），去掉这份里的旧依赖
+    lanes_res: list[dict] = []
+    for item in lanes_out:
+        if isinstance(item, dict):
+            lanes_res.append(item)
+            continue
+        copies = lane_groups[item]
+        pick = next((i for i, c in enumerate(copies) if c[1] is not None), None)
+        if pick is None:
+            continue
+        row = copies[pick][1]
+        fresher = {n for jn, _ in copies[:pick] for n in jn}
+        if fresher:
+            row = dict(row, deps={n: ds for n, ds in row["deps"].items() if n not in fresher})
+            if "deps_any" in row:
+                da = {n: ds for n, ds in row["deps_any"].items() if n not in fresher}
+                if da:
+                    row["deps_any"] = da
+                else:
+                    row.pop("deps_any")
+        lanes_res.append(row)
+    return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
 
 def _k(k: tuple[str, str]) -> str:

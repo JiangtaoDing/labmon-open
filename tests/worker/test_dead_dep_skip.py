@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -1032,6 +1034,266 @@ class DeadDepParallelWindowTest(UnitBase):
             self.assertNotIn(("pa", "off_ghost"), w1.dep_miss)
             self.assertNotIn(("pa", "off_mid"), w1.dead_deps)
             self.assertNotIn("free_off", launched1)
+
+
+class DeadDepPreReviewRegressionTest(UnitBase):
+    """#870 第 3 轮预审 5 项阻塞缺陷回归：远端多跳缺失只认同伴上报、死依赖不被单机暂缓遮蔽、
+    同路径容器本地私有清单不跨机合并、共享清单未产出拓扑的副本不吞掉别的副本、跨盘车道引用的本机休眠项目懒读。"""
+
+    def tearDown(self):
+        for w in self.hosts.made:
+            w.running.clear()
+        super().tearDown()
+
+    def _board(self, glob_snap, now, homes):
+        """走真实 waits.board_deps_snapshot（项目快照为空、SQLite 用量为空）。"""
+        bstate = Path(self.hosts.d, "bstate_%d" % len(list(Path(self.hosts.d).glob("bstate_*"))))
+        (bstate / "pa").mkdir(parents=True, exist_ok=True)
+        (bstate / "pa" / "snapshot.json").write_text(json.dumps({"generated": now, "hosts": [], "lanes": [], "jobs": []}), encoding="utf-8")
+        with mock.patch("labmon.waits.PJ.registered", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.project_ids", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.out_dir", lambda pid: bstate / pid), \
+             mock.patch("labmon.waits.DB.query_usage", lambda **kw: []):
+            return W.board_deps_snapshot(glob_snap, t=now, ephemeral_recs=[], host_homes=homes)
+
+    def test_remote_done_or_failed_upstream_never_misjudged_missing(self):
+        # P1-1：m2 上 f0 已手工 .done（无用量记录）、r_mid(after=f0) 被截止暂缓健康等卡；f1 已 .failed、r_any(afterany=f1) 同样健康等着。
+        # m2 的 todo 照样列着 r_mid -> f0、r_any -> f1 的边，m1 读不到 m2 清单的标记：m1 只经远端多跳到达 f0/f1，不得自行起算缺失，
+        # 超过 DEP_MISS_S 后 m1 上 d1/d2(after=r_mid)、g1/g2(after=r_any) 仍正常等待占格，绝不误杀，free1/free2 不越过窗口
+        t0 = time.time() - 500
+        w1, w2 = self.w, self.hosts.worker("m2")
+        q_m2a, q_m2b, q_dn, q_dn2 = self.hosts.queues({
+            "m2a": ["f0|true   # gpus=0", "r_mid|true   # gpus=0 est_min=600 after=f0"],
+            "m2b": ["f1|true   # gpus=0", "r_any|true   # gpus=0 est_min=600 afterany=f1"],
+            "dn": ["# labmon: par=2", "d1|true   # gpus=0 after=r_mid", "d2|true   # gpus=0 after=r_mid", "free1|true   # gpus=0"],
+            "dn2": ["# labmon: par=2", "g1|true   # gpus=0 after=r_any", "g2|true   # gpus=0 after=r_any", "free2|true   # gpus=0"],
+        }, "pa")
+        for qx in (q_m2a, q_m2b, q_dn, q_dn2):
+            os.makedirs(qx["state"], exist_ok=True)
+        Path(q_m2a["state"], "f0.done").write_text("", encoding="utf-8")
+        Path(q_m2b["state"], "f1.failed").write_text("", encoding="utf-8")
+        Path(w2.p.overrides).write_text(json.dumps([{
+            "id": "dl2", "kind": "deadline", "at": t0 + 1800, "until": t0 + 3600, "t": int(t0), "why": "临时截止",
+        }]), encoding="utf-8")
+        launched1, launched2 = [], []
+        cur_t = [t0]
+        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
+             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+             mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
+             mock.patch.object(w1, "alive_job", lambda j: True), \
+             mock.patch.object(w2, "alive_job", lambda j: True):
+            for step in (0, 30, self.hosts.m.DEP_MISS_S + 60, 3 * self.hosts.m.DEP_MISS_S):
+                cur_t[0] = t0 + step
+                for w, qs in ((w2, [q_m2a, q_m2b]), (w1, [q_dn, q_dn2])):
+                    w.peer_t = -1e9
+                    w.tick(qs, step == 0)
+                # m2 上 r_mid/r_any 健康等着（截止暂缓），todo 里仍列着指向 f0/f1 的边
+                self.assertEqual(launched2, [])
+                m2_deps = {n: ds for ln in w2.todo for n, ds in ln["deps"].items()}
+                self.assertEqual(m2_deps.get("r_mid"), [["pa", "f0"]])
+                self.assertEqual(m2_deps.get("r_any"), [["pa", "f1"]])
+                self.assertNotIn(("pa", "f0"), w1.dep_miss)
+                self.assertNotIn(("pa", "f1"), w1.dep_miss)
+                for nm in ("r_mid", "r_any", "d1", "d2", "g1", "g2"):
+                    self.assertNotIn(("pa", nm), w1.dead_deps, nm)
+                self.assertEqual(launched1, [])
+            st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st1["waiting"]}
+            for nm in ("d1", "d2", "g1", "g2"):
+                self.assertEqual(wmap[nm]["dep"], "wait", nm)
+
+    def test_far_missing_published_only_by_direct_consumer(self):
+        # P1-1 防回声：m1 经 m2 上报计时的远端多跳缺失 typo 参与 m1 判定，但不写进 m1 自己的 status.dep_miss；m2 改对后两边一起清掉
+        t0 = time.time() - 500
+        w1, w2 = self.w, self.hosts.worker("m2")
+        q_m2, q_dn = self.hosts.queues({
+            "m2": ["mid|true   # gpus=0 after=typo"],
+            "dn": ["# labmon: par=2", "d1|true   # gpus=0 after=mid", "d2|true   # gpus=0 after=mid", "free1|true   # gpus=0"],
+        }, "pa")
+        for qx in (q_m2, q_dn):
+            os.makedirs(qx["state"], exist_ok=True)
+        launched1, launched2 = [], []
+        cur_t = [t0]
+        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
+             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+             mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
+             mock.patch.object(w1, "alive_job", lambda j: True), \
+             mock.patch.object(w2, "alive_job", lambda j: True):
+            for step in (0, self.hosts.m.DEP_MISS_S + 30):
+                cur_t[0] = t0 + step
+                for w, qs in ((w2, [q_m2]), (w1, [q_dn])):
+                    w.peer_t = -1e9
+                    w.tick(qs, step == 0)
+            self.assertEqual(w1.dead_deps.get(("pa", "d1")), ("missing", ("pa", "mid"), ("pa", "typo")))
+            self.assertIn("free1", launched1)
+            self.assertIn(("pa", "typo"), w1.dep_miss)
+            st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+            self.assertNotIn(["pa", "typo"], [x[:2] for x in st1["dep_miss"]])
+            st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
+            self.assertIn(["pa", "typo"], [x[:2] for x in st2["dep_miss"]])
+            # m2 改对 after=（typo 不再被等）：下一轮两边都不再计时，m1 不靠自己旧值续命
+            Path(q_m2["root"], "jobs", "q.txt").write_text("mid|true   # gpus=0 est_min=600\n", encoding="utf-8")
+            cur_t[0] += 10
+            for w, qs in ((w2, [q_m2]), (w1, [q_dn])):
+                w.peer_t = -1e9
+                w.tick(qs, False)
+            self.assertNotIn(("pa", "typo"), w2.dep_miss)
+            self.assertNotIn(("pa", "typo"), w1.dep_miss)
+
+    def test_dead_dep_not_masked_by_deadline_real_pipeline(self):
+        # P1-2：真实 Worker.tick -> probe.worker_view -> collect.parse_gpu_queue -> waits.job_state 对照：
+        # 1) par=2 清单全是死依赖，其中 b3(est_min=120) 撞上 30 分钟截止：b3 仍按 failed 进 bad，车道 0/2 停摆，b3 判 blocked；
+        # 2) par=2 清单 c1/c2 死依赖 + 健康 h1(est_min=120) 撞截止：h1 保持 dep=None、held=deadline，车道 active_wait 不判停摆，
+        #    h1 为 queued，车道主项取死依赖、不带单机 held 文案
+        now = time.time()
+        rows_dead = ["# labmon: par=2", "b1|true   # gpus=0 est_min=5 after=prep_fail", "b2|true   # gpus=0 est_min=5 after=prep_fail",
+                     "b3|true   # gpus=0 est_min=120 after=prep_fail"]
+        rows_mix = ["# labmon: par=2", "c1|true   # gpus=0 est_min=5 after=prep_fail", "c2|true   # gpus=0 est_min=120 after=prep_fail",
+                    "h1|true   # gpus=0 est_min=120"]
+        qs = self.hosts.queues({"up": ["prep_fail|true   # gpus=0"], "alldead": rows_dead, "mix": rows_mix}, "pa")
+        for qx in qs:
+            os.makedirs(qx["state"], exist_ok=True)
+        Path(qs[0]["state"], "prep_fail.failed").write_text("", encoding="utf-8")
+        Path(self.w.p.overrides).write_text(json.dumps([{
+            "id": "dl1", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时截止",
+        }]), encoding="utf-8")
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs, True)
+        self.assertEqual(launched, [])
+        st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+        wmap = {w["name"]: w for w in st["waiting"]}
+        for nm in ("b1", "b2", "b3", "c1", "c2"):
+            self.assertEqual(wmap[nm]["dep"], "failed", nm)
+            self.assertIsNone(wmap[nm]["held"], nm)
+        self.assertIn("prep_fail", wmap["b3"]["why"])
+        self.assertIsNone(wmap["h1"]["dep"])
+        self.assertEqual(wmap["h1"]["held"], "deadline")
+        wv = P.worker_view(self.w.p.status, 180)
+
+        def lane(q, rows, lid):
+            k = os.path.normcase(os.path.normpath(os.path.join(q["root"], q["jobs"])))
+            raw = {"jobs": [{"name": r.split("|")[0], "cmd": r.split("|", 1)[1]} for r in rows if "|" in r],
+                   "marks": [], "current": [], "worker": wv[k]}
+            ln, jobs = CL.parse_gpu_queue(raw, now)
+            ln["id"], ln["host"], ln["label"] = lid, "t", lid
+            for j in jobs:
+                j["lane"] = lid
+            return wv[k], ln, jobs
+
+        v_dead, ln_dead, jobs_dead = lane(qs[1], rows_dead, "l_dead")
+        self.assertEqual(set(v_dead["bad"]), {"b1", "b2", "b3"})
+        self.assertFalse(v_dead.get("active_wait"))
+        self.assertTrue(P.par_dead_dep_stall(ln_dead))
+        snap_dead = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_dead], "jobs": jobs_dead}
+        for nm in ("b1", "b2", "b3"):
+            self.assertEqual(W.job_state(snap_dead, nm, [])["st"], "blocked", nm)
+
+        v_mix, ln_mix, jobs_mix = lane(qs[2], rows_mix, "l_mix")
+        self.assertEqual(set(v_mix["bad"]), {"c1", "c2"})
+        self.assertTrue(v_mix.get("active_wait"))
+        self.assertIsNone(v_mix["held"])
+        self.assertEqual(v_mix["dep"], "failed")
+        self.assertIsNone(P.par_dead_dep_stall(ln_mix))
+        snap_mix = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_mix], "jobs": jobs_mix}
+        self.assertEqual(W.job_state(snap_mix, "h1", [])["st"], "queued")
+        self.assertEqual(W.job_state(snap_mix, "c2", [])["st"], "blocked")
+
+    def test_same_path_container_local_lists_not_merged(self):
+        # P1-3：同共享盘 HOME 的 m1、m2 各自登记同路径的容器本地私有清单（不在共享盘工作根下、也不是共享清单）：
+        # worker 侧 m2 那份的 k2 -> fail2 边不被本机同路径清单去重吞掉，本机 dd1/dd2(after=k2) 照样判死跳过、free 开跑；
+        # 看板侧两台同路径本地清单各列一份，共享盘工作根下的同路径清单仍只留一份
+        now = time.time()
+        loc = Path(tempfile.mkdtemp(prefix="lm_local_"))
+        self.addCleanup(shutil.rmtree, loc, True)
+        root = loc / "proj_local"
+        (root / "jobs").mkdir(parents=True)
+        (root / "jobs" / "q.txt").write_text("# labmon: par=2\ndd1|true   # gpus=0 after=k2\ndd2|true   # gpus=0 after=k2\nfree|true   # gpus=0\n",
+                                            encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "loc", "root": str(root), "jobs": "jobs/q.txt", "project": "pa"})
+        os.makedirs(q_loc["state"], exist_ok=True)
+        self.assertFalse(self.m.on_shared_disk(str(root), None, self.w.shared_root()))
+        self.hosts.usage("m2", [{"project": "pa", "name": "fail2", "rc": "1", "t0": now - 100, "t1": now - 50}])
+        m2_lane = {"project": "pa", "root": str(root), "queue": "jobs/q.txt", "jobs": ["k2"], "deps": {"k2": [["pa", "fail2"]]},
+                   "gang": {}, "held": None}
+        self.hosts.status("m2", todo=[m2_lane], caps=list(self.m.CAPS))
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick([q_loc], True)
+        self.assertEqual(self.w.dead_deps.get(("pa", "dd1")), ("failed", ("pa", "k2"), ("pa", "fail2")))
+        self.assertEqual(launched, ["free"])
+
+        st_m1 = {"t": now, "caps": list(self.m.CAPS), "plan": {"t": now, "lanes": []},
+                 "todo": [{"project": "pa", "root": "/workspace/proj_local", "queue": "jobs/q.txt", "jobs": ["a1", "a2"],
+                           "deps": {"a2": [["pa", "a1"]]}, "gang": {}, "held": None},
+                          {"project": "pa", "root": "/srv/data1/proj", "queue": "jobs/q.txt", "jobs": ["s1", "s2"],
+                           "deps": {"s2": [["pa", "s1"]]}, "gang": {}, "held": None}]}
+        st_m2 = {"t": now - 5, "caps": list(self.m.CAPS), "plan": {"t": now, "lanes": []},
+                 "todo": [{"project": "pa", "root": "/workspace/proj_local", "queue": "jobs/q.txt", "jobs": ["b1", "b2"],
+                           "deps": {"b2": [["pa", "b1"]]}, "gang": {}, "held": None},
+                          {"project": "pa", "root": "/srv/data1/proj", "queue": "jobs/q.txt", "jobs": ["s1", "s2"],
+                           "deps": {"s2": [["pa", "s1"]]}, "gang": {}, "held": None}]}
+        home = ("shared", "/srv/data1/labmon")
+        snap = {"t": now, "hosts": [{"id": "m1", "online": True, "worker_up": True, "status": st_m1},
+                                    {"id": "m2", "online": True, "worker_up": True, "status": st_m2}]}
+        bds = self._board(snap, now, {"m1": home, "m2": home})
+        loc_lanes = sorted((ln["host"], ln["jobs"], ln["deps"]) for ln in bds["lanes"] if ln["jobs"][0] in ("a1", "b1"))
+        self.assertEqual(loc_lanes, [("m1", ["a1", "a2"], {"a2": [["pa", "a1"]]}), ("m2", ["b1", "b2"], {"b2": [["pa", "b1"]]})])
+        self.assertEqual([ln["host"] for ln in bds["lanes"] if ln["jobs"][0] == "s1"], ["m1"])
+
+    def test_shared_list_copy_without_topology_does_not_swallow(self):
+        # P1-4：同一共享清单，更新鲜的 m1 只列着在跑的无依赖单行 j1（不产出拓扑），较旧的 m2 列着它认领的 y1、y2(after=y1)：
+        # 看板取 m2 那份拓扑，不被 m1 占位吞掉；更新鲜副本也列着的行（清单改过、已无依赖）以更新鲜的为准去掉旧依赖
+        now = time.time()
+        sh = {"project": "pa", "root": "/srv/data1/proj", "queue": "jobs/q.txt", "shared": "demo", "gang": {}, "held": None}
+        st_m1 = {"t": now, "caps": list(self.m.CAPS), "plan": {"t": now, "lanes": []}, "todo": [dict(sh, jobs=["j1"], deps={})]}
+        st_m2 = {"t": now - 5, "caps": list(self.m.CAPS), "plan": {"t": now, "lanes": []},
+                 "todo": [dict(sh, jobs=["y1", "y2"], deps={"y2": [["pa", "y1"]]})]}
+        home = ("shared", "/srv/data1/labmon")
+        snap = {"t": now, "hosts": [{"id": "m1", "online": True, "worker_up": True, "status": st_m1},
+                                    {"id": "m2", "online": True, "worker_up": True, "status": st_m2}]}
+        bds = self._board(snap, now, {"m1": home, "m2": home})
+        self.assertEqual([(ln["host"], ln["jobs"], ln["deps"]) for ln in bds["lanes"]], [("m2", ["y1", "y2"], {"y2": [["pa", "y1"]]})])
+        # 更新鲜的 m1 也列着 y2（清单把 y2 的 after= 删了）：m2 旧副本里 y2 的依赖去掉
+        st_m1["todo"] = [dict(sh, jobs=["y2"], deps={})]
+        bds = self._board(snap, now, {"m1": home, "m2": home})
+        self.assertEqual([(ln["host"], ln["deps"]) for ln in bds["lanes"]], [("m2", {})])
+
+    def test_cross_disk_lane_lazy_reads_local_sleeping_and_never_times_far_missing(self):
+        # P2-5 + P1-1 跨盘：跨盘主机 far 的 X(after=ps/s1)、Y(after=f9)：s1 在本机已休眠清单里手工 .done（无用量记录），
+        # f9 在 far 自己清单里手工标完（看板与本机都看不到）。本机 d1/d2(after=X)、e1/e2(after=Y)：
+        # 跨盘展开须先于休眠懒读，s1 读成 done；f9 只经跨盘车道到达，本机不计时，超过 DEP_MISS_S 也不误杀 Y 与 e1/e2
+        now = time.time()
+        q_sl, q_dn = self.hosts.queues({
+            "sl": ["s1|true   # gpus=0"],
+            "dn": ["# labmon: par=2", "d1|true   # gpus=0 after=X", "d2|true   # gpus=0 after=X",
+                   "e1|true   # gpus=0 after=Y", "e2|true   # gpus=0 after=Y", "free|true   # gpus=0"],
+        }, "pa")
+        q_sl = self.m.load_queue({"_slug": "sl", "root": q_sl["root"], "jobs": "jobs/q.txt", "project": "ps"})
+        os.makedirs(q_sl["state"], exist_ok=True)
+        os.makedirs(q_dn["state"], exist_ok=True)
+        Path(q_sl["state"], "s1.done").write_text("", encoding="utf-8")
+        q_sleep = dict(q_sl, sleeping=True, _reg={"_slug": "sl", "root": q_sl["root"], "jobs": "jobs/q.txt", "project": "ps"})
+        far_todo = [{"project": "pa", "root": "/far/proj", "queue": "q.txt", "jobs": ["X", "Y"],
+                     "deps": {"X": [["ps", "s1"]], "Y": [["pa", "f9"]]}, "gang": {}, "held": None, "par": 2}]
+        snap = {"hosts": [{"id": "far", "online": True, "worker_up": True,
+                           "status": {"t": now, "caps": list(self.m.CAPS), "todo": far_todo, "plan": {"t": now, "lanes": []}}}]}
+        bds = self._board(snap, now, {"far": ("local", "far")})
+        host_t = {"id": "t", "standalone": True, "data_root": "/t/work", "worker_home": "/t/home"}
+        with mock.patch("labmon.overview._host_allowed_projects", lambda h: None):
+            payload = O._deps_board_payload(host_t, bds, [{"id": "pa", "lanes": []}], now, snap)
+        Path(self.w.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
+        self.w.sleep_marks = {}
+        self.w.queue_durs([q_dn])
+        for dt in (0, self.m.DEP_MISS_S + 60):
+            self.w.dep_state([q_dn, q_sleep], now + dt)
+            self.assertIn(q_sleep["key"], self.w.sleep_marks)
+            self.assertEqual(self.w.dep_idx.get(("ps", "s1")), "done")
+            self.assertNotIn(("pa", "f9"), self.w.dep_miss)
+            for nm in ("X", "Y", "d1", "e1"):
+                self.assertNotIn(("pa", nm), self.w.dead_deps, nm)
 
 
 class DeadDepScalePerfTest(UnitBase):
