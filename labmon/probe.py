@@ -543,6 +543,8 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     best_bad_key = None
     best_norm = None
     best_norm_key = None
+    norm_names = set()
+    has_anon_norm = False
     for idx, w in enumerate(pool):
         cw = w.get("cpu_wait")
         if cw:
@@ -572,6 +574,10 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
                 best_bad = w
                 best_bad_key = bkey
         else:
+            if name is None:
+                has_anon_norm = True
+            else:
+                norm_names.add(name)
             if shared:
                 nkey = (0 if dep is None else 1, str(name or ""), str(why or ""))
                 if best_norm_key is None or nkey < best_norm_key:
@@ -594,7 +600,9 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     out["cycles"] = sorted(cycles)
     out["bad_deps"] = {k: DEAD_DEPS[rk] for k, rk in bad_rank.items()}
     out["win_deadlock"] = win_dl
-    out["active_wait"] = best_norm is not None
+    # 仅当存在不属于 bad 集合的非死依赖等待项时才视为活跃等待：
+    # 避免共享车道多成员机对同一死依赖任务（如一台报 failed、另一台仍在宽限期报 wait）的视角差被误判为“有健康任务滑入窗口”（#869、#870）
+    out["active_wait"] = has_anon_norm or any(n not in bad for n in norm_names)
     return out
 
 

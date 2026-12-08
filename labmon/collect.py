@@ -325,6 +325,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
     if wk.get("cycles"):
         lane["cycles"] = wk["cycles"]
+    if wk.get("active_wait") and wk.get("dep") in DEAD_DEPS:
+        lane["active_wait"] = True
     return lane, jobs
 
 
@@ -1382,6 +1384,14 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             lane["cycles"] = sv["cycles"]
         else:
             lane.pop("cycles", None)
+        if not paused and sv.get("win_deadlock"):
+            lane["win_deadlock"] = True
+        else:
+            lane.pop("win_deadlock", None)
+        if not paused and sv.get("active_wait") and sv.get("dep") in DEAD_DEPS:
+            lane["active_wait"] = True
+        else:
+            lane.pop("active_wait", None)
         if not paused and sv.get("bad_deps"):
             work.setdefault("bad_deps", {})[q["id"]] = sv["bad_deps"]
         nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
@@ -1865,7 +1875,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
     )
     wait_items: list[dict] = []
-    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {}, "cpu_wait": None, "stuck": None, "par": None, "up": False,
+    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
+           "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
@@ -1890,7 +1901,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)
     agg = aggregate_lane_waiting(wait_items, shared=True)
-    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"], bad_deps=agg["bad_deps"], cpu_wait=agg["cpu"])
+    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],
+               bad_deps=agg["bad_deps"], win_deadlock=agg["win_deadlock"], active_wait=agg["active_wait"], cpu_wait=agg["cpu"])
     return out
 
 

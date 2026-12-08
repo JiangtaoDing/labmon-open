@@ -121,10 +121,29 @@ class AggregateAndStallUnitTest(unittest.TestCase):
         self.assertIsNone(agg1["held"])
         self.assertIsNone(agg1["held_t"])
 
-        # cycle 严重度高于 failed
-        items_cyc = items + [{"name": "j_cyc", "why": "依赖成环", "dep": "cycle"}]
+        # cycle 严重度高于 failed；#334 窗口死锁优先于局部固有环
+        items_cyc = items + [
+            {"name": "j_cyc", "why": "依赖成环", "dep": "cycle"},
+            {"name": "j_wl", "why": "依赖成环：窗口内任务均在等窗口外靠后的任务", "dep": "cycle", "win_deadlock": True},
+        ]
         agg_c = P.aggregate_lane_waiting(items_cyc, shared=True)
-        self.assertEqual((agg_c["dep"], agg_c["head"]), ("cycle", "j_cyc"))
+        self.assertEqual((agg_c["dep"], agg_c["head"], agg_c["win_deadlock"], agg_c["active_wait"]), ("cycle", "j_wl", True, True))
+
+        # 多主机视角差：m1 报 b1/b2 failed，m2 对同一 b1/b2 仍在宽限期报 wait -> 不算健康任务活跃等待（active_wait=False）
+        agg_same = P.aggregate_lane_waiting([
+            {"name": "b1", "why": "等的 p0 跑失败了", "dep": "failed"},
+            {"name": "b2", "why": "等的 p0 跑失败了", "dep": "failed"},
+            {"name": "b1", "why": "还没见到 p0", "dep": "wait"},
+            {"name": "b2", "why": "还没见到 p0", "dep": "wait"},
+        ], shared=True)
+        self.assertFalse(agg_same["active_wait"])
+
+        # 若有不属于 bad 的健康任务滑入窗口等待 -> active_wait=True
+        agg_other = P.aggregate_lane_waiting([
+            {"name": "b1", "why": "等的 p0 跑失败了", "dep": "failed"},
+            {"name": "free1", "why": "等 slow_up", "dep": "wait"},
+        ], shared=True)
+        self.assertTrue(agg_other["active_wait"])
 
         # 无 bad 时优先正常排队等待项（dep is None），再回退 dep == "wait"
         agg_n = P.aggregate_lane_waiting([
@@ -162,6 +181,15 @@ class AggregateAndStallUnitTest(unittest.TestCase):
         self.assertIsNone(P.par_dead_dep_stall({"par": 2, "dep": "wait", "bad": {"a": "x", "b": "x"}, "running_n": 0, "unfinished": 3}))
         self.assertIsNone(P.par_dead_dep_stall({"par": 2, "dep": "failed", "bad": {"a": "x", "b": "x"}, "running_n": 1, "unfinished": 4}))
         self.assertIsNone(P.par_dead_dep_stall({"par": 2, "dep": "failed", "bad": {"a": "x"}, "running_n": 0, "unfinished": 4}))
+
+        # 跳过死依赖后有健康任务在活跃窗口等待（active_wait=True 且非 #334 窗口死锁）不判停摆
+        self.assertIsNone(P.par_dead_dep_stall({"par": 2, "dep": "failed", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True}))
+        self.assertIsNone(P.par_dead_dep_stall({"par": 2, "dep": "cycle", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True}))
+        # 若显式触发 #334 窗口死锁，仍命中停摆
+        self.assertEqual(
+            P.par_dead_dep_stall({"par": 2, "dep": "cycle", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 3, "active_wait": True, "win_deadlock": True}),
+            {"dep": "cycle", "par": 2, "bad_n": 2, "behind": 1, "running_n": 0},
+        )
 
         # 命中并正确计算 behind
         st = P.par_dead_dep_stall({"par": 2, "dep": "failed", "bad": {"a": "x", "b": "y"}, "running_n": 0, "unfinished": 5})
@@ -289,12 +317,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         now = time.time()
         _make_shared_queue_dir(
             self.root,
-            ["# par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"],
+            ["# par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=tail1", "tail1|echo 3"],
         )
         wst = {
             "m1": _member_entry("m1", self.root, "jobs/q.txt", [
-                {"root": str(self.root), "queue": "jobs/q.txt", "name": "c1", "dep": "cycle", "why": "依赖成环：c1 -> c2 -> c1"},
-                {"root": str(self.root), "queue": "jobs/q.txt", "name": "c2", "dep": "cycle", "why": "依赖成环：c2 -> c1 -> c2"},
+                {"root": str(self.root), "queue": "jobs/q.txt", "name": "c1", "dep": "cycle", "win_deadlock": True,
+                 "why": "依赖成环：窗口内任务均在等窗口外靠后的任务（c1 等 c2，c2 等 tail1）"},
+                {"root": str(self.root), "queue": "jobs/q.txt", "name": "c2", "dep": "cycle", "win_deadlock": True,
+                 "why": "依赖成环：窗口内任务均在等窗口外靠后的任务（c2 等 tail1）"},
             ], par=2, t=now),
         }
         snap = _build_shared_snap(self.root, wst, out_dir=self.out, t=now, par=2)
@@ -523,9 +553,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
         os.makedirs(q["state"], exist_ok=True)
-        for w in (w1, w2):
-            w.peer_t = 0
-            w.tick(w.registry(), True)
+        # tail1 已完成：仅剩死锁环 c1/c2 未完成，#870 跳过死依赖后仍确认 0/2 停摆
+        Path(q["state"], "tail1.done").write_text("", encoding="utf-8")
+        try:
+            for w in (w1, w2):
+                w.peer_t = 0
+                w.tick(w.registry(), True)
+        finally:
+            hosts.close()
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
         st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
         glob_hosts = [
@@ -602,14 +637,19 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         )
         os.makedirs(q["state"], exist_ok=True)
         Path(q["state"], "prep.failed").write_text("", encoding="utf-8")
+        # tail1 已完成：剩余未完成任务全部被死依赖卡住（b1:failed + c1/c2:cycle），验证 0/3 停摆与 cycles 同键去重
+        Path(q["state"], "tail1.done").write_text("", encoding="utf-8")
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
         (sh_dir / (hosts.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(
             json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
-        for w in (w1, w2):
-            w.peer_t = 0
-            w.tick(w.registry(), True)
+        try:
+            for w in (w1, w2):
+                w.peer_t = 0
+                w.tick(w.registry(), True)
+        finally:
+            hosts.close()
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
         st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
         glob_hosts = [
@@ -658,7 +698,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             ln = snap["lanes"][0]
             self.assertEqual(set(ln["bad"]), {"b1", "c1", "c2"})
             self.assertEqual(ln["cycles"], ["c1", "c2"])
-            self.assertEqual(P.par_dead_dep_stall(ln), {"dep": "cycle", "par": 3, "bad_n": 3, "behind": 1, "running_n": 0})
+            self.assertEqual(P.par_dead_dep_stall(ln), {"dep": "cycle", "par": 3, "bad_n": 3, "behind": 0, "running_n": 0})
             cycs, _ = W._lane_cycle_alerts(snap)
             self.assertEqual(list(cycs.keys()), [wakes[0]["key"]])
             save_json(out_dir / "snapshot.json", snap)
@@ -688,9 +728,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
         os.makedirs(q["state"], exist_ok=True)
-        for w in (w1, w2):
-            w.peer_t = 0
-            w.tick(w.registry(), True)
+        # tail1 已完成：仅剩死锁环 c1/c2 未完成，触发 0/2 cycle 停摆并验证 --cascade-after --dry-run 破环后保留 tail1
+        Path(q["state"], "tail1.done").write_text("", encoding="utf-8")
+        try:
+            for w in (w1, w2):
+                w.peer_t = 0
+                w.tick(w.registry(), True)
+        finally:
+            hosts.close()
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
         st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
         glob_hosts = [
@@ -782,6 +827,8 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         os.makedirs(q_up["state"], exist_ok=True)
         os.makedirs(q_dn["state"], exist_ok=True)
         Path(q_up["state"], "prep_ok.done").write_text("", encoding="utf-8")
+        # free1 已完成：仅剩死依赖 b1/b2 未完成，触发 0/2 failed 停摆并展开全部 4 个失败上游
+        Path(q_dn["state"], "free1.done").write_text("", encoding="utf-8")
         for n in ("prep1", "prep2", "prep3", "prep4"):
             Path(q_up["state"], f"{n}.failed").write_text("", encoding="utf-8")
         # 上游登记到 m1，下游登记到共享车道
@@ -795,9 +842,12 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
             json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
-        for w in (w1, w2):
-            w.peer_t = 0
-            w.tick(w.registry(), True)
+        try:
+            for w in (w1, w2):
+                w.peer_t = 0
+                w.tick(w.registry(), True)
+        finally:
+            hosts.close()
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
         st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
         glob_hosts = [
@@ -1005,6 +1055,8 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         os.makedirs(q_old["state"], exist_ok=True)
         os.makedirs(q_new["state"], exist_ok=True)
         os.makedirs(q_dn["state"], exist_ok=True)
+        # free1 已完成：仅剩死依赖 b1/b2 未完成，触发 0/2 failed 停摆
+        Path(q_dn["state"], "free1.done").write_text("", encoding="utf-8")
         old_ok = Path(q_old["state"], "prep_ok.failed")
         old_bad = Path(q_old["state"], "prep_bad.failed")
         new_ok = Path(q_new["state"], "prep_ok.done")
@@ -1033,9 +1085,12 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
             json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
-        for w in (w1, w2):
-            w.peer_t = 0
-            w.tick(w.registry(), True)
+        try:
+            for w in (w1, w2):
+                w.peer_t = 0
+                w.tick(w.registry(), True)
+        finally:
+            hosts.close()
         st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
         st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
         glob_hosts = [
@@ -1358,6 +1413,258 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             got = W.wait_check({"id": "p1", "interval": 60, "alerts": {"stale_min": 10}}, out_dir, sf, ov)
         self.assertEqual(list(got.keys()), list(cycs.keys()))
         self.assertNotIn("dep:exp:train:c1:stall:cycle", got)
+
+    def test_dead_dep_skip_healthy_running_or_active_wait_vs_all_dead_stall(self):
+        # #882 + #883 联动回归：
+        # 1) 并行/共享清单前排 b1/b2/b3 遇 failed 死依赖被跳过，后段健康任务 free1 滑入活跃窗口等待（active_wait=True）或运行（running_n>0）时，
+        #    par_dead_dep_stall 必须返回 None，不得误报 0/2 停摆，且 free1 保持 queued/running 而非 blocked，同时保留 dep:...:b1:failed 告警；
+        # 2) 待 free1 跑完（.done）后仅剩 b1/b2 及传递下游 b3(after=b2) 全被死依赖卡住时，par_dead_dep_stall 正常命中并输出精准 queue retry 指引。
+        now = time.time()
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        mh_dir = Path(self.tmp.name) / "mh_882_883"
+        mh_dir.mkdir(parents=True, exist_ok=True)
+        hosts = Hosts(mh_dir)
+        w1 = hosts.worker("m1")
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
+        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q_up, q_dn = hosts.queues(
+            {
+                "up": ["prep_fail|true   # gpus=0", "slow_up|true   # gpus=0"],
+                "dn": [
+                    "# labmon: par=2",
+                    "b1|true   # gpus=0 after=prep_fail",
+                    "b2|true   # gpus=0 after=prep_fail",
+                    "b3|true   # gpus=0 after=b2",
+                    "free1|true   # gpus=0 after=slow_up",
+                ],
+            },
+            "p1",
+        )
+        os.makedirs(q_up["state"], exist_ok=True)
+        os.makedirs(q_dn["state"], exist_ok=True)
+        Path(q_up["state"], "prep_fail.failed").write_text("", encoding="utf-8")
+        up_reg = hosts.home / "hosts" / "m1" / "queues"
+        up_reg.mkdir(parents=True, exist_ok=True)
+        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        sh_dir = hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+
+        def _build_pair(st_dict, out_sub):
+            od = Path(self.tmp.name) / out_sub
+            od.mkdir(parents=True, exist_ok=True)
+            hf = od / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+                + (f'[pools.{sid}]\nlabel = "算力池 {sid}"\nhosts = ["m1"]\n' if use_pool else ""),
+                encoding="utf-8",
+            )
+            raw_up = P.queue_gpu_queue({"id": "up_lane", "type": "gpu_queue", "root": q_up["root"], "jobs": "jobs/q.txt", "logs": "logs", "me": "m1"})
+            raw_dn = P.queue_gpu_queue({"id": "dn_lane", "type": "gpu_queue", "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "pool": True, "me": "m1"})
+            probes = {
+                host_id: (None, None),
+                "m1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"up_lane": raw_up, "dn_lane": raw_dn}, "errors": []}, None),
+            }
+            glob = {"t": now, "hosts": [{"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": st_dict}]}
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+                base_cfg = CF.load(od / "m.toml", text='id = "p1"\ntitle = "联动测试"\ninterval = 60\n')
+                dn_q = {
+                    "id": "dn_lane", "name": "共享训练", "host": host_id, "type": "gpu_queue",
+                    "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": sid, "project": "p1",
+                }
+                if not use_pool:
+                    dn_q["reg_home"] = "/shared/wh"
+                cfg = CF.with_queues(base_cfg, [
+                    {"id": "up_lane", "name": "上游准备", "host": "m1", "type": "gpu_queue", "root": q_up["root"], "jobs": "jobs/q.txt", "logs": "logs", "project": "p1"},
+                    dn_q,
+                ])
+                with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1"}, "returned": set()}), \
+                     mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                    return C.build(cfg, probes, od, glob_snap=glob)
+
+        # 阶段 1：slow_up 在跑，free1 跳过死依赖 b1/b2/b3 滑入活跃窗口等待 slow_up（running_n=0, active_wait=True）
+        launched = []
+        def _fake_launch(r, cards):
+            q = r["q"]
+            os.makedirs(q["state"], exist_ok=True)
+            pid = os.getpid()
+            launched.append(r["name"])
+            w1.running[r["key"]] = {
+                "kind": "queue", "key": r["key"], "project": r["project"], "name": r["name"],
+                "q": q, "pid": pid, "t0": now, "gpus": [c["uuid"] for c in cards],
+                "ngpu": r["ngpu"], "vram": r["vram"], "ram": r["ram"], "tag": r["tag"],
+                "excl": r["excl"], "est_min": r["est_min"], "cpus": r["cpus"], "io": r["io"],
+                "est": r["est"], "deps": list(r.get("deps") or ()),
+                "deps_any": list(r.get("deps_any") or ()), "cmd": r.get("cmd") or "",
+                "use": {}, "stop": q.get("stop", "boundary"),
+            }
+            cur_p = Path(q["state"], "current")
+            prev = cur_p.read_text(encoding="utf-8") if cur_p.exists() else ""
+            cur_p.write_text(prev + f"{r['name']} {pid} 2026-12-08 00:00:00 m1\n", encoding="utf-8")
+        try:
+            with mock.patch.object(w1, "launch", _fake_launch), \
+                 mock.patch.object(w1, "alive_job", lambda j: True):
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                self.assertEqual(launched, ["slow_up"])
+                st_wait = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+                snap_wait = _build_pair(st_wait, "out_882_883_wait")
+                ln_wait = next(x for x in snap_wait["lanes"] if x["id"] == "dn_lane")
+                self.assertTrue(ln_wait.get("active_wait"))
+                self.assertEqual(ln_wait["running_n"], 0)
+                self.assertEqual(set(ln_wait["bad"]), {"b1", "b2", "b3"})
+                self.assertIsNone(P.par_dead_dep_stall(ln_wait))
+                self.assertEqual([a["key"] for a in snap_wait["alerts"] if a["key"].startswith("dep:")], ["dep:dn_lane:b1:failed"])
+                self.assertNotIn("0/2 停摆", A._lane_state(ln_wait))
+                self.assertEqual(W._job_state_core(snap_wait, "free1", [])["st"], "queued")
+                self.assertEqual(W._job_state_core(snap_wait, "b3", [])["st"], "blocked")
+
+                # 阶段 2：slow_up 跑完后 free1 跳过死依赖成功运行（running_n=1），不误判 0/2 停摆且 dep 告警持续保留
+                Path(q_up["state"], "slow_up.done").write_text("", encoding="utf-8")
+                Path(q_up["state"], "current").unlink(missing_ok=True)
+                w1.running.clear()
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                self.assertIn("free1", launched)
+                st_run = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+                snap_run = _build_pair(st_run, "out_882_883_run")
+                ln_run = next(x for x in snap_run["lanes"] if x["id"] == "dn_lane")
+                self.assertEqual(ln_run["running_n"], 1)
+                self.assertIsNone(P.par_dead_dep_stall(ln_run))
+                self.assertEqual([a["key"] for a in snap_run["alerts"] if a["key"].startswith("dep:")], ["dep:dn_lane:b1:failed"])
+                self.assertEqual(W._job_state_core(snap_run, "free1", [])["st"], "running")
+
+                # 阶段 3：free1 已完成，仅剩 b1/b2/b3 全部卡死依赖 -> 必须命中 par_dead_dep_stall 并给出精准 queue retry 指引
+                Path(q_dn["state"], "current").unlink(missing_ok=True)
+                Path(q_dn["state"], "free1.done").write_text("", encoding="utf-8")
+                w1.running.clear()
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                st_stall = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+                snap_stall = _build_pair(st_stall, "out_882_883_stall")
+                ln_stall = next(x for x in snap_stall["lanes"] if x["id"] == "dn_lane")
+                self.assertFalse(ln_stall.get("active_wait"))
+                self.assertEqual(P.par_dead_dep_stall(ln_stall), {"dep": "failed", "par": 2, "bad_n": 3, "behind": 0, "running_n": 0})
+                dep_al = [a for a in snap_stall["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed"]
+                self.assertEqual(len(dep_al), 1, snap_stall["alerts"])
+                self.assertIn(f"labmon queue retry m1 jobs/q.txt --project p1 --root {shlex.quote(q_up['root'])} --job prep_fail", dep_al[0]["msg"])
+        finally:
+            hosts.close()
+
+    def test_shared_pool_intrinsic_cycle_skip_vs_window_deadlock(self):
+        # #882 + #883 共享车道联动回归：
+        # 1) 共享车道前排固有环 A<->B + 健康任务 W 等 slow_up：win_deadlock=False、active_wait=True，不误报 0/2 停摆，W 保持 queued，
+        #    同时 overview._cycle_wakes 与 waits._lane_cycle_alerts 仍以一致的 cycle_wake_key 去重；
+        # 2) 共享车道真 #334 窗口死锁 [a1 after=b1, b1 after=c1, c1]：win_deadlock=True 经 _shared_view 透传，命中 0/2 停摆且 c1 准确判 blocked。
+        now = time.time()
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        mh_dir = Path(self.tmp.name) / "mh_cyc_vs_wl"
+        mh_dir.mkdir(parents=True, exist_ok=True)
+        hosts = Hosts(mh_dir)
+        w1 = hosts.worker("m1")
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
+        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q_up, q_cyc, q_wl = hosts.queues(
+            {
+                "up": ["slow_up|true   # gpus=0"],
+                "cyc": ["# labmon: par=2", "A|true   # gpus=0 after=B", "B|true   # gpus=0 after=A", "W|true   # gpus=0 after=slow_up"],
+                "wl": ["# labmon: par=2", "a1|true   # gpus=0 after=b1", "b1|true   # gpus=0 after=c1", "c1|true   # gpus=0"],
+            },
+            "p1",
+        )
+        for qx in (q_up, q_cyc, q_wl):
+            os.makedirs(qx["state"], exist_ok=True)
+        up_reg = hosts.home / "hosts" / "m1" / "queues"
+        up_reg.mkdir(parents=True, exist_ok=True)
+        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        sh_dir = hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        for qx in (q_cyc, q_wl):
+            (sh_dir / (hosts.m.qslug(qx["root"], "jobs/q.txt") + ".json")).write_text(
+                json.dumps({"root": qx["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+            )
+        launched = []
+        def _fake_launch(r, cards):
+            q = r["q"]
+            os.makedirs(q["state"], exist_ok=True)
+            pid = 91000 + len(launched) + 1
+            launched.append(r["name"])
+            w1.running[r["key"]] = {
+                "kind": "queue", "key": r["key"], "project": r["project"], "name": r["name"],
+                "q": q, "pid": pid, "t0": now, "gpus": [c["uuid"] for c in cards],
+                "ngpu": r["ngpu"], "vram": r["vram"], "ram": r["ram"], "tag": r["tag"],
+                "excl": r["excl"], "est_min": r["est_min"], "cpus": r["cpus"], "io": r["io"],
+                "est": r["est"], "deps": list(r.get("deps") or ()),
+                "deps_any": list(r.get("deps_any") or ()), "cmd": r.get("cmd") or "",
+                "use": {}, "stop": q.get("stop", "boundary"),
+            }
+            cur_p = Path(q["state"], "current")
+            prev = cur_p.read_text(encoding="utf-8") if cur_p.exists() else ""
+            cur_p.write_text(prev + f"{r['name']} {pid} 2026-12-08 00:00:00 m1\n", encoding="utf-8")
+        try:
+            with mock.patch.object(w1, "launch", _fake_launch), \
+                 mock.patch.object(w1, "alive_job", lambda j: True):
+                w1.peer_t = 0
+                w1.tick(w1.registry(), True)
+                self.assertEqual(launched, ["slow_up"])
+                st = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        finally:
+            hosts.close()
+        glob_hosts = [{"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": st}]
+        od = Path(self.tmp.name) / "out_cyc_vs_wl"
+        od.mkdir(parents=True, exist_ok=True)
+        hf = od / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+            + (f'[pools.{sid}]\nlabel = "算力池 {sid}"\nhosts = ["m1"]\n' if use_pool else ""),
+            encoding="utf-8",
+        )
+        raw_cyc = P.queue_gpu_queue({"id": "cyc_lane", "type": "gpu_queue", "root": q_cyc["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+        raw_wl = P.queue_gpu_queue({"id": "wl_lane", "type": "gpu_queue", "root": q_wl["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+        probes = {
+            host_id: (None, None),
+            "m1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"cyc_lane": raw_cyc, "wl_lane": raw_wl}, "errors": []}, None),
+        }
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+            base_cfg = CF.load(od / "m.toml", text='id = "p1"\ntitle = "环与窗口死锁测试"\ninterval = 60\n')
+            q_defs = []
+            for lid, nm, qx in (("cyc_lane", "固有环车道", q_cyc), ("wl_lane", "窗口死锁车道", q_wl)):
+                qd = {"id": lid, "name": nm, "host": host_id, "type": "gpu_queue", "root": qx["root"], "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": sid, "project": "p1"}
+                if not use_pool:
+                    qd["reg_home"] = "/shared/wh"
+                q_defs.append(qd)
+            cfg = CF.with_queues(base_cfg, q_defs)
+            with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1"}, "returned": set()}), \
+                 mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                snap = C.build(cfg, probes, od, glob_snap={"t": now, "hosts": glob_hosts})
+        ln_cyc = next(x for x in snap["lanes"] if x["id"] == "cyc_lane")
+        ln_wl = next(x for x in snap["lanes"] if x["id"] == "wl_lane")
+        self.assertFalse(ln_cyc.get("win_deadlock"))
+        self.assertTrue(ln_cyc.get("active_wait"))
+        self.assertIsNone(P.par_dead_dep_stall(ln_cyc))
+        self.assertEqual(W._job_state_core(snap, "W", [])["st"], "queued")
+        self.assertEqual(W._job_state_core(snap, "A", [])["st"], "blocked")
+
+        self.assertTrue(ln_wl.get("win_deadlock"))
+        self.assertEqual(P.par_dead_dep_stall(ln_wl), {"dep": "cycle", "par": 2, "bad_n": 2, "behind": 1, "running_n": 0})
+        st_c1 = W._job_state_core(snap, "c1", [])
+        self.assertEqual(st_c1["st"], "blocked")
+        self.assertIn("并行窗口已死锁", st_c1["blocked_why"])
+        self.assertTrue(any(a["key"] == "dep:wl_lane:a1:stall:cycle" for a in snap["alerts"]), snap["alerts"])
+        # overview._cycle_wakes 与 waits._lane_cycle_alerts 对两条车道生成完全一致的去重键集合
+        wakes = O._cycle_wakes(glob_hosts)
+        cycs, _ = W._lane_cycle_alerts(snap)
+        self.assertEqual({w["key"] for w in wakes}, set(cycs.keys()))
 
 
 if __name__ == "__main__":
