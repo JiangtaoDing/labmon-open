@@ -1773,5 +1773,40 @@ module.exports = function register(ctx) {
     const whyAlt = run(AA, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
     ok(whyAlt.length === 2 && whyAlt.every(x => x.short === "全池停摆"), "原因交替变化的两段均应标为全池停摆而非全池掉线：" + JSON.stringify(whyAlt));
     ok(whyAlt.every(x => x.text.includes("暂停") && x.text.includes("掉线")), "悬停应同时保留暂停与掉线原因：" + JSON.stringify(whyAlt));
+
+    // 9. Codex 第2轮 P2-1：曾认领过任务的已出池旧机不在 lane.consumers 也不在 D.hosts 时，仅参与事件查找，不阻塞当前消费机全掉线的「全池掉线」归因
+    const dEx = clone(d);
+    const exLane = dEx.lanes.find(l => l.id === sl);
+    exLane.consumers = ["srv-a", "srv-b"];
+    dEx.jobs.push({id: "sh_old_ex", lane: sl, group: null, status: "done", host: "srv-exited", start_ts: NOW - 4 * H, end_ts: NOW - 3.5 * H, est_min: 30, actual_min: 30});
+    const AEx = pjCtx(dEx, evAllDown);
+    const whyEx = run(AEx, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyEx.length === 1 && whyEx[0].short === "全池掉线", "已出池历史认领机不应阻塞有效消费机全掉线的归因：" + JSON.stringify(whyEx));
+
+    // 10. Codex 第2轮 P2-2：按 borrow.since 裁剪借用机参与区间（空档结束后才借入不抹掉历史全池掉线；空档中段借入仅借入前标全池掉线；全员未借入空活跃护栏不误判）
+    const dJoinAfter = clone(dBrw);
+    dJoinAfter.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 30 * 60, until: NOW + 2 * H};
+    const evOnlyADown = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.2 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-ext": [],
+    }};
+    const AJA = pjCtx(dJoinAfter, evOnlyADown);
+    const whyJA = run(AJA, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyJA.length === 1 && whyJA[0].short === "全池掉线" && whyJA[0].t0 === NOW - 1.8 * H && whyJA[0].t1 === NOW - 1.2 * H,
+      "空档结束后才借入的借用机不应抹掉历史全池掉线：" + JSON.stringify(whyJA));
+
+    const dJoinMid = clone(dBrw);
+    dJoinMid.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 1.5 * H, until: NOW + 2 * H};
+    const AJM = pjCtx(dJoinMid, evOnlyADown);
+    const whyJM = run(AJM, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyJM.length === 1 && whyJM[0].short === "全池掉线" && whyJM[0].t0 === NOW - 1.8 * H && whyJM[0].t1 === NOW - 1.5 * H,
+      "空档中段借入的借用机仅应保留借入前的全池掉线区间：" + JSON.stringify(whyJM));
+
+    const dAllFuture = clone(dBrw);
+    dAllFuture.lanes.find(l => l.id === sl).consumers = ["srv-ext"];
+    dAllFuture.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 30 * 60, until: NOW + 2 * H};
+    const AAF = pjCtx(dAllFuture, evOnlyADown);
+    const whyAF = run(AAF, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(!whyAF.some(x => /全池|掉线/.test(x.short || "")), "空活跃护栏：时段内无已借入消费机时绝不误标全池掉线：" + JSON.stringify(whyAF));
   });
 };

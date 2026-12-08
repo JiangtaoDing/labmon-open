@@ -385,32 +385,37 @@ function sharedPoolId(poolHost, lane) {
   if (id === DOMAIN_ID || lane?.shared === DOMAIN_ID) return DOMAIN_ID;
   return poolHost?.pool_id || lane?.shared || (String(id).startsWith("pool:") ? String(id).slice(5) : id);
 }
-// 共享车道关联的真实消费主机 ID 列表（保序去重，唯一实现，#875）：
-// 优先复用后端经 pool.shared_consumers（pool.claim_sources / worker.pure.consumes）下发的 lane.consumers，并补充历史认领过该车道任务或尝试的物理机；
-// 仅对缺 consumers 字段的旧快照回退到池成员/同盘域兼容推断（历史快照淘汰后可删）
-function sharedLaneHosts(l) {
+// 共享车道当前有效的整池停摆参与主机列表（唯一实现，#875）：
+// 优先严格使用后端经 pool.shared_consumers（pool.claim_sources / worker.pure.consumes）下发的 lane.consumers，绝不混入已出池的历史认领机；
+// 仅对缺 consumers 字段的旧快照回退到 D.hosts 中现存的池成员/同盘域主机（历史快照淘汰后可删）
+function sharedOutageHosts(l) {
   if (!l?.shared) return l?.host ? [l.host] : [];
   const ids = [], add = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !ids.includes(id)) ids.push(id); };
-  const claimIds = [];
-  const addClaim = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !claimIds.includes(id)) claimIds.push(id); };
-  for (const j of jobsOf(l.id)) if (j.host) addClaim(j.host);
-  for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) addClaim(a.host);
   if (Array.isArray(l.consumers)) {
     for (const id of l.consumers) add(id);
+    return ids;
+  }
+  const ph = hostOf(l.host), pid = sharedPoolId(ph, l), isDom = pid === DOMAIN_ID;
+  if (!isDom) {
+    for (const h of D.hosts || []) if (!h.pool && !h.eph_spec && (hostCaps(h).pool === pid || h.pool_id === pid)) add(h.id);
   } else {
-    const ph = hostOf(l.host), pid = sharedPoolId(ph, l), isDom = pid === DOMAIN_ID;
-    if (!isDom) {
-      for (const h of D.hosts || []) if (!h.pool && !h.eph_spec && (hostCaps(h).pool === pid || h.pool_id === pid)) add(h.id);
-    } else {
-      const homes = new Set(claimIds.map(id => { const c = hostCaps(hostOf(id)).home; return c?.[0] === "shared" ? JSON.stringify(c) : ""; }).filter(Boolean));
-      for (const h of D.hosts || []) {
-        if (h.pool || h.eph_spec || isEphemeralHost(h) || isLocalDiskHost(h)) continue;
-        if (homes.size) { const c = hostCaps(h).home; if (c?.[0] === "shared" && homes.has(JSON.stringify(c))) add(h.id); }
-        else add(h.id);
-      }
+    const claimIds = [];
+    for (const j of jobsOf(l.id)) if (j.host && !claimIds.includes(j.host)) claimIds.push(j.host);
+    for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host && !claimIds.includes(a.host)) claimIds.push(a.host);
+    const homes = new Set(claimIds.map(id => { const c = hostCaps(hostOf(id)).home; return c?.[0] === "shared" ? JSON.stringify(c) : ""; }).filter(Boolean));
+    for (const h of D.hosts || []) {
+      if (h.pool || h.eph_spec || isEphemeralHost(h) || isLocalDiskHost(h)) continue;
+      if (homes.size) { const c = hostCaps(h).home; if (c?.[0] === "shared" && homes.has(JSON.stringify(c))) add(h.id); }
+      else add(h.id);
     }
   }
-  for (const id of claimIds) add(id);
+  return ids;
+}
+// 共享车道历史事件来源主机列表（唯一实现，#875）：在有效消费机基础上并入历史认领过该车道任务或尝试的物理机，仅用于查找 qend / wait
+function sharedEventHosts(l) {
+  const ids = [...sharedOutageHosts(l)], add = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !ids.includes(id)) ids.push(id); };
+  for (const j of jobsOf(l.id)) if (j.host) add(j.host);
+  for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) add(a.host);
   return ids;
 }
 // 统计某共享清单伪主机（pool:<id> 或 domain）下实际参与认领的真实物理机（唯一实现，#732）：
@@ -1277,8 +1282,8 @@ function gapTip(g) {
   if (g.why.length > GAP_TIP_MAX) lines.push(`其余 ${g.why.length - GAP_TIP_MAX} 条已略`);
   return head + "\n" + lines.join("\n");
 }
-// 算力池/同盘共享车道整池停摆区间归因（#875）：按扫描线在停摆原因起止点与主机归还时刻切分原子子区间，
-// 仅当该子区间内全部尚未归还的活跃消费主机同时处于停摆态时才归因，且保留原因变化边界、仅合并相邻同类段
+// 算力池/同盘共享车道整池停摆区间归因（#875）：按扫描线在停摆原因起止点、借入时刻（borrow.since）与归还时刻（returned）切分原子子区间，
+// 仅当该子区间内存在活跃消费机（joinAt <= s0 < leaveAt，空活跃子区间绝不误判）且全员同时处于停摆态时才归因，并保留原因变化边界、仅合并相邻同类段
 const POOL_OUTAGE_K = new Set(["down", "ephoff", "drain", "pause", "deadline", "ret"]);
 function sharedPoolOutages(hosts, a, b, l, hbCache) {
   if (!hosts.length || b <= a) return [];
@@ -1288,12 +1293,17 @@ function sharedPoolOutages(hosts, a, b, l, hbCache) {
     hbCache?.set(id, r);
     return r;
   };
-  const perHost = new Map(), retAt = new Map(), ptSet = new Set([a, b]);
+  const perHost = new Map(), joinAt = new Map(), leaveAt = new Map(), ptSet = new Set([a, b]);
   for (const id of hosts) {
-    const r = hostOf(id).returned;
-    const rt = typeof r === "number" && Number.isFinite(r) ? r : r ? -Infinity : Infinity;
-    retAt.set(id, rt);
-    if (rt > a && rt < b) ptSet.add(rt);
+    const h = hostOf(id);
+    const bs = h.borrow?.since;
+    const jt = typeof bs === "number" && Number.isFinite(bs) ? bs : -Infinity;
+    const r = h.returned ?? h.borrow?.returned;
+    const lt = typeof r === "number" && Number.isFinite(r) ? r : r ? -Infinity : Infinity;
+    joinAt.set(id, jt);
+    leaveAt.set(id, lt);
+    if (jt > a && jt < b) ptSet.add(jt);
+    if (lt > a && lt < b) ptSet.add(lt);
     const raw = getHb(id).iv.filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 > a)
       .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short}))
       .sort((x, y) => (x.t0 - y.t0) || (x.p - y.p));
@@ -1307,7 +1317,7 @@ function sharedPoolOutages(hosts, a, b, l, hbCache) {
   for (let i = 0; i + 1 < pts.length; i++) {
     const s0 = pts[i], s1 = pts[i + 1];
     if (s1 <= s0) continue;
-    const live = hosts.filter(id => retAt.get(id) > s0);
+    const live = hosts.filter(id => joinAt.get(id) <= s0 && leaveAt.get(id) > s0);
     if (!live.length) continue;
     const ks = new Set(), parts = [];
     let p = 4, okAll = true;
@@ -1343,9 +1353,10 @@ function gapWhy(l, a, b, hb, hbCache) {
     if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: "已关机/无实例", text: `${ts(up.t)} ${up.msg}（此前无活跃实例）`});
   }
   if (l.shared) {
-    const shHosts = sharedLaneHosts(l);
-    for (const x of sharedPoolOutages(shHosts, a, b, l, hbCache)) out.push(x);
-    const evHosts = shHosts.length ? shHosts : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
+    const outHosts = sharedOutageHosts(l);
+    for (const x of sharedPoolOutages(outHosts, a, b, l, hbCache)) out.push(x);
+    const evBase = sharedEventHosts(l);
+    const evHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
     let qend = null;
     for (const hid of evHosts) {
       for (const e of evs(hid)) {
