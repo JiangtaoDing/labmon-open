@@ -365,7 +365,11 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
                    if is_eph_lane and j.get("artifact_dir") else "")
             return {"st": "done", "text": f"成功{at}{took}（{where(ln)}）{log}{art}"}
         how = f"被信号终止（退出码 {j['killed']}）" if j.get("killed") else "失败"
-        if ln.get("type") == "ephemeral":
+        can_retry = (
+            CP.supports(CP.caps_of_entry(host_entry), "job_retry")[0]
+            if isinstance(host_entry, dict) else (ln.get("type") != "ephemeral")
+        )
+        if ln.get("type") == "ephemeral" or not can_retry:
             if j.get("artifact_dir"):
                 vol = EP.artifact_vol(j["artifact_dir"], host_mounts)
                 art_t = EP.artifact_vol_text(j["artifact_dir"], host_mounts)

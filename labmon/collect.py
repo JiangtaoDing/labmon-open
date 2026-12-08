@@ -1412,7 +1412,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
         if j["status"] == "failed":
             art = j.get("artifact_dir")
-            if q["type"] == "ephemeral":
+            lane_hc = work["hcfg"].get(q["host"])
+            can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
+            if q["type"] == "ephemeral" or not can_retry:
                 why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
                 grace_until = (hp or {}).get("grace_until") if host_ok else None
                 grace_s = ""
@@ -1477,10 +1479,31 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
 
 
-def _dep_stall_retry_cmd(ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]]) -> str:
-    """为并行窗口 failed 死依赖停摆生成上游重跑命令：优先按 bad 任务的 after= 硬依赖跨车道定位失败上游所在真实 (host, root, queue)，
-    多任务逐项展开 --job（queue retry --job 为 action='append'），已知唯一 root 时带 --root 消歧；
-    跨项目或存在多个不同上游车道歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务（#869）。"""
+def _lane_supports(ln: dict, hcfg: dict, snap_hosts: dict[str, dict], feature: str) -> tuple[bool, str]:
+    """判断快照车道所属主机是否支持某项能力（统一走 caps.supports，避免绕过能力表的手写判断，#869）。"""
+    hid = str(ln.get("host") or "")
+    if hid in hcfg:
+        hc = host_caps(hcfg[hid])
+    elif hid in snap_hosts:
+        hc = caps_of_entry(snap_hosts[hid])
+    elif ln.get("type") == "ephemeral":
+        hc = host_caps({"id": hid, "ephemeral": True})
+    else:
+        return True, ""
+    return supports(hc, feature)
+
+
+def _dep_stall_retry_plan(
+    ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]],
+    hcfg: dict, snap_hosts: dict[str, dict], job_statuses: dict[str, set[str]],
+) -> tuple[list[str], list[str]]:
+    """为并行窗口 failed 死依赖停摆生成上游恢复方案，返回 (可执行的 queue retry 命令列表, 不支持 job_retry 的上游恢复说明列表)。
+
+    规则（#869）：
+    - 按 bad 任务的 after= 硬依赖跨车道定位失败上游所在真实 (host, root, queue)，跳过 afterany= 与同项目已确认非失败的前置任务；
+    - 经 caps.supports(..., "job_retry") 筛选可重跑上游，绝不为推模式临时实例生成不可执行的 labmon queue retry；
+    - 同一可重跑上游车道内的全部已定位失败上游完整展开为多个 --job（绝不截断），已知唯一 root 时带 --root 消歧；
+    - 跨项目或存在同名多车道歧义时保留上游位置占位符，绝不把下游车道硬套给上游任务。"""
     pid = cfg["id"]
     bad_names = set((ln.get("bad") or {}).keys())
     deps: list[tuple[str, str]] = []
@@ -1498,37 +1521,81 @@ def _dep_stall_retry_cmd(ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str
                 seen_dep.add(k)
                 deps.append(k)
     resolved: dict[tuple[str, str, str, str], list[str]] = {}
+    non_retry_by_host: dict[str, tuple[list[str], str]] = {}
     unresolved: list[tuple[str, str]] = []
     for dp, dn in deps:
         if dp == pid:
-            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host") and x.get("queue")]
-            uniq = {(x["host"], str(x.get("root") or ""), x["queue"]): x for x in up_lns}
-            if len(uniq) == 1:
-                uh, ur, uq = next(iter(uniq))
-                resolved.setdefault((uh, ur, uq, pid), []).append(dn)
+            up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host")]
+            if not up_lns and job_statuses.get(dn):
+                # 同项目快照里明确存在且非 failed（如已完成或仍在排队/运行），不是导致 failed 停摆的上游
+                continue
+            retry_lns = []
+            no_retry_lns = []
+            for x in up_lns:
+                ok, why = _lane_supports(x, hcfg, snap_hosts, "job_retry")
+                if not ok:
+                    no_retry_lns.append((x, why))
+                elif x.get("queue"):
+                    retry_lns.append(x)
+            if no_retry_lns and not retry_lns:
+                uh_uniq = list(dict.fromkeys((str(x["host"]), why) for x, why in no_retry_lns))
+                if len(uh_uniq) == 1:
+                    uh, why = uh_uniq[0]
+                    entry = non_retry_by_host.setdefault(uh, ([], why))
+                    if dn not in entry[0]:
+                        entry[0].append(dn)
+                else:
+                    uh_s = "、".join(uh for uh, _ in uh_uniq)
+                    why = uh_uniq[0][1]
+                    entry = non_retry_by_host.setdefault(uh_s, ([], why))
+                    if dn not in entry[0]:
+                        entry[0].append(dn)
+            elif retry_lns and not no_retry_lns:
+                uniq = {(str(x["host"]), str(x.get("root") or ""), str(x["queue"])): x for x in retry_lns}
+                if len(uniq) == 1:
+                    uh, ur, uq = next(iter(uniq))
+                    resolved.setdefault((uh, ur, uq, pid), []).append(dn)
+                else:
+                    unresolved.append((dp, dn))
             else:
                 unresolved.append((dp, dn))
         else:
             unresolved.append((dp, dn))
-    if len(resolved) == 1 and not unresolved:
-        (uh, ur, uq, up), names = next(iter(resolved.items()))
+
+    retry_cmds: list[str] = []
+    for (uh, ur, uq, up), names in resolved.items():
         root_arg = f" --root {shlex.quote(ur)}" if ur else ""
-        job_args = " ".join(f"--job {n}" for n in names[:3])
-        return f"labmon queue retry {uh} {uq} --project {up}{root_arg} {job_args}"
-    if not resolved and len(unresolved) == 1:
+        job_args = " ".join(f"--job {n}" for n in names)
+        retry_cmds.append(f"labmon queue retry {uh} {uq} --project {up}{root_arg} {job_args}")
+    if len(unresolved) == 1:
         dp, dn = unresolved[0]
-        return f"labmon queue retry <上游主机|pool> <上游清单> --project {dp} --job {dn}"
-    return "labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>"
+        retry_cmds.append(f"labmon queue retry <上游主机|pool> <上游清单> --project {dp} --job {dn}")
+    elif unresolved:
+        retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
+
+    non_retry_hints: list[str] = []
+    for uh, (dns, why) in non_retry_by_host.items():
+        why_s = f"（{why}）" if why else ""
+        non_retry_hints.append(f"上游 {'、'.join(dns)} 位于 {uh}{why_s}，请重新拉起实例或重新提交该上游任务")
+
+    if not retry_cmds and not non_retry_hints:
+        retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
+    return retry_cmds, non_retry_hints
 
 
 def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
     """所有车道汇总完毕后统一生成 dep: 告警（#869）：可跨车道定位上游失败任务所在真实清单，生成准确的处置指引。"""
     alerts, hcfg = snap["alerts"], work["hcfg"]
+    snap_hosts = {str(h["id"]): h for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id")}
     lanes_by_id = {ln["id"]: ln for ln in snap["lanes"] if ln.get("id") is not None}
     failed_lanes: dict[str, list[dict]] = {}
+    job_statuses: dict[str, set[str]] = {}
     for j in snap["jobs"]:
+        jid = j.get("id")
+        if jid:
+            job_statuses.setdefault(jid, set()).add(str(j.get("status") or ""))
         if j.get("status") == "failed" and j.get("lane") in lanes_by_id:
-            failed_lanes.setdefault(j["id"], []).append(lanes_by_id[j["lane"]])
+            failed_lanes.setdefault(jid, []).append(lanes_by_id[j["lane"]])
     for ln in snap["lanes"]:
         if ln.get("missing") or ln.get("dep") not in DEAD_DEPS:
             continue
@@ -1542,12 +1609,20 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             rm_root_arg = f" --root {shlex.quote(q_root)}" if q_root else ""
             behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
             kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
-            rm_cmd = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg} --job <阻塞任务>"
+            rm_base = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg}"
+            rm_cmd = f"{rm_base} --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
             if stall["dep"] == "failed":
-                retry_cmd = _dep_stall_retry_cmd(ln, cfg, snap, failed_lanes)
-                fix = f"请按需执行 {retry_cmd}、{rm_cmd} 或修改清单中的 after="
+                retry_cmds, non_retry_hints = _dep_stall_retry_plan(ln, cfg, snap, failed_lanes, hcfg, snap_hosts, job_statuses)
+                if retry_cmds and non_retry_hints:
+                    fix = f"请按需执行 {'、'.join(retry_cmds)}，且{'；'.join(non_retry_hints)}；或按需执行 {rm_cmd} / 修改清单中的 after="
+                elif non_retry_hints:
+                    fix = f"{'；'.join(non_retry_hints)}；或按需执行 {rm_cmd} / 修改清单中的 after="
+                else:
+                    fix = f"请按需执行 {'、'.join(retry_cmds)}、{rm_cmd} 或修改清单中的 after="
             elif stall["dep"] == "cycle":
-                fix = f"请按需执行 {rm_cmd} 或修改清单中的 after= 与任务顺序"
+                cyc_seed = (ln.get("cycles") or [None])[0] or "<阻塞任务>"
+                cyc_rm = f"{rm_base} --job {cyc_seed} --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
+                fix = f"请先用 {cyc_rm}，或修改清单中的 after= 与任务顺序"
             else:
                 fix = f"请核对上游清单是否已登记，或按需执行 {rm_cmd} / 修改清单中的 after="
             # key 升级为 dep:<qid>:<head>:stall:<dep>：cycle 仍以 :cycle 结尾兼容 cycle_wake_key 去重，

@@ -15,14 +15,18 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import api as A
+from labmon import caps as CP
 from labmon import collect as C
 from labmon import config as CF
+from labmon import ephemeral as EP
 from labmon import overview as O
 from labmon import pool as PO
 from labmon import probe as P
+from labmon import projects as PJ
 from labmon import store as DB
 from labmon import waits as W
 from labmon.state import save_json
+from labmon.worker import ops as WOPS
 from labmon.worker import pure as WP
 from tests.fixtures import Hosts
 
@@ -95,10 +99,10 @@ class AggregateAndStallUnitTest(unittest.TestCase):
         self.assertIs(C.DEAD_DEPS, WP.DEAD_DEPS)
         self.assertIs(W.DEAD_DEPS, WP.DEAD_DEPS)
         self.assertIs(PO.DEAD_DEPS, WP.DEAD_DEPS)
-        # api._lane_state 在 cycle 停摆时不建议 queue retry
+        # api._lane_state 在 cycle 停摆时不建议 queue retry，且提示 --cascade-after --dry-run
         cyc_state = A._lane_state({"par": 2, "dep": "cycle", "bad": {"c1": "环", "c2": "环"}, "running_n": 0, "unfinished": 3})
         self.assertIn("依赖死锁占满", cyc_state)
-        self.assertIn("labmon queue rm", cyc_state)
+        self.assertIn("labmon queue rm --cascade-after --dry-run", cyc_state)
         self.assertNotIn("labmon queue retry", cyc_state)
 
     def test_aggregate_priority_and_shared_determinism(self):
@@ -662,6 +666,312 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             # failed:prep 是任务失败告警（独立于 cycle），但 cycle_wake_key 绝不二次唤醒
             self.assertNotIn(wakes[0]["key"], second)
             self.assertFalse(any(k.startswith("cycle:") or k.startswith("dep:") for k in second), second)
+
+    def test_cycle_stall_rm_guidance_passes_real_op_queue_rm(self):
+        # Codex P2 回归：依赖环 c1<->c2 下单任务 queue rm 会被 op_queue_rm 409 下游保护拒绝；
+        # 停摆告警给出 --cascade-after --dry-run 预览指引，且按指引调用真实 op_queue_rm 可预览并成功破环。
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        mh_dir = Path(self.tmp.name) / "mh_cyc_rm"
+        mh_dir.mkdir(parents=True, exist_ok=True)
+        hosts = Hosts(mh_dir)
+        w1 = hosts.worker("m1")
+        w2 = hosts.worker("m2")
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
+        for w in (w1, w2):
+            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q, = hosts.queues({"cyc": ["# labmon: par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"]}, "p1")
+        sh_dir = hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        (sh_dir / (hosts.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        os.makedirs(q["state"], exist_ok=True)
+        for w in (w1, w2):
+            w.peer_t = 0
+            w.tick(w.registry(), True)
+        st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
+        glob_hosts = [
+            {"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": st1},
+            {"id": "m2", "label": "m2（A100）", "ok": True, "worker_up": True, "status": st2},
+        ]
+        out_dir = Path(self.tmp.name) / "out_cyc_rm"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if use_pool:
+            snap = _build_shared_snap(Path(q["root"]), {"m1": glob_hosts[0], "m2": glob_hosts[1]}, out_dir=out_dir, t=time.time(), par=2, pid=sid)
+        else:
+            hf = out_dir / "hosts_cyc_rm.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+                '[[hosts]]\nid = "m2"\nlabel = "m2（A100）"\nworker_home = "/shared/wh"\n',
+                encoding="utf-8",
+            )
+            raw_q = P.queue_gpu_queue({"id": "cyc_lane", "type": "gpu_queue", "root": q["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+            probes = {
+                "domain": (None, None),
+                "m1": ({"t": time.time(), "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"cyc_lane": raw_q}, "errors": []}, None),
+            }
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+                base_cfg = CF.load(out_dir / "m_cyc_rm.toml", text='id = "p1"\ntitle = "环移除测试"\ninterval = 60\n')
+                cfg_dom = CF.with_queues(base_cfg, [{
+                    "id": "cyc_lane", "name": "共享队列", "host": "domain", "reg_home": "/shared/wh",
+                    "type": "gpu_queue", "root": q["root"], "jobs": "jobs/q.txt", "logs": "logs",
+                    "reg_shared": "domain", "project": "p1",
+                }])
+                with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1", "m2"}, "returned": set()}), \
+                     mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                    snap = C.build(cfg_dom, probes, out_dir, glob_snap={"t": time.time(), "hosts": glob_hosts})
+        dep_al = [a for a in snap["alerts"] if a["key"].endswith(":stall:cycle")]
+        self.assertEqual(len(dep_al), 1, snap["alerts"])
+        msg = dep_al[0]["msg"]
+        self.assertIn(f"labmon queue rm {host_id} jobs/q.txt --project p1 --root {shlex.quote(q['root'])} --job c1 --cascade-after --dry-run", msg)
+        self.assertIn("多个 --job 指定完整待删依赖闭包", msg)
+
+        # 真实 worker.ops.op_queue_rm 验证：单删 c1 被 409 下游保护拒绝，按指引加 cascade_after 可预览并移除整个环
+        rejected = WOPS.op_queue_rm({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1", "names": ["c1"]})
+        self.assertFalse(rejected.get("ok"))
+        self.assertEqual(rejected.get("code"), 409)
+        self.assertIn("禁止漏删下游", rejected.get("error", ""))
+
+        preview = WOPS.op_queue_rm({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1", "names": ["c1"], "cascade_after": True, "dry_run": True})
+        self.assertTrue(preview.get("ok"), preview)
+        self.assertTrue(preview.get("dry_run"))
+        self.assertEqual(preview.get("removed"), ["c1", "c2"])
+        self.assertEqual(preview.get("cascaded"), ["c2"])
+        self.assertEqual(preview.get("remaining"), 1)
+        # dry-run 不改盘
+        self.assertIn("c1|", (Path(q["root"]) / "jobs" / "q.txt").read_text(encoding="utf-8"))
+
+        applied = WOPS.op_queue_rm({"root": q["root"], "jobs": "jobs/q.txt", "project": "p1", "names": ["c1"], "cascade_after": True, "dry_run": False})
+        self.assertTrue(applied.get("ok"), applied)
+        self.assertEqual(applied.get("removed"), ["c1", "c2"])
+        self.assertEqual(applied.get("remaining"), 1)
+        after_txt = (Path(q["root"]) / "jobs" / "q.txt").read_text(encoding="utf-8")
+        self.assertNotIn("c1|", after_txt)
+        self.assertNotIn("c2|", after_txt)
+        self.assertIn("tail1|", after_txt)
+
+    def test_dep_stall_retry_expands_all_four_failed_upstreams_and_skips_done(self):
+        # Codex P2 回归：≥4 个失败上游必须全部展开 --job（不截断 names[:3]），且跳过同项目已完成前置任务
+        now = time.time()
+        mh_dir = Path(self.tmp.name) / "mh_4up"
+        mh_dir.mkdir(parents=True, exist_ok=True)
+        hosts = Hosts(mh_dir)
+        w1 = hosts.worker("m1")
+        w2 = hosts.worker("m2")
+        use_pool = os.name != "nt"
+        sid = "demo" if use_pool else "domain"
+        host_id = f"pool:{sid}" if use_pool else "domain"
+        sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
+        for w in (w1, w2):
+            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        q_up, q_dn = hosts.queues(
+            {
+                "up": ["prep_ok|echo ok", "prep1|echo 1", "prep2|echo 2", "prep3|echo 3", "prep4|echo 4"],
+                "dn": [
+                    "# labmon: par=2",
+                    "b1|echo b1  # after=prep_ok,prep1,prep2",
+                    "b2|echo b2  # after=prep3,prep4",
+                    "free1|echo free",
+                ],
+            },
+            "p1",
+        )
+        os.makedirs(q_up["state"], exist_ok=True)
+        os.makedirs(q_dn["state"], exist_ok=True)
+        Path(q_up["state"], "prep_ok.done").write_text("", encoding="utf-8")
+        for n in ("prep1", "prep2", "prep3", "prep4"):
+            Path(q_up["state"], f"{n}.failed").write_text("", encoding="utf-8")
+        # 上游登记到 m1，下游登记到共享车道
+        up_reg = hosts.home / "hosts" / "m1" / "queues"
+        up_reg.mkdir(parents=True, exist_ok=True)
+        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        sh_dir = hosts.home / "hosts" / host_id / "shared"
+        sh_dir.mkdir(parents=True, exist_ok=True)
+        (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
+            json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
+        )
+        for w in (w1, w2):
+            w.peer_t = 0
+            w.tick(w.registry(), True)
+        st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
+        glob_hosts = [
+            {"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": st1},
+            {"id": "m2", "label": "m2（A100）", "ok": True, "worker_up": True, "status": st2},
+        ]
+        out_dir = Path(self.tmp.name) / "out_4up"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        hf = out_dir / "hosts_4up.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+            '[[hosts]]\nid = "m2"\nlabel = "m2（A100）"\nworker_home = "/shared/wh"\n'
+            + (f'[pools.{sid}]\nlabel = "算力池 {sid}"\nhosts = ["m1", "m2"]\n' if use_pool else ""),
+            encoding="utf-8",
+        )
+        raw_up = P.queue_gpu_queue({"id": "up_lane", "type": "gpu_queue", "root": q_up["root"], "jobs": "jobs/q.txt", "logs": "logs", "me": "m1"})
+        raw_dn = P.queue_gpu_queue({"id": "dn_lane", "type": "gpu_queue", "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+        probes = {
+            host_id: (None, None),
+            "m1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"up_lane": raw_up, "dn_lane": raw_dn}, "errors": []}, None),
+            "m2": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"dn_lane": raw_dn}, "errors": []}, None),
+        }
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+            base_cfg = CF.load(out_dir / "m_4up.toml", text='id = "p1"\ntitle = "四上游展开测试"\ninterval = 60\n')
+            dn_q = {
+                "id": "dn_lane", "name": "共享训练", "host": host_id, "type": "gpu_queue",
+                "root": q_dn["root"], "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": sid, "project": "p1",
+            }
+            if not use_pool:
+                dn_q["reg_home"] = "/shared/wh"
+            cfg = CF.with_queues(base_cfg, [
+                {"id": "up_lane", "name": "上游准备", "host": "m1", "type": "gpu_queue", "root": q_up["root"], "jobs": "jobs/q.txt", "logs": "logs", "project": "p1"},
+                dn_q,
+            ])
+            with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1", "m2"}, "returned": set()}), \
+                 mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                snap = C.build(cfg, probes, out_dir, glob_snap={"t": now, "hosts": glob_hosts})
+        dep_al = [a for a in snap["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed"]
+        self.assertEqual(len(dep_al), 1, snap["alerts"])
+        msg = dep_al[0]["msg"]
+        self.assertIn(
+            f"labmon queue retry m1 jobs/q.txt --project p1 --root {shlex.quote(q_up['root'])} "
+            "--job prep1 --job prep2 --job prep3 --job prep4",
+            msg,
+        )
+        self.assertNotIn("--job prep_ok", msg)
+
+    def test_dep_stall_push_ephemeral_failed_upstream_skips_queue_retry(self):
+        # Codex P2 回归：推模式 ephemeral 上游失败经真实 EP.push() -> EP.as_probe() -> collect.build()，
+        # 按 caps.supports(..., "job_retry") 判定不可受控重跑，绝不输出 labmon queue retry，而是给出重新拉起提示；
+        # 混合上游（worker 清单 + 推模式临时实例）仅对支持 job_retry 的上游生成 labmon queue retry。
+        now = time.time()
+        st_dir = Path(self.tmp.name) / "eph_state"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        root_dn = Path(self.tmp.name) / "eph_dn"
+        _make_shared_queue_dir(
+            root_dn,
+            ["# par=2", "b1|echo 1  # after=prep_eph", "b2|echo 2  # after=prep_eph", "free1|echo 3"],
+        )
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(st_dir), "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}):
+            pdir = PJ.root() / "p1"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "monitor.toml").write_text('id = "p1"\ntitle = "临时上游测试"\n', encoding="utf-8")
+            res, _ = EP.push(
+                {
+                    "host_id": "colab-prep",
+                    "instance_id": "inst-eph-1",
+                    "project": "p1",
+                    "label": "Colab-Prep（T4）",
+                    "accel": "T4",
+                    "ttl_s": 3600,
+                    "phase": "grace",
+                    "jobs": [{"id": "prep_eph", "status": "failed", "rc": 1, "start_ts": now - 60, "end_ts": now - 10}],
+                },
+                who="alice", who_role="admin", t=now,
+            )
+            self.assertTrue(res.get("ok"), res)
+            ephs = EP.project_hosts("p1", now, hide_s=86400)
+            self.assertEqual([r["host_id"] for r in ephs], ["colab-prep"])
+
+            out_dir = Path(self.tmp.name) / "out_eph"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            hf = out_dir / "hosts_eph.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
+                '[[hosts]]\nid = "m2"\nlabel = "m2（A100）"\nworker_home = "/shared/wh"\n'
+                '[pools.demo]\nlabel = "算力池 demo"\nhosts = ["m1", "m2"]\n',
+                encoding="utf-8",
+            )
+            raw_dn = P.queue_gpu_queue({"id": "dn_lane", "type": "gpu_queue", "root": str(root_dn), "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+            wst = {
+                "m1": _member_entry("m1", root_dn, "jobs/q.txt", [
+                    {"root": str(root_dn), "queue": "jobs/q.txt", "name": "b1", "dep": "failed", "why": "等的 prep_eph 跑失败了"},
+                    {"root": str(root_dn), "queue": "jobs/q.txt", "name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"},
+                ], par=2, t=now),
+            }
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+                base_cfg = CF.load(out_dir / "m_eph.toml", text='id = "p1"\ntitle = "临时上游测试"\ninterval = 60\n')
+                cfg = CF.with_queues(base_cfg, [{
+                    "id": "dn_lane", "name": "共享训练", "host": "pool:demo", "type": "gpu_queue",
+                    "root": str(root_dn), "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": "demo", "project": "p1",
+                }])
+                # 按真实主流程注入推模式临时主机与展示车道（带 root=ephemeral/colab-prep, jobs=ephemeral）
+                rec = ephs[0]
+                eph_host = {
+                    "id": rec["host_id"], "label": rec.get("label") or rec["host_id"], "ephemeral": True,
+                    "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": "",
+                }
+                self.assertFalse(CP.supports(CP.host_caps(eph_host), "job_retry")[0])
+                eph_q = {
+                    "id": f"ephemeral:{rec['host_id']}", "name": rec.get("label") or rec["host_id"],
+                    "host": rec["host_id"], "root": f"ephemeral/{rec['host_id']}", "jobs": EP.EPHEMERAL_QUEUE,
+                    "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                    "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": "",
+                }
+                ecfg = dict(cfg, hosts=list(cfg["hosts"]) + [eph_host], queues=list(cfg["queues"]) + [eph_q])
+                probes = {
+                    "pool:demo": (None, None),
+                    "m1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"dn_lane": raw_dn}, "errors": []}, None),
+                    "m2": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"dn_lane": raw_dn}, "errors": []}, None),
+                    "colab-prep": EP.as_probe("colab-prep", now),
+                }
+                with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1"}, "returned": set()}), \
+                     mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                    snap = C.build(ecfg, probes, out_dir, glob_snap={"t": now, "hosts": list(wst.values())})
+
+            dep_al = [a for a in snap["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed"]
+            self.assertEqual(len(dep_al), 1, snap["alerts"])
+            msg = dep_al[0]["msg"]
+            self.assertNotIn("labmon queue retry", msg)
+            self.assertIn("colab-prep", msg)
+            self.assertIn("临时实例未运行 worker 清单队列，不支持受控重跑", msg)
+            self.assertIn("重新拉起实例或重新提交该上游任务", msg)
+            # waits.job_state 对推模式临时实例失败任务同样不生成 labmon queue retry
+            jst_eph = W.job_state(snap, "prep_eph", [])
+            self.assertEqual(jst_eph["st"], "failed")
+            self.assertNotIn("labmon queue retry", jst_eph["text"])
+
+            # 混合上游：b1 依赖 worker 清单 prep_w，b2 依赖推模式临时实例 prep_eph
+            root_w = Path(self.tmp.name) / "eph_up_w"
+            _make_shared_queue_dir(root_w, ["prep_w|echo fail"], failed=("prep_w",))
+            _make_shared_queue_dir(
+                root_dn,
+                ["# par=2", "b1|echo 1  # after=prep_w", "b2|echo 2  # after=prep_eph", "free1|echo 3"],
+            )
+            raw_w = P.queue_gpu_queue({"id": "w_lane", "type": "gpu_queue", "root": str(root_w), "jobs": "jobs/q.txt", "logs": "logs", "me": "m1"})
+            raw_dn_mix = P.queue_gpu_queue({"id": "dn_lane", "type": "gpu_queue", "root": str(root_dn), "jobs": "jobs/q.txt", "logs": "logs", "readonly": True, "me": "m1"})
+            wst_mix = {
+                "m1": _member_entry("m1", root_dn, "jobs/q.txt", [
+                    {"root": str(root_dn), "queue": "jobs/q.txt", "name": "b1", "dep": "failed", "why": "等的 prep_w 跑失败了"},
+                    {"root": str(root_dn), "queue": "jobs/q.txt", "name": "b2", "dep": "failed", "why": "等的 prep_eph 跑失败了"},
+                ], par=2, t=now),
+            }
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+                cfg_mix = CF.with_queues(base_cfg, [
+                    {"id": "w_lane", "name": "常驻准备", "host": "m1", "type": "gpu_queue", "root": str(root_w), "jobs": "jobs/q.txt", "logs": "logs", "project": "p1"},
+                    {"id": "dn_lane", "name": "共享训练", "host": "pool:demo", "type": "gpu_queue", "root": str(root_dn), "jobs": "jobs/q.txt", "logs": "logs", "reg_shared": "demo", "project": "p1"},
+                ])
+                ecfg_mix = dict(cfg_mix, hosts=list(cfg_mix["hosts"]) + [eph_host], queues=list(cfg_mix["queues"]) + [eph_q])
+                probes_mix = {
+                    "pool:demo": (None, None),
+                    "m1": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"w_lane": raw_w, "dn_lane": raw_dn_mix}, "errors": []}, None),
+                    "m2": ({"t": now, "gpu": [], "gpu_procs": [], "mounts": [], "checks": [], "queues": {"dn_lane": raw_dn_mix}, "errors": []}, None),
+                    "colab-prep": EP.as_probe("colab-prep", now),
+                }
+                with mock.patch.object(C.PO, "claim_view", return_value={"live": {"m1"}, "returned": set()}), \
+                     mock.patch.object(C.EP, "duplicate_jobs", return_value={}):
+                    snap_mix = C.build(ecfg_mix, probes_mix, out_dir, glob_snap={"t": now, "hosts": list(wst_mix.values())})
+            dep_mix = [a for a in snap_mix["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed"]
+            self.assertEqual(len(dep_mix), 1, snap_mix["alerts"])
+            mix_msg = dep_mix[0]["msg"]
+            self.assertIn(f"labmon queue retry m1 jobs/q.txt --project p1 --root {shlex.quote(str(root_w))} --job prep_w", mix_msg)
+            self.assertNotIn("labmon queue retry colab-prep", mix_msg)
+            self.assertIn("上游 prep_eph 位于 colab-prep", mix_msg)
 
 
 if __name__ == "__main__":

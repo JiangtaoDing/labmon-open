@@ -967,11 +967,11 @@ def _lane_state(ln: dict) -> str:
         kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
         behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
         if stall["dep"] == "cycle":
-            hint_s = "可移除阻塞行 labmon queue rm 或修改 after= 与任务顺序"
+            hint_s = "可先用 labmon queue rm --cascade-after --dry-run 预览并移除阻塞环（或用多个 --job 指定完整依赖闭包），或修改 after= 与任务顺序"
         elif stall["dep"] == "missing":
-            hint_s = "请核对上游清单是否已登记、移除阻塞行 labmon queue rm 或修改 after="
+            hint_s = "请核对上游清单是否已登记、用 labmon queue rm --cascade-after --dry-run 预览并移除阻塞行或修改 after="
         else:
-            hint_s = "可重跑上游 labmon queue retry、移除阻塞行 labmon queue rm 或修改 after="
+            hint_s = "可重跑上游（支持清单队列的主机用 labmon queue retry；推模式临时实例请重新拉起）、用 labmon queue rm --cascade-after --dry-run 预览并移除阻塞行或修改 after="
         dep = f"并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 停摆{behind_s}；{hint_s}）"
     else:
         dep = {"failed": "队首等的任务跑失败了", "missing": "队首等的任务找不到", "cycle": "队首的依赖成环"}.get(ln.get("dep") or "")
