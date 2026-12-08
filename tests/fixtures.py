@@ -60,8 +60,16 @@ _serve._MIGRATE["started"] = True   # 测试里工作台一轮不起后台迁移
 from labmon.worker import osutil as _worker_osutil  # noqa: E402
 
 
+def _on_sigterm(signum: int, _frame) -> None:
+    """收到 SIGTERM 时停止所有活跃 unittest TestResult 并转为 SystemExit，既执行当前用例 addCleanup 又不再继续后续用例。"""
+    import unittest.signals as _usig
+    for res in list(_usig._results.keys()):
+        res.stop()
+    raise SystemExit(128 + signum)
+
+
 def _install_sigterm_cleanup() -> None:
-    """在测试主线程把默认 SIGTERM 转为 SystemExit，使超时或外部温和终止能正常走完 addCleanup 清理临时目录与子进程。"""
+    """在测试主线程把默认 SIGTERM 转为温和退出，使超时或外部终止既走完 addCleanup 又立即中止测试套件。"""
     if not hasattr(signal, "SIGTERM"):
         return
     if threading.current_thread() is not threading.main_thread():
@@ -69,7 +77,7 @@ def _install_sigterm_cleanup() -> None:
     try:
         if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
             return
-        signal.signal(signal.SIGTERM, lambda signum, _frame: (_ for _ in ()).throw(SystemExit(128 + signum)))
+        signal.signal(signal.SIGTERM, _on_sigterm)
     except (OSError, ValueError):
         pass
 

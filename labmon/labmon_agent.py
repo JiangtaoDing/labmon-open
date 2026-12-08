@@ -3003,41 +3003,18 @@ def _stop_file_matches(path: str, my_pid: int, started_at: float) -> bool:
 
 
 def _parent_guard_from_env(worker_home: Optional[str] = None, env: Optional[Dict[str, str]] = None, now: Optional[float] = None) -> Optional[dict]:
-    """解析测试显式注入的父进程存活与最长存活守卫：优先复用唯一实现 worker.osutil.parent_guard_from_env，无共享模块时薄兜底。"""
+    """解析测试显式注入的父进程存活与最长存活守卫：严格委托唯一实现 worker.osutil.parent_guard_from_env，不维护第二份规则。"""
     osutil = _load_worker_osutil(worker_home)
     if osutil is not None and hasattr(osutil, "parent_guard_from_env"):
         try:
             return osutil.parent_guard_from_env(env=env, now=now)
         except Exception:  # noqa: BLE001
-            pass
-    src = os.environ if env is None else env
-    parent_pid = None
-    raw_pid = (src.get("LABMON_PARENT_PID") or "").strip()
-    if raw_pid:
-        try:
-            v = int(raw_pid)
-            if v > 1 and v != os.getpid():
-                parent_pid = v
-        except ValueError:
-            pass
-    max_life_s = None
-    raw_life = (src.get("LABMON_MAX_LIFE_S") or "").strip()
-    if raw_life:
-        try:
-            v = float(raw_life)
-            if v > 0 and v == v and v != float("inf"):
-                max_life_s = v
-        except ValueError:
-            pass
-    if parent_pid is None and max_life_s is None:
-        return None
-    t0 = time.monotonic() if now is None else float(now)
-    deadline = (t0 + max_life_s) if max_life_s is not None else None
-    return {"parent_pid": parent_pid, "max_life_s": max_life_s, "deadline": deadline}
+            return None
+    return None
 
 
 def _parent_guard_reason(guard: Optional[dict], worker_home: Optional[str] = None, now: Optional[float] = None) -> Optional[str]:
-    """检测测试守卫是否触发退出：优先复用唯一实现 worker.osutil.parent_guard_reason，无共享模块时薄兜底。"""
+    """检测测试守卫是否触发退出：严格委托唯一实现 worker.osutil.parent_guard_reason，不维护第二份规则。"""
     if not guard:
         return None
     osutil = _load_worker_osutil(worker_home)
@@ -3045,15 +3022,7 @@ def _parent_guard_reason(guard: Optional[dict], worker_home: Optional[str] = Non
         try:
             return osutil.parent_guard_reason(guard, now=now)
         except Exception:  # noqa: BLE001
-            pass
-    ppid = guard.get("parent_pid")
-    if ppid is not None and not _pid_alive(ppid, worker_home=worker_home):
-        return "父进程已退出（LABMON_PARENT_PID=%d）" % ppid
-    deadline = guard.get("deadline")
-    if deadline is not None:
-        cur = time.monotonic() if now is None else float(now)
-        if cur >= deadline:
-            return "超过测试最长存活上限（LABMON_MAX_LIFE_S=%.1fs）" % guard["max_life_s"]
+            return None
     return None
 
 

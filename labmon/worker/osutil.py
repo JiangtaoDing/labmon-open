@@ -454,15 +454,51 @@ class WinJob:
                 pass
 
 
-def is_pid_alive(pid):
-    """检查单个 PID 是否存活（跨平台唯一实现）。"""
+def _is_pid_zombie(pid):
+    """POSIX 下检测存活 PID 是否已进入僵尸/终结态（Z/X）；Windows 无僵尸态直接返回 False。"""
+    if is_windows() or not isinstance(pid, int) or pid <= 0:
+        return False
+    stat_path = "/proc/%d/stat" % pid
+    try:
+        with open(stat_path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        rp = raw.rfind(")")
+        if rp != -1:
+            rest = raw[rp + 1:].lstrip()
+            return bool(rest) and rest[0] in ("Z", "X")
+        return False
+    except FileNotFoundError:
+        if os.path.isdir("/proc"):
+            # /proc 挂载但该 PID 目录已消失，进程已彻底结束
+            return True
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if r.returncode == 0:
+            st = (r.stdout or "").strip()
+            return bool(st) and st[0].upper() == "Z"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def is_pid_alive(pid, *, treat_zombie_dead=False):
+    """检查单个 PID 是否存活（跨平台唯一实现）。treat_zombie_dead=True 时将 POSIX 僵尸进程视为已退出。"""
     if not isinstance(pid, int) or pid <= 0:
         return False
     if not is_windows():
         try:
             os.kill(pid, 0)
+            if treat_zombie_dead and _is_pid_zombie(pid):
+                return False
             return True
         except PermissionError:
+            if treat_zombie_dead and _is_pid_zombie(pid):
+                return False
             return True
         except OSError:
             return False
@@ -720,8 +756,11 @@ def parent_guard_reason(guard, now=None, alive_fn=None):
         return None
     ppid = guard.get("parent_pid")
     if ppid is not None:
-        chk = is_pid_alive if alive_fn is None else alive_fn
-        if not chk(ppid):
+        if alive_fn is None:
+            alive = is_pid_alive(ppid, treat_zombie_dead=True)
+        else:
+            alive = alive_fn(ppid)
+        if not alive:
             return "父进程已退出（LABMON_PARENT_PID=%d）" % ppid
     deadline = guard.get("deadline")
     if deadline is not None:

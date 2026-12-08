@@ -62,18 +62,34 @@ class ParentGuardUnitTest(unittest.TestCase):
         self.assertIsNotNone(why_life)
         self.assertIn("2.5s", why_life)
 
-    def test_agent_fallback_matches_osutil_when_standalone(self):
+    def test_agent_delegates_to_single_osutil_implementation(self):
+        """labmon_agent 严格复用唯一实现 worker.osutil，无共享模块时安全返回 None，不维护第二份规则。"""
         env = {"LABMON_PARENT_PID": "55555", "LABMON_MAX_LIFE_S": "1.5"}
+        g = LA._parent_guard_from_env(worker_home=None, env=env, now=50.0)
+        self.assertEqual(g, {"parent_pid": 55555, "max_life_s": 1.5, "deadline": 51.5})
         with mock.patch.object(LA, "_load_worker_osutil", return_value=None):
-            g = LA._parent_guard_from_env(worker_home=None, env=env, now=50.0)
-            self.assertEqual(g, {"parent_pid": 55555, "max_life_s": 1.5, "deadline": 51.5})
-            with mock.patch.object(LA, "_pid_alive", return_value=True):
-                self.assertIsNone(LA._parent_guard_reason(g, worker_home=None, now=51.0))
-                why_life = LA._parent_guard_reason(g, worker_home=None, now=51.5)
-                self.assertIn("1.5s", why_life or "")
-            with mock.patch.object(LA, "_pid_alive", return_value=False):
-                why_dead = LA._parent_guard_reason(g, worker_home=None, now=50.5)
-                self.assertIn("55555", why_dead or "")
+            self.assertIsNone(LA._parent_guard_from_env(worker_home=None, env=env, now=50.0))
+            self.assertIsNone(LA._parent_guard_reason(g, worker_home=None, now=51.5))
+
+    def test_zombie_parent_treated_as_dead(self):
+        """POSIX 上处于 Z/X 状态的 zombie 父进程即使 os.kill(pid, 0) 成功，也必须被守卫判定为已退出。"""
+        with mock.patch.object(WOS, "is_windows", return_value=False), \
+             mock.patch.object(WOS.os, "kill", return_value=None), \
+             mock.patch.object(WOS, "_is_pid_zombie", return_value=True):
+            self.assertTrue(WOS.is_pid_alive(77777))
+            self.assertFalse(WOS.is_pid_alive(77777, treat_zombie_dead=True))
+            g = WOS.parent_guard_from_env({"LABMON_PARENT_PID": "77777"}, now=10.0)
+            why = WOS.parent_guard_reason(g, now=10.0)
+            self.assertIn("77777", why or "")
+
+        # 覆盖 /proc/<pid>/stat 解析（含进程名带空格与右括号的边界）
+        stat_z = "77777 (my ) proc) Z 1 77777 77777 0 -1 4194304\n"
+        stat_s = "77777 (my ) proc) S 1 77777 77777 0 -1 4194304\n"
+        with mock.patch.object(WOS, "is_windows", return_value=False):
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat_z)):
+                self.assertTrue(WOS._is_pid_zombie(77777))
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat_s)):
+                self.assertFalse(WOS._is_pid_zombie(77777))
 
 
 class DetachedWorkerParentGuardTest(unittest.TestCase):
@@ -142,6 +158,28 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
         wlog = (hdir / "worker.log").read_text(encoding="utf-8", errors="replace")
         self.assertIn("worker 守卫退出", wlog)
 
+    def test_detached_worker_exits_when_parent_is_unreaped_zombie(self):
+        """POSIX 回归：父进程被强杀但尚未被上层 wait() 回收（保持 zombie Z 状态）时，detached worker 也必须立即识别并退出。"""
+        if os.name == "nt":
+            self.skipTest("POSIX zombie 进程回归测试")
+        tmp = FX.mkdtemp(self, prefix="labmon-guard-zombie-", procs=True)
+        parent = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (parent.kill() if parent.poll() is None else None, parent.wait(timeout=5)))
+
+        wk, hdir = self._spawn_detached_worker(tmp, "guard-z", {"LABMON_PARENT_PID": str(parent.pid)})
+        pid_file = hdir / "worker.pid"
+        self.assertTrue(_wait_until(lambda: pid_file.is_file(), timeout=10.0), "worker 未按预期启动")
+
+        # 故意只 kill 不 wait，使 parent 维持 zombie 状态
+        parent.kill()
+        self.assertTrue(_wait_until(lambda: WOS._is_pid_zombie(parent.pid), timeout=5.0), "被杀子进程未进入 zombie 态")
+        self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0), "父进程为未回收 zombie 时 detached worker 未自动退出")
+        self.assertEqual(wk.returncode, 0)
+        self.assertFalse(pid_file.exists(), "优雅退出后应清理 worker.pid")
+
     def test_detached_worker_exits_on_max_life_s(self):
         """验证 LABMON_MAX_LIFE_S 兜底生效：即使父进程仍存活，到期后 detached worker 自动优雅退出。"""
         tmp = FX.mkdtemp(self, prefix="labmon-guard-life-", procs=True)
@@ -172,10 +210,12 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
 
 
 class AgentParentGuardTest(unittest.TestCase):
-    """验证 LabmonAgent.run_forever() 复用同一守卫口径并在触发后优雅退出。"""
+    """验证 LabmonAgent.run_forever() 复用同一守卫口径并在触发后优雅退出，且严格隔离用户级状态目录。"""
 
     def test_agent_run_forever_exits_on_max_life_guard(self):
         tmp = FX.mkdtemp(self, prefix="labmon-agent-guard-")
+        fake_home = tmp / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
         ag = LA.LabmonAgent(
             host_id="ag-guard",
             urls=["http://127.0.0.1:1"],
@@ -184,12 +224,18 @@ class AgentParentGuardTest(unittest.TestCase):
             data_root=str(tmp / "data"),
             interval=30.0,
         )
-        with mock.patch.dict(os.environ, {"LABMON_MAX_LIFE_S": "0.15"}, clear=False), \
+        with mock.patch.dict(os.environ, {
+            "HOME": str(fake_home),
+            "USERPROFILE": str(fake_home),
+            "LABMON_MAX_LIFE_S": "0.15",
+        }, clear=False), \
              mock.patch.object(ag, "sync_once", return_value=(True, 200)), \
              mock.patch.object(ag, "_poll_loop", return_value=None):
+            self.assertTrue(Path(LA._agent_state_dir()).resolve().is_relative_to(fake_home.resolve()))
             t0 = time.monotonic()
             rc = ag.run_forever()
             elapsed = time.monotonic() - t0
+            self.assertFalse(os.path.exists(LA._pid_file_path("ag-guard")))
         self.assertEqual(rc, 0)
         self.assertLess(elapsed, 3.0, f"Agent 守卫未及时退出：elapsed={elapsed:.2f}s")
 
@@ -248,6 +294,33 @@ class FixturesCleanupHelperTest(unittest.TestCase):
         self.assertTrue(created[0].exists())
         tc.doCleanups()
         self.assertFalse(created[0].exists())
+
+    def test_sigterm_handler_runs_cleanup_and_stops_suite(self):
+        """收到 SIGTERM 时既执行当前用例 addCleanup，又置 result.shouldStop=True 阻止后续用例继续执行。"""
+        import signal as _sig
+        import unittest.signals as _usig
+        import weakref
+
+        events: list[str] = []
+
+        class _Pair(unittest.TestCase):
+            def test_first(self):
+                self.addCleanup(events.append, "cleanup1")
+                events.append("run1")
+                FX._on_sigterm(getattr(_sig, "SIGTERM", 15), None)
+
+            def test_second(self):
+                events.append("run2")
+
+        suite = unittest.TestSuite([_Pair("test_first"), _Pair("test_second")])
+        res = unittest.TestResult()
+        # 隔离 _usig._results，避免把外层正在运行的真实 TextTestRunner 的 TestResult 一并 stop 掉
+        isolated_results: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        with mock.patch.object(_usig, "_results", isolated_results):
+            _usig.registerResult(res)
+            suite.run(res)
+        self.assertEqual(events, ["run1", "cleanup1"], f"SIGTERM 后必须执行清理且停止后续用例：{events}")
+        self.assertTrue(res.shouldStop, "SIGTERM 后 TestResult.shouldStop 必须置为 True")
 
 
 if __name__ == "__main__":
