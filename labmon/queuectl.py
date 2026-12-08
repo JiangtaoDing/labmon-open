@@ -1048,9 +1048,12 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     res = _run_remote(target["host"], target["home"], "queue_rm", {
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "names": clean_names,
+        **({"shared": True} if target.get("shared") else {}),
         **({"cascade_after": True} if cascade_after else {}),
         **({"dry_run": True} if dry_run else {}),
     }, ssh_fn=ssh_fn, who=who)
+    if dry_run and res.get("dry_run") is not True:
+        raise QueueError(502, "远端未确认 --dry-run 预览模式，请先升级远端 worker 包后重试")
 
     removed = list(res.get("removed") or clean_names)
     cascaded = list(res.get("cascaded") or [])

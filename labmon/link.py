@@ -376,6 +376,13 @@ class AgentLink(Link):
                 raise LinkError(e.code, e.msg) from e
         from . import agent as AG
         hid = str(self.host["id"])
+        if name == "queue_rm":
+            spec = payload or {}
+            if spec.get("dry_run") or spec.get("cascade_after"):
+                feat = "--dry-run 预览" if spec.get("dry_run") else "--cascade-after 级联移除"
+                why = AG.require_current_bundle(hid, feat)
+                if why:
+                    raise LinkError(409, why)
         eff_timeout = float(timeout) if timeout is not None else (
             AG.START_TIMEOUT_S if name == "worker_start" else AG.CMD_TIMEOUT_S
         )

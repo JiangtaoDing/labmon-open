@@ -445,10 +445,15 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     }
 
 
-def _list_removable_marks(st_dir, targets):
+def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=()):
     """枚举目标任务在状态目录中可清理的残留标记文件名（仅 .rc / .a<N>.rc / .failed / .verify，绝不动 .done）。
 
     op_queue_rm（真删与 --dry-run）与 op_queue_retry 共用唯一实现（#871）。
+    按完整任务名与队列类型区分归属：
+    - .rc / .failed / .verify 严格按完整任务名精确匹配；
+    - .a<N>.rc 仅在共享队列（shared=True 或状态目录存在 attempts.json）下生效，
+      且其完整基名（去掉 .rc）不属于保留任务（keep_names）或正在运行任务（cur），
+      避免清单中同时存在 train 与 train.a1 时误删 train.a1.rc。
     """
     tset = set(targets or ())
     if not tset or not st_dir or not os.path.isdir(st_dir):
@@ -457,16 +462,25 @@ def _list_removable_marks(st_dir, targets):
         entries = os.listdir(st_dir)
     except OSError:
         return []
+    is_shared = bool(shared) or ("attempts.json" in entries)
+    protected = set(keep_names or ()) | set(cur or ())
     found = []
     for fn in sorted(entries):
-        m = _ATTEMPT_RC_RE.match(fn)
-        if m and m.group(1) in tset:
-            found.append(fn)
-            continue
+        matched = False
         for ext in (".rc", ".failed", ".verify"):
             if fn.endswith(ext) and fn[:-len(ext)] in tset:
                 found.append(fn)
+                matched = True
                 break
+        if matched:
+            continue
+        if is_shared and fn.endswith(".rc"):
+            base = fn[:-3]
+            if base in protected:
+                continue
+            m = _ATTEMPT_RC_RE.match(fn)
+            if m and m.group(1) in tset:
+                found.append(fn)
     return found
 
 
@@ -487,6 +501,7 @@ def op_queue_rm(cfg, **_ctx):
     names = list(dict.fromkeys(cfg.get("names") or ()))
     cascade_after = bool(cfg.get("cascade_after"))
     dry_run = bool(cfg.get("dry_run"))
+    shared = bool(cfg.get("shared"))
     expect = cfg.get("expect")
     want = set(names)
     paths = _safe_list_paths(root, jobs)
@@ -542,7 +557,10 @@ def op_queue_rm(cfg, **_ctx):
                         % "、".join(downstream),
                     )
                 removed = list(names)
-        cleaned_marks = _list_removable_marks(st_dir, want) if expect is None else []
+        cleaned_marks = (
+            _list_removable_marks(st_dir, want, shared=shared, keep_names=present - want, cur=cur)
+            if expect is None else []
+        )
         drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
         raw_lines = txt.splitlines()
         kept = [line for i, line in enumerate(raw_lines) if i not in drop_idx]
@@ -636,7 +654,10 @@ def op_queue_retry(cfg, **_ctx):
                     os.remove(cf)
                 except FileNotFoundError:
                     pass
-        _remove_marks(st_dir, _list_removable_marks(st_dir, targets))
+        _remove_marks(
+            st_dir,
+            _list_removable_marks(st_dir, targets, shared=shared, keep_names=present - set(targets), cur=cur_after),
+        )
         st0 = os.stat(jp)
         os.utime(jp, None)
         if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:
