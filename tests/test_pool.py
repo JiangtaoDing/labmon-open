@@ -2501,6 +2501,183 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
                          ("h1", True, 1))
 
+    def test_shared_consumers_includes_unclaimed_borrow_and_proj_events(self):
+        """#875 真实上游端到端集成（collect.build → serve.proj_events → page.html）：
+        验证 pool.shared_consumer_view 复用 claim_sources + consumes 并纳入同池/同盘已归还借用机及 [since, returned] 窗口，
+        经 collect.build() 真实产出 lane["consumers"] / lane["consumer_spans"]，直接喂给 serve.proj_events() 与 page.html 扫描线。"""
+        import re
+        import shutil
+        import subprocess
+        from labmon import collect as CL
+        from labmon import serve as SV
+
+        t_now = 1700010000.0
+        h_sec = 3600.0
+        ret_since = t_now - 5 * h_sec
+        ret_at = t_now - 1.3 * h_sec
+        brw_since = t_now - 0.5 * h_sec
+        hosts_cfg = [
+            {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
+            {"id": "h-brw", "label": "h-brw（同盘借用）", "worker_home": "/data/labmon",
+             "borrow": {"holder": "PEER", "since": brw_since, "for": ["pa"]}},
+            {"id": "h-ret", "label": "h-ret（已归还借用）", "worker_home": "/data/labmon", "users": ["alice"],
+             "returned": ret_at, "borrow": {"holder": "PEER2", "since": ret_since, "for": ["pa"]}},
+            {"id": "h-other", "label": "h-other（别处）", "worker_home": "/other/labmon"},
+        ]
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "members": ["alice"], "worker_home": "/data/labmon"}}
+        regs = [{"host": "pool:p1", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "p1"},
+        ]}]
+        # h1 掉线（无 status）、h-brw 在线带 CLAIM_CAP 但尚未认领过任务、h-ret 已归还、h-other 不在同盘
+        glob_snap = {
+            "hosts": [
+                {"id": "h1", "error": "SSH 超时", "worker_up": False, "status": None},
+                {"id": "h-brw", "error": None, "worker_up": True,
+                 "status": {"caps": [P.CLAIM_CAP], "shared_pools": [], "shared_lists": []}},
+            ],
+            "regs": regs,
+            "projects": [],
+            "colors": {},
+        }
+        cfg = {
+            "id": "pa", "title": "项目 A", "refresh": 60, "interval": 60, "history_hours": 24,
+            "markers": [], "groups": [], "auto_groups": False, "alerts": {"stale_min": 5, "disk_gb": 10, "gpu_idle_min": 15, "noprogress_min": 30, "log_silent_min": 30},
+            "hosts": [
+                {"id": "pool:p1", "label": "池1", "pool": True, "ssh": None, "returned": None, "mounts": [], "checks": []},
+                {"id": "h1", "label": "h1（池成员）", "ssh": None, "returned": None, "mounts": [], "checks": []},
+                {"id": "h-brw", "label": "h-brw（同盘借用）", "reader_only": True, "ssh": None, "returned": None, "mounts": [], "checks": []},
+            ],
+            "queues": [
+                {"id": "ps/jobs/s.txt", "host": "pool:p1", "read_via": "h-brw", "type": "gpu_queue", "root": "/data/pa", "jobs": "jobs/s.txt",
+                 "label": "车道 1", "discover": False, "project": "pa", "reg_shared": "p1", "state_dir": "state", "logs_dir": "logs", "par": 2},
+            ],
+        }
+        probes = {
+            "pool:p1": (None, None),
+            "h-brw": ({"t": t_now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {},
+                       "queues": {"ps/jobs/s.txt": {"jobs": [{"name": "j1", "est": 60, "done": False, "failed": False}],
+                                                    "current": None, "activity": t_now - 100}}}, None),
+            "h1": (None, "SSH 超时"),
+        }
+        scope = lambda p: {"static_hosts": [], "pool_hosts": ["h1"], "borrowed_hosts": ["h-brw"], "pools": ["p1"]}  # noqa: E731
+        out_dir = Path(self.tmp.name) / "out_build_875"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(P.CF, "pools", return_value=pm), \
+                mock.patch.object(P.CF, "active_hosts", return_value=[h for h in hosts_cfg if not h.get("returned")]), \
+                mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.PJ, "compute_scope", side_effect=scope), \
+                mock.patch.object(P, "_member_projects", return_value=None), \
+                mock.patch.object(CL, "pools", return_value=pm), \
+                mock.patch.object(CL, "user_hosts", return_value=hosts_cfg):
+            snap = CL.build(cfg, probes, out_dir, lan={"ok": True}, glob_snap=glob_snap)
+
+        snap_host_ids = [h["id"] for h in snap["hosts"]]
+        self.assertNotIn("h-brw", snap_host_ids)
+        self.assertNotIn("h-ret", snap_host_ids)
+        sh_lane = next((ln for ln in snap["lanes"] if ln.get("id") == "ps/jobs/s.txt"), None)
+        self.assertIsNotNone(sh_lane, snap["lanes"])
+        self.assertEqual(sh_lane.get("consumers"), ["h-brw", "h-ret", "h1"])
+        self.assertEqual(sh_lane.get("consumer_spans"), {
+            "h-brw": [brw_since, None],
+            "h-ret": [ret_since, ret_at],
+        })
+
+        # 直接把真实 collect.build() 产出的 snap 喂给 serve.proj_events()
+        fake_proj = mock.MagicMock()
+        fake_proj.id = "pa"
+        fake_proj.snapshot.return_value = snap
+        captured = {}
+        with mock.patch.object(SV.U, "owner_of", return_value="alice"), \
+                mock.patch.object(SV, "snapshot", return_value=glob_snap), \
+                mock.patch.object(SV, "user_hosts", return_value=hosts_cfg), \
+                mock.patch.object(SV, "project_host_events", side_effect=lambda pid, hs, *a, **k: captured.setdefault("hs", list(hs)) and {}):
+            SV.proj_events(fake_proj, days=7)
+        for hid in ("h-brw", "h-ret", "h1"):
+            self.assertIn(hid, captured["hs"])
+
+        # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标全池掉线、归还后精准归因
+        if shutil.which("node"):
+            snap["generated"] = t_now
+            page_html = CL.render_page("page.html", snap)
+            pg_js = re.search(r"<script>([\s\S]*)</script>", page_html).group(1)
+            js_path = out_dir / "page.js"
+            snap_path = out_dir / "snap.json"
+            ev_path = out_dir / "ev.json"
+            js_path.write_text(pg_js, encoding="utf-8")
+            snap_path.write_text(json.dumps(snap), encoding="utf-8")
+            ev_path.write_text(json.dumps({
+                "colors": {}, "occ": {},
+                "events": {
+                    "h1": [{"t": t_now - 1.9 * h_sec, "kind": "host_down", "host": "h1", "msg": "h1 掉线"},
+                           {"t": t_now - 1.0 * h_sec, "kind": "host_up", "host": "h1", "msg": "h1 恢复"}],
+                    "h-ret": [], "h-brw": [],
+                },
+            }), encoding="utf-8")
+            dom_js = Path(__file__).resolve().parent / "pages" / "dom.js"
+            node_code = (
+                "const fs=require('fs'),{mkCtx,run,freezeClock}=require(process.argv[1]);"
+                "const snap=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));"
+                "const ev=JSON.parse(fs.readFileSync(process.argv[4],'utf8'));"
+                "freezeClock(snap.generated*1000);"
+                "const C=mkCtx(fs.readFileSync(process.argv[2],'utf8'),snap,{filename:'page.js'});"
+                "C.EV0=ev; run(C,'EV=EV0; render();');"
+                "const w=run(C,`gapWhy(D.lanes.find(l=>l.id==='ps/jobs/s.txt'),${Number(process.argv[5])},${Number(process.argv[6])},hostBands('pool:p1'))`);"
+                "console.log(JSON.stringify(w));"
+            )
+            out = subprocess.check_output(
+                ["node", "-e", node_code, str(dom_js), str(js_path), str(snap_path), str(ev_path),
+                 str(t_now - 2.0 * h_sec), str(t_now - 0.8 * h_sec)],
+                text=True, encoding="utf-8",
+            )
+            why = json.loads(out)
+            self.assertEqual(len(why), 1, why)
+            self.assertEqual(why[0]["short"], "全池掉线", why)
+            self.assertAlmostEqual(why[0]["t0"], ret_at, places=1)
+            self.assertAlmostEqual(why[0]["t1"], t_now - 1.0 * h_sec, places=1)
+
+        # hosts.toml 池配置异常（ConfigError）时不中断采集，温和降级从 wst 的 consumes 汇总在线消费机
+        wst_fallback = {"h2": {"id": "h2", "status": {"shared_pools": ["p1"]}}}
+        with mock.patch.object(P.CF, "pools", side_effect=P.CF.ConfigError("bad pool")), \
+                mock.patch.object(P.CF, "active_hosts", side_effect=P.CF.ConfigError("bad hosts")), \
+                mock.patch.object(P.CF, "all_hosts", side_effect=P.CF.ConfigError("bad hosts")):
+            self.assertEqual(P.shared_consumers("p1", "pa", wst_fallback), ["h2"])
+
+        # 独立兜底复核 P1-1 + P2-1 回归：
+        # 1) 管理员归还 borrow_for=None 的私借机（users=[]）不得泄露到普通用户 alice 的项目 consumers/consumer_spans；
+        # 2) 非池成员项目不得看到已归还池成员；
+        # 3) returned=True（无有限时间戳）的归还机即使 wst 仍残留 shared_pools，也不得进入 consumers/consumer_spans
+        alice_ident = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
+        bob_ident = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k")
+        sec_hosts = [
+            {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
+            {"id": "h-admin-ret", "label": "h-admin-ret（管理员私借已还）", "worker_home": "/data/labmon",
+             "users": [], "returned": ret_at, "borrow": {"holder": "PEER", "since": ret_since, "for": None}},
+            {"id": "h-bool-ret", "label": "h-bool-ret（无时间戳归还）", "worker_home": "/data/labmon",
+             "users": ["alice"], "returned": True, "borrow": {"holder": "PEER", "since": ret_since, "for": ["pa"]}},
+            {"id": "h-pool-ret", "label": "h-pool-ret（已归还池成员）", "worker_home": "/data/labmon",
+             "returned": ret_at},
+        ]
+        pm_sec = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1", "h-pool-ret"], "members": ["alice"], "worker_home": "/data/labmon"}}
+        wst_sec = {"h-bool-ret": {"id": "h-bool-ret", "status": {"shared_pools": ["p1"]}}}
+        with mock.patch.object(P.CF, "pools", return_value=pm_sec), \
+                mock.patch.object(P.CF, "all_hosts", return_value=sec_hosts), \
+                mock.patch.object(P.PJ, "_scope_actor", return_value=alice_ident), \
+                mock.patch.object(P, "_proj_member", side_effect=lambda proj, pcfg: proj == "pa"):
+            c_alice, sp_alice = P.shared_consumer_view("p1", "pa", wst_sec, regs=regs, include_returned=True)
+            self.assertNotIn("h-admin-ret", c_alice)
+            self.assertNotIn("h-admin-ret", sp_alice)
+            self.assertNotIn("h-bool-ret", c_alice)
+            self.assertNotIn("h-bool-ret", sp_alice)
+            self.assertIn("h-pool-ret", c_alice)
+        with mock.patch.object(P.CF, "pools", return_value=pm_sec), \
+                mock.patch.object(P.CF, "all_hosts", return_value=sec_hosts), \
+                mock.patch.object(P.PJ, "_scope_actor", return_value=bob_ident), \
+                mock.patch.object(P, "_proj_member", return_value=False):
+            c_bob, sp_bob = P.shared_consumer_view("p1", "p-outsider", wst_sec, regs=regs, include_returned=True)
+            self.assertNotIn("h-pool-ret", c_bob)
+            self.assertNotIn("h-admin-ret", c_bob)
+            self.assertNotIn("h-bool-ret", c_bob)
+
 
 if __name__ == "__main__":
     unittest.main()

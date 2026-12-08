@@ -865,6 +865,14 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
     owner = U.owner_of(proj.id)
     ov = snapshot()
     cfg_by_id = {str(h["id"]): h for h in user_hosts() if h.get("id")}
+    ev_hosts = list(hosts)
+    ev_seen = set(ev_hosts)
+    for ln in ps.get("lanes", []):
+        for cid in ln.get("consumers") or ():
+            cid_s = str(cid)
+            if cid_s and cid_s not in ev_seen and not is_other_private_host(cfg_by_id.get(cid_s, {"id": cid_s}), owner):
+                ev_seen.add(cid_s)
+                ev_hosts.append(cid_s)
     vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)]
     ov_occ = ov.get("occ")
     ov_gen = ov.get("generated")
@@ -884,7 +892,7 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
         }
     else:
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
-    return {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    return {"events": project_host_events(proj.id, ev_hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
 
 
 def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
