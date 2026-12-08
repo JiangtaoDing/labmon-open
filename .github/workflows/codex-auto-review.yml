@@ -1,0 +1,58 @@
+# 协作者 PR 在 checks CI 全绿后自动以维护者身份触发 Codex 主审（Issue #885）。
+# 安全原则：
+# 1. workflow_run 在默认分支运行，仅稀疏检出默认分支上的只读判定脚本，绝不检出 PR head 代码（免疫 fork 供应链风险）。
+# 2. 读写分离：顶层只授予只读权限，只读查询全用默认 GITHUB_TOKEN；仅确认触发时才在独立步骤注入最小权限 CODEX_REVIEW_PAT 发单行评论。
+# 3. 外部 fork 仓库未配置 CODEX_REVIEW_PAT 时静默跳过（退出码 0），不报红。
+name: codex-auto-review
+
+on:
+  workflow_run:
+    workflows: ["checks"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+
+# 同一 head_sha 串行执行，避免并发重复评论消耗额度
+concurrency:
+  group: codex-auto-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  auto-review:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 稀疏检出默认分支脚本（绝不检出 PR 代码）
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            tools/codex_auto_review.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: 只读判定是否需要触发请审
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_REVIEW_PAT: ${{ secrets.CODEX_REVIEW_PAT != '' }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 -I tools/codex_auto_review.py decide
+
+      - name: 发评前复核 PR 状态并以维护者身份发送单行请审评论
+        if: steps.decide.outputs.should_comment == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_REVIEW_PAT: ${{ secrets.CODEX_REVIEW_PAT }}
+          PR_NUMBER: ${{ steps.decide.outputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ steps.decide.outputs.head_sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 -I tools/codex_auto_review.py comment

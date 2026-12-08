@@ -54,14 +54,14 @@ labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工
 
 先核范围门槛（不把 skill 职责做成平台服务）。各档 PR（含纯文档）主审一律交给 GitHub 上的 Codex；约 30 分钟无结果或报失败时，总控派全新子 agent 按[完整审查清单](docs/dev-workflow.md#完整审查清单与兜底审查流程)独立兜底。
 
-- **请审纪律**：CI 绿后在 PR 下**单独发一条只有 `@codex review` 一行的评论**；PR 正文与别的评论禁止写带 `@` 的 codex 字样（会被当成建环境任务）。之后每推新提交再请审；仅“无冲突变基且 `git range-diff` 显示改动不变”可免重审（写明后直接合，#60）。前台阻塞等待审查结果，不后台轮询。
+- **请审纪律**：维护者与协作者（`OWNER`/`MEMBER`/`COLLABORATOR`）的非 Draft PR 统一采用一套自动请审：`checks` 全绿后由 `.github/workflows/codex-auto-review.yml` 自动以维护者额度发单行 `@codex review` 触发首审与复审（同 `head_sha` 去重；半成品先开 Draft）；编码 agent 与合作者不再常规手发，CI 绿后前台阻塞等待自动触发与结果（不后台轮询）。仅未自动触发、非协作者外部 PR 或限额恢复重审时，才在 PR 下**单独发一条只有 `@codex review` 一行的评论**（正文与普通评论禁写带 `@` 的 codex 字样）。无冲突变基且 `git range-diff` 不变可免重审（写明后直接合，#60）。
 - **同模式全仓扫查**：收到任意 P1/P2 属实意见，禁止只修单点就 push；须提炼错误模式（Class of Bug），全仓 `/usr/bin/grep` 扫出所有同类调用点、分支与文档一次修齐并补失败测试，复审说明写清检索模式与已清盘范围。不属实的写清代码/规则依据；不照意见降需求或关测试。
 - **2 轮返工熔断（双侧硬红线）**：
   - **触发条件**：同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛。
   - **双侧硬停**：总控**硬拦截**放行，禁止继续点状 push 请审；实现者立刻停手，向总控提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表（重审底层数据契约与唯一实现，如配置 dict vs 快照 dict 一致性）+ **本地全量测试**（非仅子集）。
   - **独立复核 / 拆单出口**：清盘后若单 PR 横跨 ≥ 3 个正交切面或改动仍过大，须先派独立只读审查员过 diff（或拆为底层契约 + 上层接入两小 PR）再请 Codex 终审。
   - **brief 标配**：每个编码子 agent brief 固定写入本熔断约束。
-- **合并与清理**：Codex 审过、意见已清、CI 绿，由开 PR 的 agent 执行 `gh pr merge <N> --squash --delete-branch`（兜底审查无阻塞时由审查者合），随即回收 worktree（`git worktree remove`）并检查同批其它 PR 是否冲突。
+- **合并与清理**：`main` 已启基础分支保护（禁直推/强推/删分支，要求 PR + 1 Approve + CI 3 项 `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿，新提交作废旧 Approve；`enforce_admins: false` 不阻断管理员第 0/1 档直推）。审查过、意见清、CI 绿后，由仓库管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（合作者 PR 可先 approve 再合或直接 `--admin`；fork PR 不必带 `--delete-branch`），随即回收 worktree（`git worktree remove`）并检查同批其它 PR 是否冲突。
 - **8 项审查清单速查**（完整版见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)）：① 先参考成熟项目设计与 17 维影响清单、性能基准；② 唯一实现表（另读 `docs/concepts.md`）；③ 旧做法同提交删除；④ 文档同步与四件套（含 `help.js`）；⑤ 失败测试、真实上游集成断言、多主机/页面快照；⑥ 硬约束零违背；⑦ PR 正文与 `Closes`；⑧ `FEATURE_NEEDS` 声明、能力矩阵与 `tests/test_caps_ratchet.py`。
 
 ## 一个概念只有一处实现（硬约束）
