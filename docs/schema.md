@@ -67,6 +67,8 @@
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）
     "pool": false,                               // 交给算力池、还没放到哪台的（host 为 pool，#24）：没有 worker 管，alive 为 false、不报 lock_dead，waiting 写在池里等着
     "shared": null,                              // 算力池共享清单（#581）：池 id。host 为池伪主机，池内各台逐行认领；managed 是池内有消费这个池、进程在（新鲜或慢）的 worker（#614），par 是全池合计，waiting / stuck 取池内各台状态的
+    "consumers": ["srv-a", "srv-b"],             // 仅共享车道（#875）：经 pool.shared_consumer_view 复用 claim_sources / pure.consumes 算出的真实消费主机列表（含同池/同盘已归还主机），供 serve.proj_events 拉取事件与项目页时间线空档归因
+    "consumer_spans": {"srv-b": [1793884791, 1793920000]},  // 仅共享车道且存在借入/归还时刻时下发（#875）：{主机id: [borrow.since 或 null, returned 或 null]}，供前端扫描线精确裁剪历史空档参与区间
     "frozen_at": null,                           // 已归还且没有主机代读时：归还前最后一次采到的时刻
     "fs_skew": null,                             // 队列状态所在盘与主机的时钟差（秒，盘快为正）；探针已据此校正各文件时间（新版 queue.log 带时区偏移，跨时区容器读写不误算偏差，#843）
     "root": "/root/data1/alice/project-a/a1_r9", "queue": "jobs/r9_a6000w.txt",   // 队列目录与清单（配置写的或登记的；自动发现的取发现到的）：页面按它认 worker 的等待、队列结束事件

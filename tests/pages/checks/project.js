@@ -1808,5 +1808,15 @@ module.exports = function register(ctx) {
     const AAF = pjCtx(dAllFuture, evOnlyADown);
     const whyAF = run(AAF, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
     ok(!whyAF.some(x => /全池|掉线/.test(x.short || "")), "空活跃护栏：时段内无已借入消费机时绝不误标全池掉线：" + JSON.stringify(whyAF));
+
+    // 11. 独立兜底审查 P2-1：已归还借用机不在 D.hosts 时，通过后端下发的 lane.consumer_spans 仍能精确按 [since, returned) 裁剪历史空档
+    const dSpan = clone(d);
+    const spLane = dSpan.lanes.find(l => l.id === sl);
+    spLane.consumers = ["srv-a", "srv-ret-ghost"];
+    spLane.consumer_spans = {"srv-ret-ghost": [NOW - 5 * H, NOW - 1.3 * H]};
+    const ASp = pjCtx(dSpan, evRet);
+    const whySp = run(ASp, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whySp.length === 1 && whySp[0].short === "全池掉线" && whySp[0].t0 === NOW - 1.3 * H && whySp[0].t1 === NOW - 1.0 * H,
+      "不在 D.hosts 中的已归还借用机经 consumer_spans 应精准在归还前不误标、归还后标全池掉线：" + JSON.stringify(whySp));
   });
 };

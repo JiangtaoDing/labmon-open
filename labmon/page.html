@@ -1296,9 +1296,10 @@ function sharedPoolOutages(hosts, a, b, l, hbCache) {
   const perHost = new Map(), joinAt = new Map(), leaveAt = new Map(), ptSet = new Set([a, b]);
   for (const id of hosts) {
     const h = hostOf(id);
-    const bs = h.borrow?.since;
+    const sp = l.consumer_spans?.[id];
+    const bs = sp?.[0] ?? h.borrow?.since;
     const jt = typeof bs === "number" && Number.isFinite(bs) ? bs : -Infinity;
-    const r = h.returned ?? h.borrow?.returned;
+    const r = sp?.[1] ?? (h.returned ?? h.borrow?.returned);
     const lt = typeof r === "number" && Number.isFinite(r) ? r : r ? -Infinity : Infinity;
     joinAt.set(id, jt);
     leaveAt.set(id, lt);

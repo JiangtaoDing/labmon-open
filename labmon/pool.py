@@ -95,15 +95,49 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
     return out
 
 
-def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None = None, *,
-                     regs: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
-                     hosts: list[dict] | None = None) -> list[str]:
-    """会消费共享来源 pid（池 id 或 DOMAIN）下项目 project 的主机 id 列表（唯一实现，#875）：
-    直接复用 claim_sources（配置/权限/共享盘资格，含此刻掉线的池成员与尚未认领过任务的同盘借用机）
-    与 worker.pure.consumes（工作台快照里在线 worker 实际在消费的来源），供 collect._shared_view 下发到
-    项目快照 lane["consumers"]，避免前端另行推断消费资格。"""
+def _ts_or_none(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str) and v.strip():
+        return CF.parse_time(v.strip())
+    return None
+
+
+def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: dict[str, dict],
+                             regs: list[dict] | None) -> bool:
+    """已归还主机 h 在归还前是否曾有权消费共享来源 pid 下的项目 project（供历史时间线空档归因用，#875）。"""
+    hid = str(h.get("id") or "")
+    if not hid or not may_claim(h):
+        return False
+    hp = CF.host_pool(hid, pool_map)
+    if hp and hp["id"] == pid:
+        return True
+    if not PJ._is_direct_borrow(h):
+        return False
+    bfor = set((h.get("borrow") or {}).get("for") or ()) or None
+    if bfor is not None and project and project not in bfor:
+        return False
+    hk = CF.home_key(h)
+    if pid == DOMAIN:
+        return any(x.get("host") == DOMAIN and x.get("home") and _dom_key(x["home"]) == hk
+                   and (not project or any(q.get("shared") == DOMAIN and q.get("project") == project for q in x.get("queues") or ()))
+                   for x in regs or ())
+    pcfg = pool_map.get(pid)
+    if not pcfg or not pcfg.get("worker_home"):
+        return False
+    return CF.home_key({"id": pcfg["host_id"], "worker_home": pcfg["worker_home"]}) == hk
+
+
+def shared_consumer_view(pid: str, project: str | None, wst: dict[str, dict] | None = None, *,
+                         regs: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+                         hosts: list[dict] | None = None, include_returned: bool = True) -> tuple[list[str], dict[str, list[float | None]]]:
+    """会消费共享来源 pid（池 id 或 DOMAIN）下项目 project 的主机 id 列表与参与窗口 {hid: [since, returned]}（唯一实现，#875）：
+    - 在用主机：直接复用 claim_sources（配置/权限/共享盘资格，含此刻掉线的池成员与尚未认领过任务的同盘借用机）
+      与 worker.pure.consumes（工作台快照里在线 worker 实际在消费的来源）；
+    - include_returned=True（项目页时间线观测）：同步纳入同池/同盘已归还主机并下发 [borrow.since, returned]，
+      避免已归还借用机不在活跃清单或 snap["hosts"] 时导致前端扫描线误把归还前的单机掉线标成「全池掉线」。"""
     if not pid:
-        return []
+        return [], {}
     if pool_map is None:
         try:
             pm = CF.pools()
@@ -113,13 +147,14 @@ def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None 
         pm = pool_map
     if hosts is None:
         try:
-            hs = CF.active_hosts()
+            hs = CF.all_hosts() if include_returned else CF.active_hosts()
         except CF.ConfigError:
             hs = []
     else:
         hs = hosts
     wst = wst or {}
     out: set[str] = set()
+    by_id: dict[str, dict] = {}
     scope_cache: dict[str, dict] = {}
 
     def _scope(p: str) -> dict:
@@ -131,8 +166,13 @@ def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None 
         hid = str(h.get("id") or "")
         if not hid:
             continue
+        by_id[hid] = h
         e = wst.get(hid) or {}
         st = e.get("status") or {}
+        if h.get("returned"):
+            if include_returned and _returned_matches_shared(h, pid, project, pm, regs):
+                out.add(hid)
+            continue
         if consumes(st, pid, project):
             out.add(hid)
             continue
@@ -147,7 +187,27 @@ def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None 
             continue
         if consumes((e or {}).get("status") or {}, pid, project):
             out.add(str(hid))
-    return sorted(out)
+    ordered = sorted(out)
+    spans: dict[str, list[float | None]] = {}
+    for hid in ordered:
+        h = by_id.get(hid) or {}
+        e = wst.get(hid) or {}
+        bw = (e.get("borrow") if isinstance(e.get("borrow"), dict) else None) or (h.get("borrow") if isinstance(h.get("borrow"), dict) else None) or {}
+        since_ts = _ts_or_none(bw.get("since"))
+        ret_ts = _ts_or_none(h.get("returned"))
+        if ret_ts is None:
+            ret_ts = _ts_or_none(bw.get("returned"))
+        if since_ts is not None or ret_ts is not None:
+            spans[hid] = [since_ts, ret_ts]
+    return ordered, spans
+
+
+def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None = None, *,
+                     regs: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+                     hosts: list[dict] | None = None, include_returned: bool = False) -> list[str]:
+    """共享来源 pid 下项目 project 的消费主机 id 列表（委托 shared_consumer_view 唯一实现，#875）。"""
+    return shared_consumer_view(pid, project, wst, regs=regs, pool_map=pool_map,
+                                hosts=hosts, include_returned=include_returned)[0]
 
 
 def may_claim(h: dict) -> bool:

@@ -1219,6 +1219,14 @@ def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path | N
 def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None) -> tuple[dict, float]:
     """队列 → 车道与任务（每条队列一次 _lane），然后收拾状态（只为运行中的任务留进度采样、挂起记录留 3 天、见过分段的留 200 个）、
     全部完成的预计时刻、失败尝试。返回各计划项同类任务的 实际/估时（_groups 写进计划项）与收起的车道里最晚的一次活动（_no_work 用）。"""
+    try:
+        all_pm = pools()
+    except ConfigError:
+        all_pm = {}
+    try:
+        all_hs = PO.CF.all_hosts()
+    except ConfigError:
+        all_hs = []
     work = {"prog": state.setdefault("progress", {}),                # 运行中任务的进度采样
             "segs": state.setdefault("segments", {}),                # 多段任务：各运行中任务当前这一段从何时、第几步开始
             "multi": set(state.get("multiseg", [])),                 # 见过分段（进度回退或总步数变）的分组与任务名
@@ -1227,6 +1235,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "running": set(),                                        # 运行中任务的 车道/任务 键
             "hcfg": {h["id"]: h for h in cfg["hosts"]},
             "regs": (glob_snap or {}).get("regs") or [],
+            "pool_map": all_pm,
+            "all_hosts": all_hs,
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     for q in specs:
@@ -1352,10 +1362,13 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         # 登记在这台（或正搬过来）、这台 worker 进程在（#614）：状态慢（#599）、登记刚搬来状态还没跟上都算在管，不是队列进程不在；
         # 锁只有 PID，可能是别的容器写的（共享模式各台认领都改写它，整条搬家后留着原主机的），这里不凭它下结论
         lane["managed"] = True
-    sv = _shared_view(q, work["wst"], t, regs=work.get("regs"), project=cfg["id"]) if q.get("reg_shared") else None
+    sv = _shared_view(q, work["wst"], t, regs=work.get("regs"), project=cfg["id"],
+                      pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
                     waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], consumers=sv["consumers"])
+        if sv.get("consumer_spans"):
+            lane["consumer_spans"] = sv["consumer_spans"]
         nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
         if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
             lane.update(managed=True, waiting=None if lane.get("paused") else nm)
@@ -1619,19 +1632,23 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: s
         f"只是估计：{caveat}，真放行照样过加行门槛（卡吃满、容器限流时不加行）"))
 
 
-def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None, project: str | None = None) -> dict:
+def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None, project: str | None = None,
+                 pool_map: dict[str, dict] | None = None, all_hosts: list[dict] | None = None) -> dict:
     """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
     waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）；
-    consumers 经 pool.shared_consumers 复用 pool.claim_sources / worker.pure.consumes 算出的真实消费主机列表（#875）；
+    consumers / consumer_spans 经 pool.shared_consumer_view 复用 pool.claim_sources / worker.pure.consumes 算出的真实消费主机列表及 [since, returned] 参与窗口（含同池/同盘已归还主机，#875）；
     up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
     刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
     认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
     pid = q["reg_shared"]
     proj = q.get("project") or project
     plans: dict = {}
+    consumers, consumer_spans = PO.shared_consumer_view(
+        pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
+    )
     out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False,
-           "consumers": PO.shared_consumers(pid, proj, wst, regs=regs)}
+           "consumers": consumers, "consumer_spans": consumer_spans}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
