@@ -30,7 +30,7 @@
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
     labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
     labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job]  受控原子追加任务行（强语法/重名/成环校验）
-    labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--root R]  受控原子移除未跑任务行（禁删运行中）
+    labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
     labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
@@ -1191,12 +1191,14 @@ def cmd_queue(argv: list[str]) -> int:
     p_add.add_argument("--before", help="插在指定未跑任务名之前")
     p_add.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑任务行（禁止删除运行中任务）")
+    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑/失败任务行并清理 .failed/.verify/.rc（禁删运行中，支持 --cascade-after 与 --dry-run）")
     p_rm.add_argument("host", help="目标主机 id 或共有池入口")
     p_rm.add_argument("jobs", help="清单文件名（相对 root）")
     p_rm.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_rm.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_rm.add_argument("--job", action="append", dest="job_names", required=True, help="要移除的任务名（可多次指定）")
+    p_rm.add_argument("--cascade-after", action="store_true", dest="cascade_after", help="在远端锁内级联移除同清单未完成的 after= 传递下游（不含 afterany= 与已完成 .done）")
+    p_rm.add_argument("--dry-run", action="store_true", dest="dry_run", help="仅预览将移除的任务与状态标记，不写盘、不记审计")
     p_rm.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_rm.add_argument("--json", action="store_true", help="输出原始 JSON")
 
@@ -1299,8 +1301,12 @@ def cmd_queue(argv: list[str]) -> int:
         return 0
 
     if a.sub == "rm":
-        body = {"project": pid, "host": a.host, "jobs": a.jobs, "names": a.job_names,
-                **({"root": a.root} if a.root else {})}
+        body = {
+            "project": pid, "host": a.host, "jobs": a.jobs, "names": a.job_names,
+            **({"cascade_after": True} if a.cascade_after else {}),
+            **({"dry_run": True} if a.dry_run else {}),
+            **({"root": a.root} if a.root else {}),
+        }
         r = _call("POST", "/api/queue/rm", body)
         if isinstance(r, int):
             return r

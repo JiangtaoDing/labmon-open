@@ -1021,12 +1021,14 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
 
 
 def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: list[str], *,
+            cascade_after: bool = False, dry_run: bool = False,
             root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
-    """从已登记队列原子移除尚未运行的任务行（运行中硬拒 409）+ 审计日志。"""
-    try:
-        LS.need("修改队列清单")
-    except CF.ConfigError as e:
-        raise QueueError(409, str(e)) from e
+    """从已登记队列原子移除尚未运行的任务行（运行中硬拒 409），可选 --cascade-after 级联移除 after= 下游、--dry-run 预览并同步清理 .failed/.verify/.rc + 审计日志（#871）。"""
+    if not dry_run:
+        try:
+            LS.need("修改队列清单")
+        except CF.ConfigError as e:
+            raise QueueError(409, str(e)) from e
     if not isinstance(job_names, list) or not job_names:
         raise QueueError(400, "至少指定一个要移除的任务名")
     if len(job_names) > MAX_BATCH_LINES:
@@ -1044,20 +1046,41 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
         raise QueueError(409, f"任务正在运行中，禁止删除：{'、'.join(busy)}")
 
     res = _run_remote(target["host"], target["home"], "queue_rm", {
-        "root": target["root"], "jobs": target["jobs"], "names": clean_names,
+        "root": target["root"], "jobs": target["jobs"], "project": project,
+        "names": clean_names,
+        **({"cascade_after": True} if cascade_after else {}),
+        **({"dry_run": True} if dry_run else {}),
     }, ssh_fn=ssh_fn, who=who)
 
-    removed = res.get("removed") or clean_names
+    removed = list(res.get("removed") or clean_names)
+    cascaded = list(res.get("cascaded") or [])
+    cleaned_marks = list(res.get("cleaned_marks") or [])
     actor = who.name if who else "system"
-    msg = f"{actor} 从 {target['host']} 的 {target['jobs']} 移除 {len(removed)} 条任务：{'、'.join(removed[:5])}" + (f" 等 {len(removed)} 条" if len(removed) > 5 else "")
-    log_events([{
-        "kind": "queue_edit", "host": target["host"], "project": project,
-        "action": "rm", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
-        "jobs": removed, "msg": msg,
-    }])
+    extra = []
+    if cascaded:
+        extra.append(f"含级联展开 {len(cascaded)} 条：{'、'.join(cascaded[:5])}" + (f" 等 {len(cascaded)} 条" if len(cascaded) > 5 else ""))
+    if cleaned_marks:
+        extra.append(f"{'将清理' if dry_run else '已清理'} {len(cleaned_marks)} 个状态标记：{'、'.join(cleaned_marks[:5])}" + (f" 等 {len(cleaned_marks)} 个" if len(cleaned_marks) > 5 else ""))
+    tail = f"（{'；'.join(extra)}）" if extra else ""
+    if dry_run:
+        msg = (f"[dry-run] 将从 {target['host']} 的 {target['jobs']} 移除 {len(removed)} 条任务："
+               f"{'、'.join(removed[:5])}" + (f" 等 {len(removed)} 条" if len(removed) > 5 else "")
+               + f"{tail}；未做实际改动")
+    else:
+        msg = (f"{actor} 从 {target['host']} 的 {target['jobs']} 移除 {len(removed)} 条任务："
+               f"{'、'.join(removed[:5])}" + (f" 等 {len(removed)} 条" if len(removed) > 5 else "") + tail)
+        log_events([{
+            "kind": "queue_edit", "host": target["host"], "project": project,
+            "action": "rm", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
+            "jobs": removed, "msg": msg,
+            **({"cascaded": cascaded} if cascaded else {}),
+            **({"cleaned_marks": cleaned_marks} if cleaned_marks else {}),
+        }])
     return {
-        "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
-        "project": project, "removed": removed, "remaining": res.get("remaining"),
+        "ok": True, "dry_run": bool(dry_run),
+        "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+        "project": project, "removed": removed, "cascaded": cascaded,
+        "cleaned_marks": cleaned_marks, "remaining": res.get("remaining"),
         "out": f"[labmon] {msg}\n",
     }
 

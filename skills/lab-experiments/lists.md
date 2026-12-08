@@ -12,7 +12,7 @@ labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清�
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
 labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
 labmon queue add <pool[:<池id>]|domain|主机> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
-labmon queue rm <pool[:<池id>]|domain|主机> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
+labmon queue rm <pool[:<池id>]|domain|主机> <清单> --project <id> --job <任务名> [--cascade-after] [--dry-run]   # 受控原子移除未跑/失败行并清理 .failed/.verify/.rc（禁删运行中；--cascade-after 级联移除同清单未完成 after= 下游，排除 afterany= 与 .done）
 labmon queue kill <pool[:<池id>]|主机> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
 labmon queue retry <pool[:<池id>]|domain|主机> <清单> --project <id> (--job <任务名> [...] | --all-failed)  # 受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单，禁止自行 SSH 删 .failed）
 labmon queue log <pool[:<池id>]|主机> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池、仅出站 Agent 或 Colab worker 同样支持）
@@ -26,7 +26,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 
 - **队列操作一律走 `labmon queue new / par / add / rm / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。
 - **同共享盘多机默认走共享清单**：交给 `pool[:<id>]` 或同盘域 `domain` 由各机自动认领，不必跨机手工拆表或挪行；同盘借用机无特殊硬件/多卡要求时亦不另建单机直投清单，直接重跑 `fit --list` 并调大已有池清单 `par`（归还时剩余任务自然留池继续跑）。
-- 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry` 受控重跑并自动唤醒休眠清单。
+- 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry` 受控重跑并自动唤醒休眠清单；若已拆分到新清单或确认作废不再重跑，执行 `labmon queue rm ... --cascade-after`（可先 `--dry-run` 预览）一次性移除失败任务及同清单全部未完成 `after=` 传递下游并清理残留 `.failed`/`.verify`/`.rc`（保留 `.done` 与 `afterany=` 行，未加 `--cascade-after` 时若漏删 `after=` 下游会写前拦截）。
 - 同清单 `--before` 插队重排、旧单机清单跨机迁移（`labmon queue move`）与单独手动登记已有清单（`labmon worker add`）见文末[「进阶与附录」](#进阶与附录)。
 
 ## 文件放哪

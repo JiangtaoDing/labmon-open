@@ -15,6 +15,7 @@ from . import osutil as _OS
 from . import pure as _P
 
 PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
+_ATTEMPT_RC_RE = re.compile(r"(.+)\.a\d+\.rc$")
 JOB_LOG_MAX_BYTES = 64 * 1024
 
 
@@ -444,9 +445,49 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     }
 
 
+def _list_removable_marks(st_dir, targets):
+    """枚举目标任务在状态目录中可清理的残留标记文件名（仅 .rc / .a<N>.rc / .failed / .verify，绝不动 .done）。
+
+    op_queue_rm（真删与 --dry-run）与 op_queue_retry 共用唯一实现（#871）。
+    """
+    tset = set(targets or ())
+    if not tset or not st_dir or not os.path.isdir(st_dir):
+        return []
+    try:
+        entries = os.listdir(st_dir)
+    except OSError:
+        return []
+    found = []
+    for fn in sorted(entries):
+        m = _ATTEMPT_RC_RE.match(fn)
+        if m and m.group(1) in tset:
+            found.append(fn)
+            continue
+        for ext in (".rc", ".failed", ".verify"):
+            if fn.endswith(ext) and fn[:-len(ext)] in tset:
+                found.append(fn)
+                break
+    return found
+
+
+def _remove_marks(st_dir, mark_files):
+    """按安全顺序删除状态标记：先删 .rc / .a<N>.rc，后删 .failed / .verify（绝不动 .done）。"""
+    rcs = [fn for fn in mark_files if fn.endswith(".rc")]
+    others = [fn for fn in mark_files if not fn.endswith(".rc")]
+    for fn in rcs + others:
+        try:
+            os.remove(os.path.join(st_dir, fn))
+        except (FileNotFoundError, OSError):
+            pass
+
+
 def op_queue_rm(cfg, **_ctx):
     root, jobs = cfg["root"], cfg["jobs"]
-    names = list(cfg.get("names") or ())
+    project = cfg.get("project") or ""
+    names = list(dict.fromkeys(cfg.get("names") or ()))
+    cascade_after = bool(cfg.get("cascade_after"))
+    dry_run = bool(cfg.get("dry_run"))
+    expect = cfg.get("expect")
     want = set(names)
     paths = _safe_list_paths(root, jobs)
     jp = paths[0] if paths else None
@@ -456,15 +497,17 @@ def op_queue_rm(cfg, **_ctx):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-        cur, _done, _failed, _cl, _vf = _locked_state(st_dir)
-        busy = [n for n in names if n in cur]
-        if busy:
-            return _err(409, "任务正在运行中，禁止删除：%s" % "、".join(busy))
+        cur, done, _failed, _cl, _vf = _locked_state(st_dir)
+        direct_busy = [n for n in names if n in cur]
+        if direct_busy and not cascade_after:
+            return _err(409, "任务正在运行中，禁止删除：%s" % "、".join(direct_busy))
         parsed = _P.parse_job_lines(txt)
         present = {nm for _, nm, _, _ in parsed}
-        expect = cfg.get("expect")
         gone = []
+        cascaded = []
         if expect is not None:
+            if direct_busy:
+                return _err(409, "任务正在运行中，禁止删除：%s" % "、".join(direct_busy))
             have = {}
             for _, nm, _, raw in parsed:
                 have.setdefault(nm, raw.strip())
@@ -473,17 +516,47 @@ def op_queue_rm(cfg, **_ctx):
             if changed:
                 return _err(409, "源清单里这几行刚被改过，没有删：%s" % "、".join(changed))
             want = set(names) - set(gone)
-        missing = [n for n in names if n not in present and n not in gone]
-        if missing:
-            return _err(404, "清单中找不到任务：%s" % "、".join(missing))
+            removed = [n for n in names if n not in gone]
+        else:
+            missing = [n for n in names if n not in present]
+            if missing:
+                return _err(404, "清单中找不到任务：%s" % "、".join(missing))
+            downstream = _P.after_closure(parsed, project, want, done=done)
+            if cascade_after:
+                cascaded = downstream
+                want = want | set(cascaded)
+                removed = list(names) + [n for n in cascaded if n not in set(names)]
+                cascade_busy = [n for n in cascaded if n in cur]
+                if direct_busy or cascade_busy:
+                    parts = []
+                    if direct_busy:
+                        parts.append("、".join(direct_busy))
+                    if cascade_busy:
+                        parts.append("级联展开命中：%s" % "、".join(cascade_busy))
+                    return _err(409, "任务正在运行中，禁止删除（%s）" % "；".join(parts))
+            else:
+                if downstream:
+                    return _err(
+                        409,
+                        "清单内仍有未完成任务通过 after= 依赖待删任务，禁止漏删下游：%s（如需一并移除失败任务及全部 after= 下游，请加 --cascade-after）"
+                        % "、".join(downstream),
+                    )
+                removed = list(names)
+        cleaned_marks = _list_removable_marks(st_dir, want) if expect is None else []
         drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
         raw_lines = txt.splitlines()
         kept = [line for i, line in enumerate(raw_lines) if i not in drop_idx]
         new_txt = "\n".join(kept) + ("\n" if kept else "")
-        _write_atomic(jp, new_txt)
+        if not dry_run:
+            _write_atomic(jp, new_txt)
+            if cleaned_marks:
+                _remove_marks(st_dir, cleaned_marks)
     return {
         "ok": True,
-        "removed": [n for n in names if n not in gone],
+        "dry_run": dry_run,
+        "removed": removed,
+        "cascaded": cascaded,
+        "cleaned_marks": cleaned_marks,
         "gone": gone,
         "remaining": len(_P.parse_job_lines(new_txt)),
     }
@@ -563,28 +636,7 @@ def op_queue_retry(cfg, **_ctx):
                     os.remove(cf)
                 except FileNotFoundError:
                     pass
-        old_rc = []
-        try:
-            for fn in os.listdir(st_dir):
-                m = re.match(r"(.+)\.a\d+\.rc$", fn)
-                if m and m.group(1) in targets:
-                    old_rc.append(fn)
-        except OSError:
-            pass
-        for n in targets:
-            # 先删旧 .rc，最后删 .failed / .verify，防止队列未休眠时 worker 抢跑被误删新 .rc
-            for ext in (".rc", ".failed", ".verify"):
-                fp = os.path.join(st_dir, n + ext)
-                if os.path.exists(fp):
-                    try:
-                        os.remove(fp)
-                    except FileNotFoundError:
-                        pass
-        for fn in old_rc:
-            try:
-                os.remove(os.path.join(st_dir, fn))
-            except OSError:
-                pass
+        _remove_marks(st_dir, _list_removable_marks(st_dir, targets))
         st0 = os.stat(jp)
         os.utime(jp, None)
         if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:

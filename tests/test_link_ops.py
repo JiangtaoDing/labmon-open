@@ -557,6 +557,112 @@ class SingleImplementationGuardTest(unittest.TestCase):
         txt = "# comment\na|echo a\n"
         self.assertEqual(QCTL.rewrite_par_header(txt, 3), WOPS.rewrite_par_header(txt, 3))
 
+    def test_queue_rm_cascade_dry_run_and_marks_cleanup(self):
+        """回归 #871：queue_rm 级联移除 after= 传递下游（排除 afterany= 与 .done）、--dry-run 预览、
+        清理 .failed/.verify/.rc/.aN.rc（绝不动 .done）、级联命中 running 原子拒绝、未传 --cascade-after 漏删拦截、
+        以及带 expect 的 move_jobs 内部删源不被误拦。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "rm_cascade"
+            st_dir = root / "results" / "_queue"
+            st_dir.mkdir(parents=True)
+            q_file = root / "q.txt"
+            orig_txt = (
+                "# labmon: par=4\n"
+                "j_done | echo done\n"
+                "j_fail | echo fail\n"
+                "j_v | echo v # after=j_fail\n"
+                "j_w2 | echo w2 # after=j_v\n"
+                "j_any | echo any # afterany=j_fail\n"
+                "j_any_child | echo anyc # after=j_any\n"
+                "j_done_child | echo dc # after=j_fail\n"
+                "j_indep | echo indep\n"
+                "j_other_proj | echo op # after=other/j_fail\n"
+            )
+            q_file.write_text(orig_txt, encoding="utf-8")
+            (st_dir / "j_done.done").write_text("0\n", encoding="utf-8")
+            (st_dir / "j_done_child.done").write_text("0\n", encoding="utf-8")
+            (st_dir / "j_fail.failed").write_text("1\n", encoding="utf-8")
+            (st_dir / "j_fail.rc").write_text("1\n", encoding="utf-8")
+            (st_dir / "j_fail.a1.rc").write_text("1\n", encoding="utf-8")
+            (st_dir / "j_v.verify").write_text("1\n", encoding="utf-8")
+            (st_dir / "j_v.a2.rc").write_text("1\n", encoding="utf-8")
+            (st_dir / "j_indep.failed").write_text("1\n", encoding="utf-8")
+
+            # 1. 未传 cascade_after 时拦截漏删下游（仅报未完成 after= 传递下游，不含 afterany=/.done/跨项目）
+            r_blk = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "project": "pa", "names": ["j_fail"]})
+            self.assertFalse(r_blk["ok"])
+            self.assertEqual(r_blk["code"], 409)
+            self.assertIn("j_v", r_blk["error"])
+            self.assertIn("j_w2", r_blk["error"])
+            self.assertIn("--cascade-after", r_blk["error"])
+            self.assertNotIn("j_any", r_blk["error"])
+            self.assertNotIn("j_done_child", r_blk["error"])
+            self.assertNotIn("j_other_proj", r_blk["error"])
+            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+
+            # 2. --cascade-after --dry-run：完整预览移除列表与待清理标记，不写盘不删状态
+            r_dry = WOPS.run_op("queue_rm", {
+                "root": str(root), "jobs": "q.txt", "project": "pa",
+                "names": ["j_fail"], "cascade_after": True, "dry_run": True,
+            })
+            self.assertTrue(r_dry["ok"], r_dry)
+            self.assertTrue(r_dry["dry_run"])
+            self.assertEqual(r_dry["removed"], ["j_fail", "j_v", "j_w2"])
+            self.assertEqual(r_dry["cascaded"], ["j_v", "j_w2"])
+            self.assertEqual(
+                sorted(r_dry["cleaned_marks"]),
+                sorted(["j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"]),
+            )
+            self.assertEqual(r_dry["remaining"], 6)
+            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+            self.assertTrue((st_dir / "j_fail.failed").exists())
+            self.assertTrue((st_dir / "j_v.verify").exists())
+
+            # 3. 级联展开命中 running 任务时原子拒绝 409，清单与状态目录一字未动
+            cur_f = st_dir / "current"
+            cur_f.write_text("j_w2 123 1700000000 0 h2 a1\n", encoding="utf-8")
+            r_run = WOPS.run_op("queue_rm", {
+                "root": str(root), "jobs": "q.txt", "project": "pa",
+                "names": ["j_fail"], "cascade_after": True,
+            })
+            self.assertFalse(r_run["ok"])
+            self.assertEqual(r_run["code"], 409)
+            self.assertIn("j_w2", r_run["error"])
+            self.assertIn("级联展开命中", r_run["error"])
+            self.assertEqual(q_file.read_text(encoding="utf-8"), orig_txt)
+            self.assertTrue((st_dir / "j_fail.failed").exists())
+            cur_f.unlink()
+
+            # 4. 真实执行 --cascade-after：移除 j_fail/j_v/j_w2，清理对应残留标记，绝不动 .done 与未删行标记
+            r_go = WOPS.run_op("queue_rm", {
+                "root": str(root), "jobs": "q.txt", "project": "pa",
+                "names": ["j_fail"], "cascade_after": True,
+            })
+            self.assertTrue(r_go["ok"], r_go)
+            self.assertFalse(r_go["dry_run"])
+            self.assertEqual(r_go["removed"], ["j_fail", "j_v", "j_w2"])
+            self.assertEqual(r_go["cascaded"], ["j_v", "j_w2"])
+            self.assertEqual(r_go["remaining"], 6)
+            after_txt = q_file.read_text(encoding="utf-8")
+            for gone_nm in ("j_fail", "j_v", "j_w2"):
+                self.assertNotIn(f"{gone_nm} |", after_txt)
+            for keep_nm in ("j_done", "j_any", "j_any_child", "j_done_child", "j_indep", "j_other_proj"):
+                self.assertIn(f"{keep_nm} |", after_txt)
+            for dead_mark in ("j_fail.failed", "j_fail.rc", "j_fail.a1.rc", "j_v.verify", "j_v.a2.rc"):
+                self.assertFalse((st_dir / dead_mark).exists(), dead_mark)
+            self.assertTrue((st_dir / "j_done.done").exists())
+            self.assertTrue((st_dir / "j_done_child.done").exists())
+            self.assertTrue((st_dir / "j_indep.failed").exists())
+
+            # 5. 带 expect（move_jobs 跨清单挪行删源）不被同清单 after= 误拦
+            r_mv = WOPS.run_op("queue_rm", {
+                "root": str(root), "jobs": "q.txt", "project": "pa",
+                "names": ["j_any"], "expect": {"j_any": "j_any | echo any # afterany=j_fail"},
+            })
+            self.assertTrue(r_mv["ok"], r_mv)
+            self.assertEqual(r_mv["removed"], ["j_any"])
+            self.assertIn("j_any_child |", q_file.read_text(encoding="utf-8"))
+
     def test_worker_ops_only_imports_stdlib_and_sibling_worker_modules(self):
         ops_path = _WORKER_DIR / "ops.py"
         tree = ast.parse(ops_path.read_text("utf-8"), filename=str(ops_path))
