@@ -2608,8 +2608,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         kind_s = "主机" if info.get("os") in ("darwin", "windows") else "容器"
         self.event("worker", "worker 启动 PID=%d 主机=%s（%s %s 启动）" % (os.getpid(), self.host, kind_s, _C.now_str(info["started"]) if info.get("started") else "?"))
         first = True
+        guard = _OS.parent_guard_from_env()
         try:
             while not stop:
+                guard_why = _OS.parent_guard_reason(guard)
+                if guard_why:
+                    self.wlog("worker 守卫退出：%s" % guard_why)
+                    stop.append(1)
+                    break
                 _OS.reap_children(self._procs)    # 收掉已退出的子进程，免得留僵尸或泄漏 Windows 句柄
                 try:
                     self.tick(self.registry(), first)
@@ -2617,11 +2623,21 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     self.wlog("worker 出错退出（运行中的任务继续跑，下次启动时接管）：\n" + traceback.format_exc().rstrip())
                     raise
                 first = False
+                guard_why = _OS.parent_guard_reason(guard)
+                if guard_why:
+                    self.wlog("worker 守卫退出：%s" % guard_why)
+                    stop.append(1)
+                    break
                 if stop or _OS.stop_requested(self.p):
                     if not stop:
                         stop.append(1)
                     break
                 for i in range(int(_C.TICK * 2)):
+                    guard_why = _OS.parent_guard_reason(guard)
+                    if guard_why:
+                        self.wlog("worker 守卫退出：%s" % guard_why)
+                        stop.append(1)
+                        break
                     if stop or _OS.stop_requested(self.p):
                         if not stop:
                             stop.append(1)

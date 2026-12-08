@@ -1872,8 +1872,8 @@ class LabmonAgent:
             self._stop.wait(backoff + jitter)
             backoff = min(30.0, backoff * 2.0)
 
-    def _wait_or_stop(self, timeout_s: float, stop_file: Optional[str], my_pid: int, started_at: float) -> bool:
-        """等待唤醒或超时；在 Windows 无控制台窗口（pythonw.exe）下轮询 .stop 信号文件实现优雅停机。"""
+    def _wait_or_stop(self, timeout_s: float, stop_file: Optional[str], my_pid: int, started_at: float, guard_box: Optional[List[Optional[dict]]] = None, guard_t0: Optional[float] = None) -> bool:
+        """等待唤醒或超时；在 Windows 无控制台窗口（pythonw.exe）下轮询 .stop 信号文件，并在测试守卫触发时优雅停机。"""
         rem = max(0.0, float(timeout_s))
         deadline = time.monotonic() + rem
         while not self._stop.is_set():
@@ -1881,10 +1881,16 @@ class LabmonAgent:
                 _log("收到停止信号文件，准备优雅退出")
                 self.stop()
                 return True
+            guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0) if guard_box is not None and guard_t0 is not None else None
+            if guard_why:
+                _log("Agent 守卫退出：%s" % guard_why)
+                self.stop()
+                return True
             left = deadline - time.monotonic()
             if left <= 0.0:
                 break
-            step = min(left, 1.0) if stop_file else left
+            has_guard = bool(guard_box is not None and (guard_box[0] or _has_parent_guard_env()))
+            step = min(left, 1.0) if (stop_file or has_guard) else left
             if self._wake_sync.wait(step):
                 self._wake_sync.clear()
                 return False
@@ -1893,6 +1899,8 @@ class LabmonAgent:
     def run_forever(self) -> int:
         """启动 Sync + Poll 双线程常驻运行，直到收到 SIGTERM/SIGINT 或停止信号文件。"""
         _log("启动出站 Agent：host=%s，url=%s，data_root=%s" % (self.host_id, self.http.current_url(), self.data_root))
+        guard_t0 = time.monotonic()
+        guard_box: List[Optional[dict]] = [_parent_guard_from_env(self.worker_home, now=guard_t0)]
         my_pid = os.getpid()
         started_at = time.time()
         pid_file = _pid_file_path(self.host_id)
@@ -1921,6 +1929,11 @@ class LabmonAgent:
                     _log("收到停止信号文件，准备优雅退出")
                     self.stop()
                     break
+                guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                if guard_why:
+                    _log("Agent 守卫退出：%s" % guard_why)
+                    self.stop()
+                    break
                 now_wall = time.time()
                 if now_wall - last_wall > 60.0:
                     backoff = 2.0
@@ -1933,14 +1946,14 @@ class LabmonAgent:
                     _log("同步异常：%s，%.1f 秒后重试" % (e, backoff))
                 if ok:
                     backoff = 2.0
-                    self._wait_or_stop(self.interval, stop_file, my_pid, started_at)
+                    self._wait_or_stop(self.interval, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
                 else:
                     if code == 401:
                         _log("同步认证失败（401）：令牌无效或已吊销，60 秒后重试")
-                        self._wait_or_stop(60.0, stop_file, my_pid, started_at)
+                        self._wait_or_stop(60.0, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
                     else:
                         jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
-                        self._wait_or_stop(backoff + jitter, stop_file, my_pid, started_at)
+                        self._wait_or_stop(backoff + jitter, stop_file, my_pid, started_at, guard_box=guard_box, guard_t0=guard_t0)
                         backoff = min(30.0, backoff * 2.0)
             return 0
         finally:
@@ -2746,6 +2759,8 @@ class EphemeralAgent(LabmonAgent):
 
     def run_ephemeral(self) -> int:
         """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json，未成功前绝不拉起 worker）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
+        guard_t0 = time.monotonic()
+        guard_box: List[Optional[dict]] = [_parent_guard_from_env(self.worker_home, now=guard_t0)]
         pre_registered = self._registered
         self.register()
         if pre_registered:
@@ -2759,6 +2774,11 @@ class EphemeralAgent(LabmonAgent):
                 # 同步成功前绝不拉起本地 worker，防止网络超时或 5xx 绕过暂停约束抢跑任务（#739、#851）
                 pre_backoff = 1.0
                 while not self._stop.is_set() and not self._remote_stop.is_set():
+                    guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                    if guard_why:
+                        _log("临时 Agent 守卫退出：%s" % guard_why)
+                        self.stop()
+                        break
                     ok_pre, code_pre = False, 0
                     try:
                         ok_pre, code_pre = self.sync_once()
@@ -2775,7 +2795,21 @@ class EphemeralAgent(LabmonAgent):
                         break
                     if code_pre:
                         _log("预颁发令牌启动前同步调度配置未成功（HTTP %s），暂不启动 worker，%.0f 秒后重试" % (code_pre, pre_backoff))
-                    self._stop.wait(pre_backoff)
+                    has_guard = bool(guard_box[0] or _has_parent_guard_env())
+                    if has_guard:
+                        wait_end = time.monotonic() + pre_backoff
+                        while not self._stop.is_set() and not self._remote_stop.is_set():
+                            guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                            if guard_why:
+                                _log("临时 Agent 守卫退出：%s" % guard_why)
+                                self.stop()
+                                break
+                            rem_w = wait_end - time.monotonic()
+                            if rem_w <= 0.0:
+                                break
+                            self._stop.wait(min(rem_w, 1.0))
+                    else:
+                        self._stop.wait(pre_backoff)
                     pre_backoff = min(15.0, pre_backoff * 2.0)
                 if self._stop.is_set() or self._remote_stop.is_set():
                     _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
@@ -2805,13 +2839,24 @@ class EphemeralAgent(LabmonAgent):
                 self._next_sync_mono = time.monotonic() + backoff
                 backoff = min(30.0, backoff * 2.0)
             while not auth_failed and not self._stop.is_set() and not self._remote_stop.is_set():
+                guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                if guard_why:
+                    _log("临时 Agent 守卫退出：%s" % guard_why)
+                    self.stop()
+                    break
                 if self._check_lifecycle():
                     break
-                wait_s = min(float(self.interval), 1.0 if self._auto_exit else float(self.interval))
+                has_guard = bool(guard_box[0] or _has_parent_guard_env())
+                wait_s = min(float(self.interval), 1.0 if (self._auto_exit or has_guard) else float(self.interval))
                 self._wake_sync.wait(wait_s)
                 woke = self._wake_sync.is_set()
                 self._wake_sync.clear()
                 if self._stop.is_set() or self._remote_stop.is_set():
+                    break
+                guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+                if guard_why:
+                    _log("临时 Agent 守卫退出：%s" % guard_why)
+                    self.stop()
                     break
                 if self._check_lifecycle():
                     break
@@ -2973,6 +3018,49 @@ def _stop_file_matches(path: str, my_pid: int, started_at: float) -> bool:
         return os.path.getmtime(path) >= started_at - 1.0
     except OSError:
         return False
+
+
+def _has_parent_guard_env(env: Optional[Dict[str, str]] = None) -> bool:
+    """快速判断是否设置了任意测试守卫环境变量（生产未设时零模块加载与零系统调用）。"""
+    src = os.environ if env is None else env
+    return bool((src.get("LABMON_PARENT_PID") or "").strip() or (src.get("LABMON_MAX_LIFE_S") or "").strip())
+
+
+def _parent_guard_from_env(worker_home: Optional[str] = None, env: Optional[Dict[str, str]] = None, now: Optional[float] = None) -> Optional[dict]:
+    """解析测试显式注入的父进程存活与最长存活守卫：严格委托唯一实现 worker.osutil.parent_guard_from_env，不维护第二份规则。"""
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "parent_guard_from_env"):
+        try:
+            return osutil.parent_guard_from_env(env=env, now=now)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _parent_guard_reason(guard: Optional[dict], worker_home: Optional[str] = None, now: Optional[float] = None) -> Optional[str]:
+    """检测测试守卫是否触发退出：严格委托唯一实现 worker.osutil.parent_guard_reason，不维护第二份规则。"""
+    if not guard:
+        return None
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "parent_guard_reason"):
+        try:
+            return osutil.parent_guard_reason(guard, now=now)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _poll_parent_guard(guard_box: List[Optional[dict]], worker_home: Optional[str], start_mono: float) -> Optional[str]:
+    """若共享 worker.osutil 在启动后（如 ensure_bundle 落盘）才就绪，则以最初启动单调时刻 start_mono 补建守卫并检查退出条件。"""
+    g = guard_box[0]
+    if g is None:
+        if not _has_parent_guard_env():
+            return None
+        g = _parent_guard_from_env(worker_home, now=start_mono)
+        if g is None:
+            return None
+        guard_box[0] = g
+    return _parent_guard_reason(g, worker_home)
 
 
 def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:

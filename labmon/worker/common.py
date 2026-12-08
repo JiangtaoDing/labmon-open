@@ -563,7 +563,7 @@ def posix_fallback_ok():
 
 
 def cmdline(pid):
-    """进程命令行；不存在或已成僵尸返回 None。Windows 走 Win32 PEB/映像路径查询；无 /proc 的 POSIX（macOS/BSD）退回 ps。"""
+    """进程命令行；不存在或已成僵尸/终结态返回 None。Windows 走 Win32 PEB/映像路径查询；POSIX 复用 osutil.is_pid_zombie / is_dead_proc_stat 唯一口径。"""
     if _OS.is_windows():
         return _OS.win_cmdline(pid)
     if not os.path.isdir("/proc"):
@@ -571,14 +571,16 @@ def cmdline(pid):
             r = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,args="], capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             return None
-        return None if not r or r.startswith("Z") else r.split(None, 1)[-1]
+        if not r:
+            return None
+        parts = r.split(None, 1)
+        return None if _OS.is_dead_proc_stat(parts[0]) else parts[-1]
+    if _OS.is_pid_zombie(pid):
+        return None
     try:
-        with open("/proc/%d/stat" % pid) as f:
-            if f.read().rsplit(")", 1)[1].split()[0] == "Z":
-                return None
         with open("/proc/%d/cmdline" % pid, "rb") as f:
             return f.read().replace(b"\0", b" ").decode(errors="replace")
-    except (OSError, IndexError):
+    except OSError:
         return None
 
 
