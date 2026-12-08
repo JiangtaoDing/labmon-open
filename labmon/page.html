@@ -386,8 +386,8 @@ function sharedPoolId(poolHost, lane) {
   return poolHost?.pool_id || lane?.shared || (String(id).startsWith("pool:") ? String(id).slice(5) : id);
 }
 // 共享车道当前有效的整池停摆参与主机列表（唯一实现，#875）：
-// 优先严格使用后端经 pool.shared_consumers（pool.claim_sources / worker.pure.consumes）下发的 lane.consumers，绝不混入已出池的历史认领机；
-// 仅对缺 consumers 字段的旧快照回退到 D.hosts 中现存的池成员/同盘域主机（历史快照淘汰后可删）
+// 优先严格使用后端经 pool.shared_consumer_view（pool.claim_sources / worker.pure.consumes）下发的 lane.consumers，绝不混入已出池的历史认领机；
+// 可删（2026-12-22）：仅对缺 consumers 字段的历史旧快照回退到 D.hosts 中现存的池成员/同盘域主机（部署后活跃项目采过一轮即不再产生）
 function sharedOutageHosts(l) {
   if (!l?.shared) return l?.host ? [l.host] : [];
   const ids = [], add = id => { if (id && !isPoolId(id) && id !== DOMAIN_ID && !ids.includes(id)) ids.push(id); };

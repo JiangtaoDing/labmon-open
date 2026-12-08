@@ -105,16 +105,24 @@ def _ts_or_none(v) -> float | None:
 
 def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: dict[str, dict],
                              regs: list[dict] | None) -> bool:
-    """已归还主机 h 在归还前是否曾有权消费共享来源 pid 下的项目 project（供历史时间线空档归因用，#875）。"""
+    """已归还主机 h 在归还前是否曾有权消费共享来源 pid 下的项目 project（供历史时间线空档归因用，#875）：
+    严格要求具备有限归还时间戳，并复用 _proj_member / PJ._scope_actor + CF.host_users 权限边界，
+    避免管理员归还的 borrow_for=None 私借机或无权池成员泄露进普通用户项目快照。"""
     hid = str(h.get("id") or "")
     if not hid or not may_claim(h):
         return False
+    bw = h.get("borrow") if isinstance(h.get("borrow"), dict) else {}
+    if _ts_or_none(h.get("returned")) is None and _ts_or_none(bw.get("returned")) is None:
+        return False
     hp = CF.host_pool(hid, pool_map)
     if hp and hp["id"] == pid:
-        return True
+        return not project or _proj_member(project, hp)
     if not PJ._is_direct_borrow(h):
         return False
-    bfor = set((h.get("borrow") or {}).get("for") or ()) or None
+    actor = PJ._scope_actor(project) if project else None
+    if actor is not None and actor.role != "admin" and actor.name.lower() not in CF.host_users(h):
+        return False
+    bfor = set(bw.get("for") or ()) or None
     if bfor is not None and project and project not in bfor:
         return False
     hk = CF.home_key(h)
@@ -183,10 +191,11 @@ def shared_consumer_view(pid: str, project: str | None, wst: dict[str, dict] | N
                 out.add(hid)
                 break
     for hid, e in wst.items():
-        if hid in out:
+        hid_s = str(hid)
+        if hid_s in out or (by_id.get(hid_s) or {}).get("returned"):
             continue
         if consumes((e or {}).get("status") or {}, pid, project):
-            out.add(str(hid))
+            out.add(hid_s)
     ordered = sorted(out)
     spans: dict[str, list[float | None]] = {}
     for hid in ordered:

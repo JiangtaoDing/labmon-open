@@ -2520,7 +2520,7 @@ worker_home = "/data/lab/labmon"
             {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
             {"id": "h-brw", "label": "h-brw（同盘借用）", "worker_home": "/data/labmon",
              "borrow": {"holder": "PEER", "since": brw_since, "for": ["pa"]}},
-            {"id": "h-ret", "label": "h-ret（已归还借用）", "worker_home": "/data/labmon",
+            {"id": "h-ret", "label": "h-ret（已归还借用）", "worker_home": "/data/labmon", "users": ["alice"],
              "returned": ret_at, "borrow": {"holder": "PEER2", "since": ret_since, "for": ["pa"]}},
             {"id": "h-other", "label": "h-other（别处）", "worker_home": "/other/labmon"},
         ]
@@ -2641,6 +2641,42 @@ worker_home = "/data/lab/labmon"
                 mock.patch.object(P.CF, "active_hosts", side_effect=P.CF.ConfigError("bad hosts")), \
                 mock.patch.object(P.CF, "all_hosts", side_effect=P.CF.ConfigError("bad hosts")):
             self.assertEqual(P.shared_consumers("p1", "pa", wst_fallback), ["h2"])
+
+        # 独立兜底复核 P1-1 + P2-1 回归：
+        # 1) 管理员归还 borrow_for=None 的私借机（users=[]）不得泄露到普通用户 alice 的项目 consumers/consumer_spans；
+        # 2) 非池成员项目不得看到已归还池成员；
+        # 3) returned=True（无有限时间戳）的归还机即使 wst 仍残留 shared_pools，也不得进入 consumers/consumer_spans
+        alice_ident = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
+        bob_ident = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k")
+        sec_hosts = [
+            {"id": "h1", "label": "h1（池成员）", "worker_home": "/data/labmon"},
+            {"id": "h-admin-ret", "label": "h-admin-ret（管理员私借已还）", "worker_home": "/data/labmon",
+             "users": [], "returned": ret_at, "borrow": {"holder": "PEER", "since": ret_since, "for": None}},
+            {"id": "h-bool-ret", "label": "h-bool-ret（无时间戳归还）", "worker_home": "/data/labmon",
+             "users": ["alice"], "returned": True, "borrow": {"holder": "PEER", "since": ret_since, "for": ["pa"]}},
+            {"id": "h-pool-ret", "label": "h-pool-ret（已归还池成员）", "worker_home": "/data/labmon",
+             "returned": ret_at},
+        ]
+        pm_sec = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1", "h-pool-ret"], "members": ["alice"], "worker_home": "/data/labmon"}}
+        wst_sec = {"h-bool-ret": {"id": "h-bool-ret", "status": {"shared_pools": ["p1"]}}}
+        with mock.patch.object(P.CF, "pools", return_value=pm_sec), \
+                mock.patch.object(P.CF, "all_hosts", return_value=sec_hosts), \
+                mock.patch.object(P.PJ, "_scope_actor", return_value=alice_ident), \
+                mock.patch.object(P, "_proj_member", side_effect=lambda proj, pcfg: proj == "pa"):
+            c_alice, sp_alice = P.shared_consumer_view("p1", "pa", wst_sec, regs=regs, include_returned=True)
+            self.assertNotIn("h-admin-ret", c_alice)
+            self.assertNotIn("h-admin-ret", sp_alice)
+            self.assertNotIn("h-bool-ret", c_alice)
+            self.assertNotIn("h-bool-ret", sp_alice)
+            self.assertIn("h-pool-ret", c_alice)
+        with mock.patch.object(P.CF, "pools", return_value=pm_sec), \
+                mock.patch.object(P.CF, "all_hosts", return_value=sec_hosts), \
+                mock.patch.object(P.PJ, "_scope_actor", return_value=bob_ident), \
+                mock.patch.object(P, "_proj_member", return_value=False):
+            c_bob, sp_bob = P.shared_consumer_view("p1", "p-outsider", wst_sec, regs=regs, include_returned=True)
+            self.assertNotIn("h-pool-ret", c_bob)
+            self.assertNotIn("h-admin-ret", c_bob)
+            self.assertNotIn("h-bool-ret", c_bob)
 
 
 if __name__ == "__main__":

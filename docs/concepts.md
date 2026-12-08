@@ -244,6 +244,7 @@
 - 2026-12-20 临时主机历史状态只读兼容（`ephemeral._strip_legacy_queued`、`_legacy_shared_flags` 及 `_norm_jobs` 保留历史 `with_host`/`with_gpu` 标志）：#740（2026-12-06）已拆除推模式第二执行器并将 `JOB_STATUSES` 收窄为 `{running, done, failed}`，部署前 7 天内落盘的旧 `batch --par` 记录在满 `PURGE_S`（7 天）自动清理前由只读兼容层滤除遗留 `queued` 行并屏蔽共享主机/同卡峰值（防超时结转、同 host 替换或终态上报把整机内存/整卡显存峰值误记进 SQLite `usage` 污染 worker 资源估计），2026-12-20 后可删。
 - 2027-01-15 服务端历史 JSONL（`overview/events.jsonl`、`overview/hostlog/*.jsonl`、`overview/usage/*.jsonl`、项目 `.labmon/history.jsonl`）一次性自动无损迁入 SQLite `labmon.db`（`store.migrate_events` / `migrate_hostlogs` / `migrate_usage` / `migrate_history` / `migrate_all`）、主看板持租约后第一轮后台一次迁完（`serve.start_migrate` 与 `Overview.once` 里调它的那行，备用不迁，#641）与冷备恢复兼容旧纯 JSONL 包自动迁移（`backup.restore`）、打包前先迁并跳过旧文件（`backup._write`、`store.is_legacy_file`）：#511 部署后主与备各运行过一轮即归档为 `*.migrated` 不再产生旧文件，2027-01-15 后可删。
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `c_spans` 字段的自然衰减兼容（`worker/sched.py` 的 `hist_share` 与 `usage_cuse` 中 `"c_spans" not in row` 按 `[t0, t1]` 计入人层竞争账，以及 `overview.sched_view` / `sched.js` 兼容旧 worker 未报 `share.cuse` / `cuse_sum` 时回退 `use` / `use_sum`）：#797 起新 worker `usage_rec` 始终显式写入 `"c_spans"`（无竞争写 `[]`）并在 `status.share` 写 `cuse` / `contended` / `wait`；旧记录在 30 天历史窗滑出（或部署后原地补标 `"c_spans": []`）且各台 worker 升级后即不再触发，2027-01-10 后可删。
+- 2026-12-22 项目页共享车道缺 `lane.consumers` 的旧快照回退（`page.html` `sharedOutageHosts` 中 `!Array.isArray(l.consumers)` 时回退到 `D.hosts` 中现存池成员/同盘域主机）：#875（2026-12-08）起 `collect._shared_view` 始终为共享车道写入 `consumers`（及可选 `consumer_spans`），部署后活跃项目采过一轮即不再触发，2026-12-22 后可删。
 
 ## 各概念的口径
 
