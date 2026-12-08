@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
 
   /* ---------- 项目页 ---------- */
   let P;
@@ -1637,5 +1637,91 @@ module.exports = function register(ctx) {
     clickKpi("cpu");
     fire(C, "keydown", {}, {key: "Escape"});
     ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "按 Esc 应关闭弹层");
+  });
+
+  t("project", "#875 算力池共享车道时间线空档归因：聚合去重成员机 qend/wait、整池停摆交集与 rowAtt 口径", () => {
+    const d = J("project_shared.json"), sl = "ps/jobs/s.txt", dl = "pd/jobs/d.txt";
+    // 给 srv-a / srv-b 标注共有算力池归属，验证池成员与认领主机解析
+    for (const h of d.hosts) {
+      if (h.id === "srv-a" || h.id === "srv-b") {
+        h.pool_id = "shared";
+        h.pool_label = "共有算力池";
+        h.caps = {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: "shared"};
+      }
+    }
+    const ev = clone(EVN);
+    // 1. 多台消费机先后写出 qend：应聚合去重只展示 1 条「队列空」而非「原因未记录」
+    const A = pjCtx(d, ev);
+    run(A, `TL.v = {a: ${-4 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tlQ = el(A, "tlbox").innerHTML;
+    clean(tlQ, "#875 共享车道 qend 时间线");
+    has(tlQ, "队列空", "共享车道 >10 分钟空档存在成员机 qend 时应显示「队列空」");
+    const qWhy = run(A, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    const qEnds = qWhy.filter(x => x.short === "队列空");
+    ok(qEnds.length === 1, "多台消费机先后写 qend 应聚合去重为 1 条，实际：" + JSON.stringify(qEnds));
+    ok(qEnds[0].text.includes("srv-a") && qEnds[0].text.includes("确认"), "队列空悬停应标注确认主机：" + qEnds[0].text);
+
+    // 2. 成员机上报 wait 事件（含多机重复与跨机去重）：应展示「等待：…」并标注来源主机与次数
+    const evW = clone(EVN);
+    evW.events["srv-a"] = [
+      ...(evW.events["srv-a"] || []),
+      {t: NOW - 1.6 * H, kind: "wait", host: "srv-a", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "sh_2", why: "显存不够"},
+    ];
+    evW.events["srv-b"] = [
+      ...(evW.events["srv-b"] || []),
+      {t: NOW - 1.5 * H, kind: "wait", host: "srv-b", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "sh_2", why: "显存不够"},
+    ];
+    const AW = pjCtx(d, evW);
+    run(AW, `TL.v = {a: ${-4 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tlW = el(AW, "tlbox").innerHTML;
+    clean(tlW, "#875 共享车道 wait 时间线");
+    has(tlW, "等待：显存不够", "共享车道存在成员机 wait 时时间线应展示等待原因而非原因未记录");
+    const wWhy = run(AW, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(wWhy[0] && wWhy[0].short === "等待：显存不够", "wait 优先级高于 qend：" + JSON.stringify(wWhy[0]));
+    ok(wWhy[0].text.includes("共 2 次") && wWhy[0].text.includes("srv-a"), "wait 悬停应去重并标注来源主机与次数：" + wWhy[0].text);
+
+    // 3. 单台成员机掉线不误标整池停摆；全池消费机重叠掉线才归因「全池掉线」；不同原因重叠归因「全池停摆」
+    const evOneDown = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.2 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-b": [],
+    }};
+    const A1 = pjCtx(d, evOneDown);
+    const whyOne = run(A1, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(!whyOne.some(x => /全池|掉线/.test(x.short || "")), "单台成员机掉线不应误标成整池停摆：" + JSON.stringify(whyOne));
+
+    const evAllDown = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.2 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-b": [{t: NOW - 1.6 * H, kind: "host_down", host: "srv-b", msg: "srv-b 掉线"}, {t: NOW - 1.0 * H, kind: "host_up", host: "srv-b", msg: "srv-b 恢复"}],
+    }};
+    const A2 = pjCtx(d, evAllDown);
+    const whyAll = run(A2, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyAll.length === 1 && whyAll[0].short === "全池掉线", "全池成员机同时掉线应按交集归因为全池掉线：" + JSON.stringify(whyAll));
+    ok(whyAll[0].t0 === NOW - 1.6 * H && whyAll[0].t1 === NOW - 1.2 * H, "交集起止时刻应准确：" + JSON.stringify(whyAll[0]));
+
+    const evMix = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.8 * H, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"}, {t: NOW - 1.2 * H, kind: "host_up", host: "srv-a", msg: "srv-a 恢复"}],
+      "srv-b": [{t: NOW - 1.7 * H, kind: "override", host: "srv-b", msg: "临时指令：drain 主机", act: "add", okind: "drain", target: null, until: NOW - 1.1 * H, at: NOW - 1.7 * H}],
+    }};
+    const A3 = pjCtx(d, evMix);
+    const whyMix = run(A3, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyMix.length === 1 && whyMix[0].short === "全池停摆" && whyMix[0].text.includes("2 台消费机均不可用"), "不同停摆原因重叠应归因全池停摆：" + JSON.stringify(whyMix));
+
+    // 4. 同盘共享域 domain 车道与按主机模式下的 rowAtt 失败尝试口径一致
+    const dAtt = clone(d);
+    dAtt.attempts = [...(dAtt.attempts || []), {name: "sh_retry", lane: sl, t0: NOW - 1.5 * H, t1: NOW - 1.5 * H + 60, host: "srv-a"}];
+    const evDom = {colors: ev.colors, occ: {}, events: {
+      "srv-a": [{t: NOW - 1.4 * H, kind: "wait", host: "srv-a", project: "proj-a", root: "/data/me/proj-a/pd", queue: "jobs/d.txt", name: "dm_1", why: "等卡"}],
+    }};
+    const AD = pjCtx(dAtt, evDom);
+    run(AD, 'LS.set("tlmode", "host")');
+    const whyHostMode = run(AD, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
+    ok(whyHostMode.some(x => x.short === "1 次失败"), "tlMode=host 下 gapWhy 仍应按逻辑车道计入成员机失败尝试：" + JSON.stringify(whyHostMode));
+    const whyDom = run(AD, `gapWhy(D.lanes.find(l => l.id === "${dl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("domain"))`);
+    ok(whyDom.some(x => x.short === "等待：等卡"), "domain 共享车道应能聚合消费机 wait 事件：" + JSON.stringify(whyDom));
+
+    // 5. 单机车道原行为不变（仍只查 evs(l.host)，文案不含额外主机标注）
+    const singleWhy = run(A, `gapWhy(D.lanes.find(l => l.host === "srv-a"), ${NOW - 6 * H}, ${NOW - 4 * H}, hostBands("srv-a"))`);
+    ok(singleWhy.some(x => x.short === "等待：显存不够" && !x.text.includes("srv-a")), "单机车道 wait 文案应保持原行为：" + JSON.stringify(singleWhy));
+    ok(singleWhy.some(x => x.short === "队列空" && x.text.includes("队列跑完，清单里没有待办（之后新加的任务才接着跑）")), "单机车道 qend 文案应保持原行为：" + JSON.stringify(singleWhy));
   });
 };
