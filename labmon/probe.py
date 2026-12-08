@@ -508,7 +508,7 @@ def expand_queues(qs, explicit_jobs=()):
     return out
 
 
-DEAD_DEPS = ("cycle", "failed", "missing")   # 不可自愈依赖种类（严重度由高到低：cycle > failed > missing）
+DEAD_DEPS = ("cycle", "failed", "missing")   # 探针不 import 本包，与 worker.pure.DEAD_DEPS 同值（严重度由高到低：cycle > failed > missing，#869）
 _DEAD_DEP_RANK = {d: i for i, d in enumerate(DEAD_DEPS)}
 
 

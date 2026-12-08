@@ -2348,7 +2348,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    else re.sub(r"[\d.]+", "#", w["why"]))
             if self.noted.get(w["key"]) != cat:
                 q = w.get("q") or {}
-                bad = (w.get("dep") or [None])[0] not in (None, "wait")          # 依赖等不来（失败、找不到、成环）：另记一类，记录页标红
+                bad = (w.get("dep") or [None])[0] in _P.DEAD_DEPS               # 依赖等不来（失败、找不到、成环）：另记一类，记录页标红
                 self.event("dep" if bad else "wait", "等待 %s%s：%s" % (q.get("jobs") or "单元", " 的 " + w["name"] if w["name"] else "", w["why"]),
                            name=w["name"], project=w.get("project") or q.get("project"), root=w.get("root") or q.get("root"),
                            queue=q.get("jobs"), why=w["why"])

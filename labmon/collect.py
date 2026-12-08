@@ -42,9 +42,9 @@ from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
-from .probe import DEAD_DEPS, aggregate_lane_waiting, par_dead_dep_stall
+from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2

@@ -21,11 +21,11 @@ from . import ephemeral as EP
 from . import projects as PJ
 from . import store as DB
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
-from .probe import DEAD_DEPS, par_dead_dep_stall
+from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEP_STALE_S
-from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差

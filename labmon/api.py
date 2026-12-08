@@ -966,7 +966,13 @@ def _lane_state(ln: dict) -> str:
     if stall:
         kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
         behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
-        dep = f"并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 停摆{behind_s}；可重跑上游 labmon queue retry、移除阻塞行 labmon queue rm 或修改 after=）"
+        if stall["dep"] == "cycle":
+            hint_s = "可移除阻塞行 labmon queue rm 或修改 after= 与任务顺序"
+        elif stall["dep"] == "missing":
+            hint_s = "请核对上游清单是否已登记、移除阻塞行 labmon queue rm 或修改 after="
+        else:
+            hint_s = "可重跑上游 labmon queue retry、移除阻塞行 labmon queue rm 或修改 after="
+        dep = f"并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 停摆{behind_s}；{hint_s}）"
     else:
         dep = {"failed": "队首等的任务跑失败了", "missing": "队首等的任务找不到", "cycle": "队首的依赖成环"}.get(ln.get("dep") or "")
     parts = [f"暂停中：{ln['paused']}" if ln.get("paused") else "", f"被临时指令挡住（{ln['held']}）" if ln.get("held") and not ln.get("paused") else "",

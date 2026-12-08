@@ -19,11 +19,10 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import users as U
-from .probe import DEAD_DEPS
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
-from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, wait_state, waiting_gpu_n
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, wait_state, waiting_gpu_n
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 最多保留的排队明细行数（兜底防止万行积压撑爆 HTTP 载荷，超限时附 items_total 与 items_truncated，#859）

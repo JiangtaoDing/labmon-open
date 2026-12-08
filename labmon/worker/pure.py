@@ -19,6 +19,7 @@ STALE_S = 180                  # status.json 这么久没更新（按里面的 t
 DEPS_BOARD_STALE_S = 900       # 看板中转依赖状态 deps_board.json 超过 15 分钟未刷新即判陈旧（fail-closed 不放行跨主机依赖，#731）
 DEPS_BOARD_REFRESH_S = 300     # 看板对非空 deps_board.json 的保活刷新周期（5 分钟，随既有轮询顺带刷新、零额外连接，#731）
 DEPS_BOARD_MAX = 2000          # 单台主机 deps_board.json 最大任务条目数（优先保留全部 pending 与本机显式依赖，#731）
+DEAD_DEPS = ("cycle", "failed", "missing")  # 不可自愈依赖种类（唯一权威定义，严重度由高到低：cycle > failed > missing，#869）
 IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只看清单 file_sig，不再读状态目录与 .env；#164）
 POOL = "pool"                  # 算力池的保留主机 id：默认池的共享清单登记在 hosts/pool/shared/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
@@ -1919,7 +1920,7 @@ def wait_state(w):
     if w.get("other") and w.get("state") in WAIT_STATE_MAP:
         return w["state"]
     dep = w.get("dep")
-    if dep in ("failed", "missing", "cycle"):
+    if dep in DEAD_DEPS:
         return "dep_fail"
     if w.get("miss"):
         return "miss"

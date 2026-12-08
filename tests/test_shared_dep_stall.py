@@ -18,10 +18,12 @@ from labmon import api as A
 from labmon import collect as C
 from labmon import config as CF
 from labmon import overview as O
+from labmon import pool as PO
 from labmon import probe as P
 from labmon import store as DB
 from labmon import waits as W
 from labmon.state import save_json
+from labmon.worker import pure as WP
 from tests.fixtures import Hosts
 
 
@@ -86,6 +88,19 @@ def _build_shared_snap(root: Path, wst: dict, *, out_dir: Path, t: float, par: i
 
 
 class AggregateAndStallUnitTest(unittest.TestCase):
+    def test_dead_deps_single_source_and_probe_mirror(self):
+        # 唯一权威定义在 worker.pure.DEAD_DEPS，看板侧直接引用同一对象，探针单文件保持同值镜像
+        self.assertEqual(WP.DEAD_DEPS, ("cycle", "failed", "missing"))
+        self.assertEqual(P.DEAD_DEPS, WP.DEAD_DEPS)
+        self.assertIs(C.DEAD_DEPS, WP.DEAD_DEPS)
+        self.assertIs(W.DEAD_DEPS, WP.DEAD_DEPS)
+        self.assertIs(PO.DEAD_DEPS, WP.DEAD_DEPS)
+        # api._lane_state 在 cycle 停摆时不建议 queue retry
+        cyc_state = A._lane_state({"par": 2, "dep": "cycle", "bad": {"c1": "环", "c2": "环"}, "running_n": 0, "unfinished": 3})
+        self.assertIn("依赖死锁占满", cyc_state)
+        self.assertIn("labmon queue rm", cyc_state)
+        self.assertNotIn("labmon queue retry", cyc_state)
+
     def test_aggregate_priority_and_shared_determinism(self):
         items = [
             {"name": "j_norm", "why": "显存不够", "dep": None, "cpu_wait": 660},
