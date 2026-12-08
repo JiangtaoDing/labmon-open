@@ -223,6 +223,8 @@ def dead_dep_closure(
                 elif deps_typed:
                     ek = "hard"
                 else:
+                    # 可删（#870 滚动升级兼容）：未报 deps2 能力的旧版 worker/旧版看板元数据不区分 after= 与 afterany=，保守标 unknown 防误判 failed；
+                    # 各台 worker 与主备看板升级并写过一轮状态后不再触发，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
                     ek = "unknown"
                 old_ek = cur_edges.get(dk)
                 if old_ek is None or edge_rank[ek] < edge_rank[old_ek]:
@@ -535,6 +537,8 @@ class DepsMixin:
         for host, _, _, ln in self.dep_lanes:
             proj = ln["project"]
             dmap = ln.get("deps") or {}
+            # 可删（#870 滚动升级兼容）：按 peer_caps 里的 deps2（或 deps_board 透传的 deps_typed）识别是否具备边类型区分能力；
+            # 各台 worker 与主备看板升级并写过一轮状态后不再需要区分旧版未知边，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
             if host is None:
                 deps_typed = True
             elif "deps_typed" in ln:

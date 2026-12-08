@@ -985,6 +985,8 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
                 "deps": deps_out,
                 "par": par,
                 "held": held,
+                # 可删（#870 滚动升级兼容）：未带 da 与 deps_any 的旧版看板/worker 元数据视为边类型未知；
+                # 各台 worker 与主备看板升级并写过一轮状态后不再触发，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
                 "deps_typed": bool(ln.get("da")) or ("deps_any" in ln),
             }
             if deps_any_out:
