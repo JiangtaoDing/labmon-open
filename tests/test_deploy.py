@@ -1404,11 +1404,12 @@ feature/untracked|
         remote_all = DP.parse_ls_remote_refs(ls_all)
         self.assertEqual(remote_all, {"refs/heads/main", "refs/pull/7/head", "refs/tags/v1.0"})
         local_custom = "\n".join([
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-            "refs/remotes/origin/pr/7",
-            "refs/remotes/origin/pr/9",
-            "refs/remotes/origin/fix/stale-1",
+            "refs/remotes/origin/HEAD\trefs/remotes/origin/main",
+            "refs/remotes/origin/alias\trefs/remotes/origin/main",
+            "refs/remotes/origin/main\t",
+            "refs/remotes/origin/pr/7\t",
+            "refs/remotes/origin/pr/9\t",
+            "refs/remotes/origin/fix/stale-1\t",
         ])
         specs = [
             "+refs/heads/main:refs/remotes/origin/main",
@@ -1612,6 +1613,48 @@ class AutoCleanBranchesRepoTest(unittest.TestCase):
         self.assertIn("review/pr-7", self._local_branches())
         self.assertIn("refs/remotes/origin/pr/7", self._remote_refs())
         self.assertNotIn("refs/remotes/origin/pr/9", self._remote_refs())
+
+    def test_squash_branch_same_patch_different_hunk_position_is_kept(self):
+        """分支改 left() 0->1 而 main 改同文件相同上下文的 right() 0->1 时，patch-id 相同但合入结果不同，必须保留不误删。"""
+        base_code = (
+            "def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0\n    # end1\n    # end2\n    # end3\n\n\n"
+            "def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0\n    # end1\n    # end2\n    # end3\n"
+        )
+        commit(self.cli, "pair.py", base_code, "add pair.py")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        # 分支只改 left()
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/change-left", "main")
+        left_code = base_code.replace("def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0",
+                                      "def left():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 1", 1)
+        commit(self.cli, "pair.py", left_code, "change left to 1")
+
+        # main 只改 right()
+        sh_git(self.cli, "checkout", "-q", "main")
+        right_code = base_code.replace("def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 0",
+                                       "def right():\n    # ctx1\n    # ctx2\n    # ctx3\n    # ctx4\n    return 1", 1)
+        commit(self.cli, "pair.py", right_code, "change right to 1")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            self.assertFalse(DP.is_squashed_into("feat/change-left", "origin/main"))
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertIn("feat/change-left", self._local_branches())
+
+    def test_non_head_remote_symref_is_not_dereferenced_or_deleted(self):
+        """单分支 fetch 下存在非 HEAD 符号引用（如 refs/remotes/origin/alias -> refs/remotes/origin/main）时，绝不解引用误删 origin/main。"""
+        main_sha = sh_git(self.cli, "rev-parse", "origin/main")
+        sh_git(self.cli, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        sh_git(self.cli, "symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main")
+
+        with mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "say", lambda m: None):
+            deleted = DP.auto_clean_branches()
+
+        self.assertEqual(deleted, 0)
+        self.assertEqual(sh_git(self.cli, "rev-parse", "origin/main"), main_sha)
+        self.assertEqual(sh_git(self.cli, "symbolic-ref", "refs/remotes/origin/alias"), "refs/remotes/origin/main")
 
     def test_offline_remote_unreachable_degrades_gracefully(self):
         """远端不可达/离线时温和降级不阻断部署，不删本地已知远端跟踪引用，也不误删对应分支或未合并分支。"""

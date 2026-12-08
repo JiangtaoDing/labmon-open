@@ -121,15 +121,6 @@ def git(*args: str) -> str:
     return r.stdout.strip()
 
 
-def git_bytes(*args: str, input_bytes: bytes | None = None) -> bytes:
-    """以字节模式执行 git 命令，避免非 UTF-8 或二进制 diff 触发解码异常。"""
-    r = subprocess.run(["git", "-C", str(ROOT), *args], input=input_bytes, capture_output=True, timeout=300)
-    if r.returncode:
-        last = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
-        raise Stop(f"git {' '.join(args)} 失败：{last[-1] if last else r.returncode}")
-    return r.stdout
-
-
 def parse_worktree_branches(porcelain_output: str) -> set[str]:
     """从 git worktree list --porcelain 输出中提取所有 worktree 正在检出的分支名。"""
     active = set()
@@ -170,12 +161,21 @@ def parse_ls_remote_heads(ls_remote_output: str) -> set[str]:
     return {ref[len(prefix):] for ref in parse_ls_remote_refs(ls_remote_output) if ref.startswith(prefix) and len(ref) > len(prefix)}
 
 
-def parse_remote_refs(for_each_ref_output: str, remote: str = "origin") -> dict[str, str]:
-    """从 git for-each-ref --format=%(refname) refs/remotes/<remote> 输出中提取 {后缀名: 完整引用}（排除 HEAD）。"""
+def parse_remote_refs(for_each_ref_output: str, remote: str = "origin", *, include_symrefs: bool = False) -> dict[str, str]:
+    """从 git for-each-ref --format=%(refname)%09%(symref) refs/remotes/<remote>（或仅 %(refname)）输出中
+    提取 {后缀名: 完整引用}，默认排除 HEAD 与所有符号引用（%(symref) 非空）。"""
     refs: dict[str, str] = {}
     prefix = f"refs/remotes/{remote}/"
-    for line in for_each_ref_output.splitlines():
-        ref = line.strip()
+    for raw in for_each_ref_output.splitlines():
+        if not raw.strip():
+            continue
+        if "\t" in raw:
+            ref, symref = raw.split("\t", 1)
+            ref, symref = ref.strip(), symref.strip()
+        else:
+            ref, symref = raw.strip(), ""
+        if not include_symrefs and symref:
+            continue
         if not ref.startswith(prefix):
             continue
         name = ref[len(prefix):]
@@ -225,7 +225,7 @@ def find_stale_remote_refs(
     remote: str = "origin",
     fetch_refspecs: list[str] | None = None,
 ) -> list[str]:
-    """按 remote.<remote>.fetch 映射比对本地 refs/remotes/<remote>/* 与远端真实引用集合，返回远端已不存在的悬空引用（排除 HEAD）。"""
+    """按 remote.<remote>.fetch 映射比对本地非符号 refs/remotes/<remote>/* 与远端真实引用集合，返回远端已不存在的悬空引用。"""
     norm_remote = {r if r.startswith("refs/") else f"refs/heads/{r}" for r in remote_refs}
     specs = list(fetch_refspecs or [])
     local_refs = parse_remote_refs(local_remote_refs_output, remote=remote)
@@ -251,13 +251,12 @@ def parse_local_branches(for_each_ref_output: str) -> set[str]:
 
 
 def parse_branch_upstreams(for_each_ref_output: str) -> dict[str, str]:
-    """从 git for-each-ref --format=%(refname:short)|%(upstream) refs/heads 输出中提取 {分支名: 完整 upstream 引用}。"""
+    """从 git for-each-ref --format=%(refname:short)%09%(upstream) refs/heads 输出中提取 {分支名: 完整 upstream 引用}。"""
     upstreams: dict[str, str] = {}
     for line in for_each_ref_output.splitlines():
-        line = line.strip()
-        if not line or "|" not in line:
+        if not line.strip() or "\t" not in line:
             continue
-        branch, up = line.split("|", 1)
+        branch, up = line.split("\t", 1)
         branch, up = branch.strip(), up.strip()
         if branch and up:
             upstreams[branch] = up
@@ -278,42 +277,23 @@ def parse_gone_branches(for_each_ref_output: str) -> set[str]:
     return branches
 
 
-def parse_patch_ids(patch_id_output: str) -> set[str]:
-    """从 git patch-id --verbatim 输出中提取非零 patch-id 集合。"""
-    ids: set[str] = set()
-    zero = "0" * 40
-    for line in patch_id_output.splitlines():
-        parts = line.strip().split()
-        if parts and parts[0] != zero:
-            ids.add(parts[0])
-    return ids
-
-
 def is_squashed_into(branch: str, base_ref: str) -> bool:
-    """用 Git 原生补丁等价检测判断 branch 是否已被 squash-merged 到 base_ref：
-    先以 merge-base + commit-tree + git cherry 初筛，再以 git patch-id --verbatim 核验计入空白差异的内容等价性；
-    任一步失败均按未合入保守保留。"""
+    """用纯内存三方合并证明 branch 的改动已完整合入 base_ref：
+    先核对 branch^{tree} != merge-base^{tree}（排除空差异分支），再执行 git merge-tree --write-tree base_ref branch，
+    仅当退出码为 0（零冲突）且合并结果树 SHA 严格等于 base_ref^{tree} 时返回 True；
+    低版本 Git 不支持 --write-tree 或任一步失败均保守返回 False。"""
     try:
         ancestor = git("merge-base", base_ref, branch)
-        tree = git("rev-parse", f"{branch}^{{tree}}")
-        if not ancestor or not tree:
+        if not ancestor:
             return False
-        dangling = git("-c", "user.name=labmon", "-c", "user.email=labmon@local",
-                       "commit-tree", tree, "-p", ancestor, "-m", "_")
-        if not dangling:
+        branch_tree = git("rev-parse", f"{branch}^{{tree}}")
+        ancestor_tree = git("rev-parse", f"{ancestor}^{{tree}}")
+        base_tree = git("rev-parse", f"{base_ref}^{{tree}}")
+        if not branch_tree or not ancestor_tree or not base_tree or branch_tree == ancestor_tree:
             return False
-        cherry_out = git("cherry", base_ref, dangling)
-        if not any(line.startswith("- ") for line in cherry_out.splitlines()):
-            return False
-        branch_diff = git_bytes("diff", "--no-ext-diff", "--binary", ancestor, branch)
-        if not branch_diff.strip():
-            return False
-        branch_pids = parse_patch_ids(git_bytes("patch-id", "--verbatim", input_bytes=branch_diff).decode("ascii", "replace"))
-        if not branch_pids:
-            return False
-        base_log = git_bytes("log", "-p", "--no-ext-diff", "--binary", "--no-merges", f"{ancestor}..{base_ref}")
-        base_pids = parse_patch_ids(git_bytes("patch-id", "--verbatim", input_bytes=base_log).decode("ascii", "replace"))
-        return bool(branch_pids & base_pids)
+        merged_out = git("merge-tree", "--write-tree", base_ref, branch)
+        merged_tree = merged_out.splitlines()[0].strip() if merged_out else ""
+        return bool(merged_tree) and merged_tree == base_tree
     except Exception:
         return False
 
@@ -347,8 +327,9 @@ def auto_clean_branches() -> int:
             remote_ok = False
             say(f"自动清理分支：拉取远端失败，按离线降级处理（不影响部署）：{e}")
 
-        local_remote_refs = git("for-each-ref", "--format=%(refname)", "refs/remotes/origin")
+        local_remote_refs = git("for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/origin")
         local_remote_map = parse_remote_refs(local_remote_refs, remote="origin")
+        all_local_remote_map = parse_remote_refs(local_remote_refs, remote="origin", include_symrefs=True)
         remote_keep = set(local_remote_map)
         deleted_remote_refs: set[str] = set()
         pruned_refs = 0
@@ -366,7 +347,7 @@ def auto_clean_branches() -> int:
                     fetch_specs = []
                 for ref in find_stale_remote_refs(local_remote_refs, remote_refs_all, remote="origin", fetch_refspecs=fetch_specs):
                     try:
-                        git("update-ref", "-d", ref)
+                        git("update-ref", "--no-deref", "-d", ref)
                         deleted_remote_refs.add(ref)
                         pruned_refs += 1
                     except Exception as e:
@@ -383,10 +364,10 @@ def auto_clean_branches() -> int:
         all_local = parse_local_branches(branch_refs)
         gone = parse_gone_branches(branch_refs)
 
-        alive_remote_refs = set(local_remote_map.values()) - deleted_remote_refs
+        alive_remote_refs = set(all_local_remote_map.values()) - deleted_remote_refs
         if alive_remote_refs:
             try:
-                up_out = git("for-each-ref", "--format=%(refname:short)|%(upstream)", "refs/heads")
+                up_out = git("for-each-ref", "--format=%(refname:short)%09%(upstream)", "refs/heads")
                 base_full_ref = f"refs/remotes/origin/{D.BRANCH}"
                 for br, up in parse_branch_upstreams(up_out).items():
                     if up in alive_remote_refs and up != base_full_ref:
