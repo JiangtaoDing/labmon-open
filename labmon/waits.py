@@ -223,7 +223,8 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
     current = {
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
         if a.get("to") != "user" and not (
-            a["key"].startswith("dep:") and a["key"].endswith(":cycle") and a["key"].split(":")[1] in cycle_lids
+            a["key"].startswith("dep:") and a["key"].endswith(":cycle")
+            and any(a["key"].startswith(f"dep:{lid}:") for lid in cycle_lids)
         )
     }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
     current.update(cycle_lanes)
