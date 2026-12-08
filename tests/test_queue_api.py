@@ -407,32 +407,44 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertNotIn("ja", cm.exception.msg)
         self.assertEqual(q1.read_text(encoding="utf-8"), orig)
 
-        # HTTP POST /api/queue/rm --dry-run：预览但不写盘、不写审计
-        evs_before = len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"])
-        code, dry_r = self._http("POST", "/api/queue/rm", self.amy_tok, {
-            "project": "pa", "host": "h1", "jobs": "q1.txt",
-            "names": ["jf"], "cascade_after": True, "dry_run": True,
-        })
-        self.assertEqual(code, 200, dry_r)
-        self.assertTrue(dry_r["dry_run"])
-        self.assertEqual(dry_r["removed"], ["jf", "jd1", "jd2"])
-        self.assertEqual(dry_r["cascaded"], ["jd1", "jd2"])
-        self.assertEqual(sorted(dry_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
-        self.assertIn("[dry-run]", dry_r["out"])
-        self.assertEqual(q1.read_text(encoding="utf-8"), orig)
-        self.assertTrue((st_dir / "jf.failed").exists())
-        self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before)
+        # HTTP POST /api/queue/rm --dry-run 与真实级联移除
+        srv = SV.Server(("127.0.0.1", 0), [])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        amy_op = bearer_opener(self.amy_tok)
+        try:
+            # --dry-run：预览但不写盘、不写审计
+            evs_before = len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"])
+            with amy_op.open(post_req(f"{base}/api/queue/rm", json.dumps({
+                "project": "pa", "host": "h1", "jobs": "q1.txt",
+                "names": ["jf"], "cascade_after": True, "dry_run": True,
+            }).encode())) as r:
+                self.assertEqual(r.status, 200)
+                dry_r = json.loads(r.read())
+            self.assertTrue(dry_r["dry_run"])
+            self.assertEqual(dry_r["removed"], ["jf", "jd1", "jd2"])
+            self.assertEqual(dry_r["cascaded"], ["jd1", "jd2"])
+            self.assertEqual(sorted(dry_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
+            self.assertIn("[dry-run]", dry_r["out"])
+            self.assertEqual(q1.read_text(encoding="utf-8"), orig)
+            self.assertTrue((st_dir / "jf.failed").exists())
+            self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before)
 
-        # HTTP POST /api/queue/rm 真实级联移除：清标记、保留 .done 与 afterany=、写审计
-        code, go_r = self._http("POST", "/api/queue/rm", self.amy_tok, {
-            "project": "pa", "host": "h1", "jobs": "q1.txt",
-            "names": ["jf"], "cascade_after": True,
-        })
-        self.assertEqual(code, 200, go_r)
-        self.assertFalse(go_r["dry_run"])
-        self.assertEqual(go_r["removed"], ["jf", "jd1", "jd2"])
-        self.assertEqual(go_r["cascaded"], ["jd1", "jd2"])
-        self.assertEqual(sorted(go_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
+            # 真实级联移除：清标记、保留 .done 与 afterany=、写审计
+            with amy_op.open(post_req(f"{base}/api/queue/rm", json.dumps({
+                "project": "pa", "host": "h1", "jobs": "q1.txt",
+                "names": ["jf"], "cascade_after": True,
+            }).encode())) as r:
+                self.assertEqual(r.status, 200)
+                go_r = json.loads(r.read())
+            self.assertFalse(go_r["dry_run"])
+            self.assertEqual(go_r["removed"], ["jf", "jd1", "jd2"])
+            self.assertEqual(go_r["cascaded"], ["jd1", "jd2"])
+            self.assertEqual(sorted(go_r["cleaned_marks"]), ["jd1.verify", "jf.failed", "jf.rc"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
         after = q1.read_text(encoding="utf-8")
         self.assertNotIn("jf |", after)
         self.assertNotIn("jd1 |", after)
