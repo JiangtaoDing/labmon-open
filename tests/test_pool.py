@@ -2551,6 +2551,12 @@ worker_home = "/data/lab/labmon"
         self.assertIn("h-brw", captured["hs"])
         self.assertIn("h1", captured["hs"])
 
+        # hosts.toml 池配置异常（ConfigError）时不中断采集，温和降级从 wst 的 consumes 汇总在线消费机
+        wst_fallback = {"h2": {"id": "h2", "status": {"shared_pools": ["p1"]}}}
+        with mock.patch.object(P.CF, "pools", side_effect=P.CF.ConfigError("bad pool")), \
+                mock.patch.object(P.CF, "active_hosts", side_effect=P.CF.ConfigError("bad hosts")):
+            self.assertEqual(P.shared_consumers("p1", "pa", wst_fallback), ["h2"])
+
 
 if __name__ == "__main__":
     unittest.main()

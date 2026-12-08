@@ -104,8 +104,20 @@ def shared_consumers(pid: str, project: str | None, wst: dict[str, dict] | None 
     项目快照 lane["consumers"]，避免前端另行推断消费资格。"""
     if not pid:
         return []
-    pm = CF.pools() if pool_map is None else pool_map
-    hs = CF.active_hosts() if hosts is None else hosts
+    if pool_map is None:
+        try:
+            pm = CF.pools()
+        except CF.ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    if hosts is None:
+        try:
+            hs = CF.active_hosts()
+        except CF.ConfigError:
+            hs = []
+    else:
+        hs = hosts
     wst = wst or {}
     out: set[str] = set()
     scope_cache: dict[str, dict] = {}
