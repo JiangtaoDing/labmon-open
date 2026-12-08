@@ -684,6 +684,53 @@ def clear_stop_request(paths, my_pid=None):
         pass
 
 
+def parent_guard_from_env(env=None, now=None):
+    """解析测试显式注入的父进程存活与最长存活守卫（LABMON_PARENT_PID / LABMON_MAX_LIFE_S，唯一实现）。
+    生产环境均不设置时返回 None（热路径零系统调用、行为 100% 零变化）。"""
+    src = os.environ if env is None else env
+    parent_pid = None
+    raw_pid = (src.get("LABMON_PARENT_PID") or "").strip()
+    if raw_pid:
+        try:
+            v = int(raw_pid)
+            if v > 1 and v != os.getpid():
+                parent_pid = v
+        except ValueError:
+            pass
+    max_life_s = None
+    raw_life = (src.get("LABMON_MAX_LIFE_S") or "").strip()
+    if raw_life:
+        try:
+            v = float(raw_life)
+            if v > 0 and v == v and v != float("inf"):
+                max_life_s = v
+        except ValueError:
+            pass
+    if parent_pid is None and max_life_s is None:
+        return None
+    t0 = time.monotonic() if now is None else float(now)
+    deadline = (t0 + max_life_s) if max_life_s is not None else None
+    return {"parent_pid": parent_pid, "max_life_s": max_life_s, "deadline": deadline}
+
+
+def parent_guard_reason(guard, now=None, alive_fn=None):
+    """检测测试守卫是否触发退出；未触发返回 None，触发返回中文原因字符串。
+    最长存活上限使用单调时钟，避免测试推进 wall clock 或系统校时误触发。"""
+    if not guard:
+        return None
+    ppid = guard.get("parent_pid")
+    if ppid is not None:
+        chk = is_pid_alive if alive_fn is None else alive_fn
+        if not chk(ppid):
+            return "父进程已退出（LABMON_PARENT_PID=%d）" % ppid
+    deadline = guard.get("deadline")
+    if deadline is not None:
+        cur = time.monotonic() if now is None else float(now)
+        if cur >= deadline:
+            return "超过测试最长存活上限（LABMON_MAX_LIFE_S=%.1fs）" % guard["max_life_s"]
+    return None
+
+
 def no_window_kwargs():
     """Windows 后台静默子进程参数（唯一实现）：避免桌面会话弹出控制台黑框，非 Windows 返回空字典。"""
     if is_windows():

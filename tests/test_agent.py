@@ -32,13 +32,13 @@ from tests import fixtures
 
 def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
     """为单个用例创建独立临时状态目录与 hosts.toml，并隔离环境变量。"""
-    tmp = Path(tempfile.mkdtemp(prefix="labmon-agent-test-"))
-    case.addCleanup(shutil.rmtree, tmp, True)
+    tmp = fixtures.mkdtemp(case, prefix="labmon-agent-test-", procs=True)
     state = tmp / "state"
     state.mkdir(parents=True, exist_ok=True)
     hosts = tmp / "hosts.toml"
     hosts.write_text("", encoding="utf-8")
     env = mock.patch.dict(os.environ, {
+        **fixtures.parent_guard_env(),
         "LABMON_STATE": str(state),
         "LABMON_HOSTS": str(hosts),
         "LABMON_NO_NOTIFY": "1",

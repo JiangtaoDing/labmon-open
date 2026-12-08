@@ -31,6 +31,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -55,6 +57,168 @@ from labmon import service as _service  # noqa: E402
 _service.MANAGER = "launchd"     # 托管配置在哪个平台都按 launchd 的读写（各用例把 PLIST 打桩到临时文件）；systemd 的用例自己换 MANAGER 与 UNIT_FILE（#164）
 from labmon import serve as _serve  # noqa: E402
 _serve._MIGRATE["started"] = True   # 测试里工作台一轮不起后台迁移线程（临时目录删掉时它可能还在写库）；测它的用例自己重置（#641）
+from labmon.worker import osutil as _worker_osutil  # noqa: E402
+
+
+def _install_sigterm_cleanup() -> None:
+    """在测试主线程把默认 SIGTERM 转为 SystemExit，使超时或外部温和终止能正常走完 addCleanup 清理临时目录与子进程。"""
+    if not hasattr(signal, "SIGTERM"):
+        return
+    if threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+            return
+        signal.signal(signal.SIGTERM, lambda signum, _frame: (_ for _ in ()).throw(SystemExit(128 + signum)))
+    except (OSError, ValueError):
+        pass
+
+
+_install_sigterm_cleanup()
+
+
+# ---------- 测试子进程与临时目录清理（唯一实现） ----------
+DEFAULT_TEST_MAX_LIFE_S = "300"
+
+
+def parent_guard_env(max_life_s: str = DEFAULT_TEST_MAX_LIFE_S) -> dict[str, str]:
+    """返回测试默认注入的父进程存活守卫环境变量（LABMON_PARENT_PID / LABMON_MAX_LIFE_S）。"""
+    return {"LABMON_PARENT_PID": str(os.getpid()), "LABMON_MAX_LIFE_S": str(max_life_s)}
+
+
+def path_in_cmdline(cmdline: str, prefixes: tuple[str, ...]) -> bool:
+    """精确判断进程命令行是否包含本测试专属临时目录前缀（带路径边界，绝不误命中宿主机真实进程）。"""
+    if not cmdline:
+        return False
+    seps = (os.sep, "/", "\\", " ", "\t", "'", '"', "=", ",", ":", ";")
+    for raw_pref in prefixes:
+        pref = (raw_pref or "").rstrip("/\\")
+        if not pref:
+            continue
+        idx = cmdline.find(pref)
+        while idx != -1:
+            end = idx + len(pref)
+            if end == len(cmdline) or cmdline[end] in seps:
+                return True
+            idx = cmdline.find(pref, idx + 1)
+    return False
+
+
+def pid_alive(pid: int) -> bool:
+    """检查单个 PID 是否存活：直接复用唯一实现 worker.osutil.is_pid_alive。"""
+    return bool(_worker_osutil.is_pid_alive(pid))
+
+
+def find_tmp_procs(tmp: Path) -> list[tuple[int, int]]:
+    """仅查找属于本测试专属 tmp 目录的残留子进程 [(pid, pgid), ...]，绝不触碰宿主机真实 labmon 进程。"""
+    if os.name == "nt":
+        return []
+    me = os.getpid()
+    prefixes = tuple(dict.fromkeys([str(tmp), os.path.realpath(str(tmp))]))
+    pid_cmd_map: dict[int, tuple[int, str]] = {}
+    try:
+        r = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,pgid=,command="],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
+                if not m:
+                    continue
+                pid, pgid, cmd = int(m.group(1)), int(m.group(2)), m.group(3)
+                if pid <= 1 or pid == me:
+                    continue
+                pid_cmd_map[pid] = (pgid, cmd)
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    found: dict[int, int] = {}
+    # 1. 命令行精确命中本测试专属 tmp 路径前缀的进程（覆盖 detached worker/agent/zipapp）
+    for pid, (pgid, cmd) in pid_cmd_map.items():
+        if path_in_cmdline(cmd, prefixes):
+            found[pid] = pgid
+
+    # 2. 兜底核对 tmp 目录下尚未删除的 worker.pid（仅当命令行仍匹配本测试目录时才回收，防 PID 复用误杀）
+    if tmp.exists():
+        for pf in tmp.rglob("worker.pid"):
+            try:
+                raw = pf.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not raw.isdigit():
+                continue
+            pid = int(raw)
+            if pid <= 1 or pid == me or pid in found:
+                continue
+            info = pid_cmd_map.get(pid)
+            if info and path_in_cmdline(info[1], prefixes):
+                found[pid] = info[0]
+
+    return list(found.items())
+
+
+def signal_proc(pid: int, pgid: int, sig: int) -> None:
+    """安全发信号：仅对独立会话 leader 发 killpg，绝不向测试进程自身进程组发信号。"""
+    try:
+        my_pgrp = os.getpgrp()
+    except OSError:
+        my_pgrp = -1
+    try:
+        if pgid > 1 and pgid == pid and pgid != my_pgrp:
+            os.killpg(pgid, sig)
+        else:
+            os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def terminate_tmp_procs(tmp: Path, grace_s: float = 5.0) -> None:
+    """可靠终止并等待所有属于本测试专属 tmp 目录的 detached worker/agent 进程彻底退出。"""
+    for _round in range(2):
+        procs = find_tmp_procs(tmp)
+        if not procs:
+            return
+        for pid, pgid in procs:
+            signal_proc(pid, pgid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if not any(pid_alive(pid) for pid, _ in procs):
+                break
+            time.sleep(0.05)
+        alive = [(pid, pgid) for pid, pgid in procs if pid_alive(pid)]
+        if alive:
+            for pid, pgid in alive:
+                signal_proc(pid, pgid, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                if not any(pid_alive(pid) for pid, _ in alive):
+                    break
+                time.sleep(0.05)
+
+
+def cleanup_tmp(tmp: Path, *, procs: bool = True, grace_s: float = 5.0) -> None:
+    """先可靠回收本测试专属 tmp 下全部残留子进程（可选）并等其退出，再带重试彻底删除 tmp 目录。"""
+    if procs:
+        terminate_tmp_procs(tmp, grace_s=grace_s)
+    for i in range(20):
+        if not tmp.exists():
+            return
+        try:
+            shutil.rmtree(tmp)
+            return
+        except OSError:
+            if i == 19:
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                time.sleep(0.05)
+
+
+def mkdtemp(case, prefix: str = "labmon-test-", *, procs: bool = False) -> Path:
+    """创建测试专属临时目录并自动注册 addCleanup，杜绝裸 tempfile.mkdtemp() 漏清理。"""
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    case.addCleanup(cleanup_tmp, tmp, procs=procs)
+    return tmp
 
 
 # ---------- 假进程 ----------
@@ -164,8 +328,7 @@ def board(case, scopes=("project",), name: str = "boss", role: str = "admin"):
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()   # shutdown 不用等缺省 0.5 秒的轮询
     case.addCleanup(srv.server_close)
     case.addCleanup(srv.shutdown)
-    d = Path(tempfile.mkdtemp(prefix="labmon-client-"))
-    case.addCleanup(shutil.rmtree, d, True)
+    d = mkdtemp(case, prefix="labmon-client-")
     (d / "client.toml").write_text(f'[[servers]]\nurl = "http://127.0.0.1:{srv.server_address[1]}"\n')
     env = mock.patch.dict(os.environ, {"LABMON_CLIENT": str(d / "client.toml"), "LABMON_TOKEN": make_token(name, role, scopes)})
     env.start()
@@ -323,7 +486,7 @@ def worker_env(d: Path, **extra: str) -> dict:
     (ka / "ka.env").write_text(f"AGRI_ROOT={d / 'keepalive_demo'}\n")
     (d / "keepalive_demo").mkdir()
     (d / "keepalive_demo" / "ka_on").touch()
-    return dict(os.environ, **dict(no_host(d), LABMON_HOME=str(d / "home"), LABMON_TICK="0.3", KA_BIN=str(ka), KA_SH=str(ka / "ka.sh"), LABMON_GPUS="GPU-aaa:40000",
+    return dict(os.environ, **dict(no_host(d), **parent_guard_env(), LABMON_HOME=str(d / "home"), LABMON_TICK="0.3", KA_BIN=str(ka), KA_SH=str(ka / "ka.sh"), LABMON_GPUS="GPU-aaa:40000",
                                    LABMON_GPU_APPS="", LABMON_SLOTS=str(d / "slots"), LABMON_LOCAL=str(d / "local"), **extra))
 
 

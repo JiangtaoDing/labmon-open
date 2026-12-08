@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import dead_pid, kill_procs, make_queue, queue_procs, write_config  # noqa: E402
+from fixtures import dead_pid, kill_procs, make_queue, mkdtemp, queue_procs, write_config  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -817,7 +817,7 @@ class NoProgressTest(unittest.TestCase):
     def test_rewake_after_rerun(self):
         """#129：重跑（开跑时刻变了）后又卡住是新的一件，6 小时内也叫醒；同一次运行这一轮读失败没报、下一轮又报，不叫醒。"""
         from labmon.waits import _new_alerts
-        sf = Path(tempfile.mkdtemp()) / "w.json"
+        sf = mkdtemp(self, prefix="labmon-lq-") / "w.json"
 
         def woke(start, t, fresh=True):
             j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 60.0, "dur": None, "plan": None,
@@ -852,7 +852,7 @@ class NoProgressTest(unittest.TestCase):
     def test_noprogress_silent_escalation_rewakes(self):
         """#339：低估时任务无进度且日志持续静默 1h/2h/4h/8h，依次阶梯升级 key 唤醒 wait，满 8h 封顶不无限刷屏。"""
         from labmon.waits import _new_alerts
-        sf = Path(tempfile.mkdtemp()) / "w.json"
+        sf = mkdtemp(self, prefix="labmon-lq-") / "w.json"
         start = self.T
         log_t = start + 60                                                       # 开跑 1 分钟后卡死、日志不再更新
 
@@ -878,7 +878,7 @@ class NoProgressTest(unittest.TestCase):
     def test_noprogress_escalation_strict_guards(self):
         """#339：严格区分正常长跑与卡死——持续有普通日志输出、刚超估时未达严重门槛、有进度行或挂起均不升级。"""
         from labmon.waits import _new_alerts
-        sf = Path(tempfile.mkdtemp()) / "w.json"
+        sf = mkdtemp(self, prefix="labmon-lq-") / "w.json"
         start = self.T
 
         def run_at(dt_s, **kw):
@@ -907,7 +907,7 @@ class NoProgressTest(unittest.TestCase):
         self.assertEqual(list(cur_cap), [f"{base}:1h"])
 
         # 3) 日志偶发更新一行退回基础 key，6h 内不误唤醒；再次静默 1h 也不重报；满 2h 正常唤醒
-        sf2 = Path(tempfile.mkdtemp()) / "w2.json"
+        sf2 = mkdtemp(self, prefix="labmon-lq-") / "w2.json"
         c0 = run_at(30 * 60, log_mtime=start)
         self.assertEqual(_new_alerts(sf2, c0, start + 30 * 60), [base])
         c1 = run_at(3600, log_mtime=start)
@@ -979,7 +979,7 @@ class NoProgressTest(unittest.TestCase):
     def test_zero_of_one_fake_shell_triggers_noprogress_and_escalation(self):
         """#534：仅输出 PROGRESS 0/1 假壳时不置 seg['seen']，未超估时不误报，超估时满 30 分钟正常触发 noprogress 与 1h/2h/4h/8h 阶梯唤醒。"""
         from labmon.waits import _new_alerts
-        sf = Path(tempfile.mkdtemp()) / "w_zero.json"
+        sf = mkdtemp(self, prefix="labmon-lq-") / "w_zero.json"
         start = self.T
         log_t = start + 30
 

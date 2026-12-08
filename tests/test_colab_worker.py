@@ -54,146 +54,14 @@ from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
 
 
-def _path_in_cmdline(cmdline: str, prefixes: tuple[str, ...]) -> bool:
-    """精确判断进程命令行是否包含本测试专属临时目录前缀（带路径边界，绝不误命中宿主机真实进程）。"""
-    if not cmdline:
-        return False
-    for pref in prefixes:
-        if not pref:
-            continue
-        idx = cmdline.find(pref)
-        while idx != -1:
-            end = idx + len(pref)
-            if end == len(cmdline) or cmdline[end] in (os.sep, "/", "\\", " ", "\t", "'", '"', "=", ",", ":", ";"):
-                return True
-            idx = cmdline.find(pref, idx + 1)
-    return False
-
-
-def _find_tmp_procs(tmp: Path) -> list[tuple[int, int]]:
-    """仅查找属于本测试专属 tmp 目录的残留子进程 [(pid, pgid), ...]，绝不触碰宿主机真实 labmon 进程。"""
-    if os.name == "nt":
-        return []
-    me = os.getpid()
-    prefixes = tuple(dict.fromkeys([str(tmp), os.path.realpath(str(tmp))]))
-    pid_cmd_map: dict[int, tuple[int, str]] = {}
-    try:
-        r = subprocess.run(
-            ["ps", "-axo", "pid=,pgid=,command="],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if r.returncode == 0:
-            for line in r.stdout.splitlines():
-                m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
-                if not m:
-                    continue
-                pid, pgid, cmd = int(m.group(1)), int(m.group(2)), m.group(3)
-                if pid <= 1 or pid == me:
-                    continue
-                pid_cmd_map[pid] = (pgid, cmd)
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-    found: dict[int, int] = {}
-    # 1. 命令行精确命中本测试专属 tmp 路径前缀的进程（覆盖 detached worker/agent/zipapp）
-    for pid, (pgid, cmd) in pid_cmd_map.items():
-        if _path_in_cmdline(cmd, prefixes):
-            found[pid] = pgid
-
-    # 2. 兜底核对 tmp 目录下尚未删除的 worker.pid（仅当命令行仍匹配本测试目录时才回收，防 PID 复用误杀）
-    if tmp.exists():
-        for pf in tmp.rglob("worker.pid"):
-            try:
-                raw = pf.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if not raw.isdigit():
-                continue
-            pid = int(raw)
-            if pid <= 1 or pid == me or pid in found:
-                continue
-            info = pid_cmd_map.get(pid)
-            if info and _path_in_cmdline(info[1], prefixes):
-                found[pid] = info[0]
-
-    return list(found.items())
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def _signal_proc(pid: int, pgid: int, sig: int) -> None:
-    """安全发信号：仅对独立会话 leader 发 killpg，绝不向测试进程自身进程组发信号。"""
-    try:
-        my_pgrp = os.getpgrp()
-    except OSError:
-        my_pgrp = -1
-    try:
-        if pgid > 1 and pgid == pid and pgid != my_pgrp:
-            os.killpg(pgid, sig)
-        else:
-            os.kill(pid, sig)
-    except OSError:
-        pass
-
-
-def _terminate_tmp_procs(tmp: Path, grace_s: float = 5.0) -> None:
-    """可靠终止并等待所有属于本测试专属 tmp 目录的 detached worker/agent 进程彻底退出。"""
-    for _round in range(2):
-        procs = _find_tmp_procs(tmp)
-        if not procs:
-            return
-        for pid, pgid in procs:
-            _signal_proc(pid, pgid, signal.SIGTERM)
-        deadline = time.monotonic() + grace_s
-        while time.monotonic() < deadline:
-            if not any(_pid_alive(pid) for pid, _ in procs):
-                break
-            time.sleep(0.05)
-        alive = [(pid, pgid) for pid, pgid in procs if _pid_alive(pid)]
-        if alive:
-            for pid, pgid in alive:
-                _signal_proc(pid, pgid, signal.SIGKILL)
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline:
-                if not any(_pid_alive(pid) for pid, _ in alive):
-                    break
-                time.sleep(0.05)
-
-
-def _cleanup_isolated(tmp: Path) -> None:
-    """先可靠回收本测试专属 tmp 下全部残留子进程并等其退出，再带重试彻底删除 tmp 目录。"""
-    _terminate_tmp_procs(tmp)
-    for i in range(20):
-        if not tmp.exists():
-            return
-        try:
-            shutil.rmtree(tmp)
-            return
-        except OSError:
-            if i == 19:
-                shutil.rmtree(tmp, ignore_errors=True)
-            else:
-                time.sleep(0.05)
-
-
 def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
-    tmp = Path(tempfile.mkdtemp(prefix="labmon-c4-test-"))
-    case.addCleanup(_cleanup_isolated, tmp)
+    tmp = FX.mkdtemp(case, prefix="labmon-c4-test-", procs=True)
     state = tmp / "state"
     state.mkdir(parents=True, exist_ok=True)
     hosts = tmp / "hosts.toml"
     hosts.write_text("", encoding="utf-8")
     env = mock.patch.dict(os.environ, {
+        **FX.parent_guard_env(),
         "LABMON_STATE": str(state),
         "LABMON_HOSTS": str(hosts),
         "LABMON_NO_NOTIFY": "1",
@@ -3003,8 +2871,8 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.addCleanup(lambda: (p_other.kill(), p_other.wait(timeout=5)) if p_other.poll() is None else None)
         try:
             self.assertTrue(_wait_until(lambda: (wscript.parent / "worker.log").is_file(), timeout=5))
-            _cleanup_isolated(victim_tmp)
-            self.assertTrue(_wait_until(lambda: p_victim.poll() is not None or not _pid_alive(p_victim.pid), timeout=3))
+            FX.cleanup_tmp(victim_tmp, procs=True)
+            self.assertTrue(_wait_until(lambda: p_victim.poll() is not None or not FX.pid_alive(p_victim.pid), timeout=3))
             self.assertFalse(victim_tmp.exists(), f"清理后专属临时目录仍残留：{victim_tmp}")
             # 绝不误杀其他目录的无关进程
             self.assertIsNone(p_other.poll(), "绝不可误杀非本测试专属 tmp 的其他进程")
