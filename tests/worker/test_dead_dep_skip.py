@@ -26,6 +26,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
         sys.path.insert(0, str(_p))
 
 from helpers import UnitBase  # noqa: E402
+from labmon import collect as CL  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon import waits as W  # noqa: E402
@@ -542,13 +543,13 @@ class DeadDepParallelWindowTest(UnitBase):
                     "id": "ext1",
                     "online": True,
                     "worker_up": True,
-                    "status": {"t": now, "todo": ext_todo, "plan": {"t": now, "lanes": []}},
+                    "status": {"t": now, "caps": list(self.m.CAPS), "todo": ext_todo, "plan": {"t": now, "lanes": []}},
                 },
                 {
                     "id": "t",
                     "online": True,
                     "worker_up": True,
-                    "status": {"t": now, "todo": self.w.todo, "plan": {"t": now, "lanes": []}},
+                    "status": {"t": now, "caps": list(self.m.CAPS), "todo": self.w.todo, "plan": {"t": now, "lanes": []}},
                 },
             ],
         }
@@ -585,6 +586,7 @@ class DeadDepParallelWindowTest(UnitBase):
         with mock.patch("labmon.overview._host_allowed_projects", lambda h: None):
             payload = O._deps_board_payload(hosts_cfg[1], bd_snap, [{"id": "pa", "lanes": []}], now, ov_snap)
         self.assertIsNotNone(payload)
+        self.assertEqual(payload["lanes"][0].get("da"), 1)
         Path(self.w.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
 
         # worker 读取 deps_board.json 并运行 tick
@@ -599,11 +601,184 @@ class DeadDepParallelWindowTest(UnitBase):
             self.assertEqual(wmap["w_hard_down"]["dep"], "failed")
             self.assertEqual(wmap["w_any_down"]["dep"], "wait")
 
-    def test_waits_job_state_intrinsic_cycle_skip_vs_window_deadlock(self):
-        # 衔接核对 waits._job_state_core：
-        # 1) 固有显式环 A/B 占 len(bad)=2>=par=2，但已被跳过、u1 有排程或车道在跑 -> A/B 判 blocked，u1 仍为 queued；
-        # 2) #334 窗口死锁（无排程、无在跑） -> 窗口外 u1 仍判 blocked（"并行窗口已死锁"）。
+    def test_rolling_upgrade_old_worker_unknown_edge_type_conservative(self):
+        # 滚动升级兼容（P2 回归）：旧 worker（未报 deps2 能力）把 afterany=root_fail 也序列化成二元 deps 且无 deps_any；
+        # 无论经同盘 peer_todo 还是跨盘 deps_board.json，新 worker 对未知边类型必须保守处理，绝不把仍可执行的 mid 及下游误判 failed 跳过窗口。
         now = time.time()
+        # 1) 同盘 peer_todo 路径：旧 worker（无 deps2）上的 mid 写的是 afterany=root_fail，序列化后仅剩二元 deps
+        qs_local = self.hosts.queues({
+            "local": [
+                "# labmon: par=2",
+                "j_down|true   # gpus=0 est_min=10 after=mid",
+                "u1|true   # gpus=0 est_min=10",
+                "u2|true   # gpus=0 est_min=10",
+            ],
+        }, "pa")
+        # 让 root_fail 失败
+        self.w.hist = [{"project": "pa", "name": "root_fail", "rc": "1", "t1": now - 60}]
+        old_todo = [{
+            "project": "pa", "root": "/old/proj", "queue": "jobs/q.txt",
+            "jobs": ["mid"], "deps": {"mid": [["pa", "root_fail"]]}, "gang": {}, "held": None, "par": 2,
+        }]
+        old_caps = [c for c in self.m.CAPS if c != self.m.DEPS_ANY_CAP]
+        self.hosts.status("old_h", todo=old_todo, caps=old_caps)
+        self.w.peer_t = 0.0
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs_local, True)
+            # mid 来自旧 worker 且无 deps2，不能把未知边当强依赖判死 -> j_down 保持正常 wait 占第 1 格，只放行 u1，不越格放行 u2！
+            self.assertNotIn(("pa", "mid"), self.w.dead_deps)
+            self.assertNotIn(("pa", "j_down"), self.w.dead_deps)
+            self.assertEqual(launched, ["u1"])
+            st = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            wmap = {w["name"]: w for w in st["waiting"]}
+            self.assertEqual(wmap["j_down"]["dep"], "wait")
+
+            # 远端升级为带 deps2 能力的新 worker，且 mid 确为强依赖 after=root_fail（无 deps_any） -> 立即判死跳过占格，放行 u2！
+            self.hosts.status("old_h", todo=old_todo, caps=list(self.m.CAPS))
+            self.w.peer_t = 0.0
+            self.w.tick(qs_local, False)
+            self.assertIn(("pa", "mid"), self.w.dead_deps)
+            self.assertIn(("pa", "j_down"), self.w.dead_deps)
+            self.assertEqual(launched, ["u1", "u2"])
+
+        # 2) 跨盘 deps_board.json 路径：真实 board_deps_snapshot -> _deps_board_payload -> parse_deps_board
+        ov_old = {
+            "hosts": [
+                {
+                    "id": "ext_old", "online": True, "worker_up": True,
+                    "status": {"t": now, "caps": old_caps, "todo": old_todo, "plan": {"t": now, "lanes": []}},
+                },
+                {
+                    "id": "t", "online": True, "worker_up": True,
+                    "status": {"t": now, "caps": list(self.m.CAPS), "todo": self.w.todo, "plan": {"t": now, "lanes": []}},
+                },
+            ],
+        }
+        bstate = Path(self.hosts.d, "board_state_old")
+        pdir = bstate / "pa"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "snapshot.json").write_text(json.dumps({
+            "lanes": [{"id": "l1", "host": "ext_old"}],
+            "jobs": [{"id": "root_fail", "lane": "l1", "status": "failed", "end_ts": now - 30}],
+        }), encoding="utf-8")
+        hosts_cfg = [
+            {"id": "ext_old", "standalone": True, "data_root": "/ext_old/work", "worker_home": "/ext_old/home"},
+            {"id": "t", "standalone": True, "data_root": "/t/work", "worker_home": "/t/home"},
+        ]
+        with mock.patch("labmon.waits.PJ.registered", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.project_ids", lambda: ["pa"]), \
+             mock.patch("labmon.waits.PJ.out_dir", lambda pid: bstate / pid), \
+             mock.patch("labmon.waits.DB.query_usage", lambda **kw: []):
+            bd_old = W.board_deps_snapshot(
+                ov_old, t=now, ephemeral_recs=[],
+                host_homes={"ext_old": ("local", "ext_old"), "t": ("local", "t")},
+            )
+        with mock.patch("labmon.overview._host_allowed_projects", lambda h: None):
+            payload_old = O._deps_board_payload(hosts_cfg[1], bd_old, [{"id": "pa", "lanes": []}], now, ov_old)
+        self.assertIsNotNone(payload_old)
+        self.assertNotIn("da", payload_old["lanes"][0])
+        parsed_old = WP.parse_deps_board(payload_old, now)
+        self.assertFalse(parsed_old["lanes"][0]["deps_typed"])
+        dd_old = self.m.dead_dep_closure(
+            {("pa", "root_fail"): "failed", ("pa", "mid"): "pending", ("pa", "j_down"): "pending"},
+            [
+                ("pa", ["mid"], {"mid": [["pa", "root_fail"]]}, {}, 2, False),
+                ("pa", ["j_down"], {"j_down": [["pa", "mid"]]}, {}, 2, True),
+            ],
+        )
+        self.assertEqual(dd_old, {})
+
+    def test_real_collect_pipeline_intrinsic_cycle_with_unknown_eta_wait_not_blocked(self):
+        # P1 真实采集链路集成回归：Worker.tick -> status.json -> probe.worker_view -> collect.parse_gpu_queue -> waits._job_state_core
+        # 1) par=2 清单含固有环 A <-> B + 正常等待 W（等另一车道无估时正在运行的 slow_up），车道无在跑且 W 无 ETA：
+        #    A/B 判 blocked，W 必须保持 queued，绝不能因缺 ETA 被误判成并行窗口死锁！
+        # 2) #334 真窗口死锁 [a(after=b), b(after=c), c] 走同一真实采集链路：ln["win_deadlock"] 为 True，窗口外 c 准确判 blocked。
+        now = time.time()
+        qs = self.hosts.queues({
+            "up": ["slow_up|true   # gpus=0"],
+            "par": [
+                "# labmon: par=2",
+                "A|true   # gpus=0 est_min=5 after=B",
+                "B|true   # gpus=0 est_min=5 after=A",
+                "W|true   # gpus=0 est_min=5 after=slow_up",
+            ],
+            "wlock": [
+                "# labmon: par=2",
+                "a1|true   # gpus=0 est_min=5 after=b1",
+                "b1|true   # gpus=0 est_min=5 after=c1",
+                "c1|true   # gpus=0 est_min=5",
+            ],
+        }, "pa")
+        launched = []
+        with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
+             mock.patch.object(self.w, "alive_job", lambda j: True):
+            self.w.tick(qs, True)
+            self.assertEqual(launched, ["slow_up"])
+            wv = P.worker_view(self.w.p.status, 180)
+            k_par = os.path.normcase(os.path.normpath(os.path.join(qs[1]["root"], qs[1]["jobs"])))
+            k_wl = os.path.normcase(os.path.normpath(os.path.join(qs[2]["root"], qs[2]["jobs"])))
+            self.assertFalse(wv[k_par]["win_deadlock"])
+            self.assertTrue(wv[k_wl]["win_deadlock"])
+
+            # 经 collect.parse_gpu_queue 生成真实车道与任务快照
+            raw_par = {
+                "jobs": [
+                    {"name": "A", "cmd": "true   # gpus=0 est_min=5 after=B"},
+                    {"name": "B", "cmd": "true   # gpus=0 est_min=5 after=A"},
+                    {"name": "W", "cmd": "true   # gpus=0 est_min=5 after=slow_up"},
+                ],
+                "marks": [], "current": [], "worker": wv[k_par],
+            }
+            ln_par, jobs_par = CL.parse_gpu_queue(raw_par, now)
+            ln_par["id"], ln_par["host"], ln_par["label"] = "l_par", "t", "par"
+            for j in jobs_par:
+                j["lane"] = "l_par"
+            self.assertFalse(ln_par["win_deadlock"])
+            self.assertEqual(ln_par["dep"], "cycle")
+            self.assertGreaterEqual(len(ln_par["bad"]), ln_par["par"])
+            j_w = next(j for j in jobs_par if j["id"] == "W")
+            self.assertIsNone(j_w.get("eta_ts"))
+            self.assertEqual(ln_par["running_n"], 0)
+            snap_par = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_par], "jobs": jobs_par}
+            self.assertEqual(W.job_state(snap_par, "A", [])["st"], "blocked")
+            self.assertEqual(W.job_state(snap_par, "B", [])["st"], "blocked")
+            self.assertEqual(W.job_state(snap_par, "W", [])["st"], "queued")
+
+            # #334 真实窗口死锁经同一链路准确判 blocked
+            raw_wl = {
+                "jobs": [
+                    {"name": "a1", "cmd": "true   # gpus=0 est_min=5 after=b1"},
+                    {"name": "b1", "cmd": "true   # gpus=0 est_min=5 after=c1"},
+                    {"name": "c1", "cmd": "true   # gpus=0 est_min=5"},
+                ],
+                "marks": [], "current": [], "worker": wv[k_wl],
+            }
+            ln_wl, jobs_wl = CL.parse_gpu_queue(raw_wl, now)
+            ln_wl["id"], ln_wl["host"], ln_wl["label"] = "l_wl", "t", "wlock"
+            for j in jobs_wl:
+                j["lane"] = "l_wl"
+            self.assertTrue(ln_wl["win_deadlock"])
+            snap_wl = {"hosts": [{"id": "t", "label": "t"}], "lanes": [ln_wl], "jobs": jobs_wl}
+            st_c1 = W.job_state(snap_wl, "c1", [])
+            self.assertEqual(st_c1["st"], "blocked")
+            self.assertIn("并行窗口已死锁", st_c1["text"])
+
+            # 滚动升级兼容：旧版 worker status.json 未写 win_deadlock 键，但 why 含唯一窗口死锁标记 -> worker_view 仍正确置 True
+            st_old = json.loads(Path(self.w.p.status).read_text(encoding="utf-8"))
+            for w_item in st_old["waiting"]:
+                w_item.pop("win_deadlock", None)
+            old_sf = Path(self.hosts.d, "old_worker_status.json")
+            old_sf.write_text(json.dumps(st_old), encoding="utf-8")
+            wv_old = P.worker_view(str(old_sf), 180)
+            self.assertFalse(wv_old[k_par]["win_deadlock"])
+            self.assertTrue(wv_old[k_wl]["win_deadlock"])
+
+    def test_waits_job_state_intrinsic_cycle_skip_vs_window_deadlock(self):
+        # 衔接核对 waits._job_state_core（兼容无 win_deadlock 键的旧快照）：
+        # 1) 固有显式环 A/B 占 len(bad)=2>=par=2，waiting 不含窗口死锁标记 -> A/B 判 blocked，u1（即使无 ETA）仍为 queued；
+        # 2) #334 窗口死锁 -> 窗口外 u1 仍判 blocked（"并行窗口已死锁"）。
         ln_cyc = {
             "id": "p2", "host": "h1", "label": "p2", "par": 2, "dep": "cycle",
             "waiting": "依赖成环，谁也轮不到：A 等 B，B 等 A",
@@ -615,7 +790,7 @@ class DeadDepParallelWindowTest(UnitBase):
             "jobs": [
                 {"id": "A", "lane": "p2", "status": "queued"},
                 {"id": "B", "lane": "p2", "status": "queued"},
-                {"id": "u1", "lane": "p2", "status": "queued", "start_ts": now + 60, "eta_ts": now + 660},
+                {"id": "u1", "lane": "p2", "status": "queued"},
             ],
         }
         self.assertEqual(W.job_state(snap_active, "A", [])["st"], "blocked")
@@ -692,6 +867,73 @@ class DeadDepScalePerfTest(UnitBase):
         self.assertEqual(len(out), 50)
         self.assertIn("q_perf", stuck)
         self.assertLess(dt_sim, 1.0, f"simulate 跳过死依赖耗时过大: {dt_sim:.3f}s")
+
+    def test_real_requests_prep_dead_dep_chain_perf(self):
+        # P1 热路径性能回归（复现单条 par=2、800 行、前 400 行直接/传递死依赖 + 后 400 行无依赖）：
+        # 真实走 requests -> dep_state -> _refresh_par_reqs -> prep，断言不重复全图找环，耗时远低于 TICK=10s。
+        lines = ["# labmon: par=2", "root_fail|true   # gpus=0 est_min=5", "d0|true   # gpus=0 est_min=5 after=root_fail"]
+        for i in range(1, 400):
+            lines.append(f"d{i}|true   # gpus=0 est_min=5 after=d{i - 1}")
+        for i in range(400):
+            lines.append(f"u{i}|true   # gpus=0 est_min=5")
+        qs = self.hosts.queues({"big": lines}, "pa")
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        Path(qs[0]["state"], "root_fail.failed").write_text("", encoding="utf-8")
+        self.cards(80000)
+        now = time.time()
+        self.w.queue_durs(qs)
+
+        calls = [0]
+        p_mod = self.m.deps._P
+        orig_pwb = p_mod.par_window_blocks
+
+        def counted_pwb(*a, **kw):
+            calls[0] += 1
+            return orig_pwb(*a, **kw)
+
+        t0 = time.monotonic()
+        with mock.patch.object(p_mod, "par_window_blocks", counted_pwb):
+            _, reqs = self.w.requests(qs, True)
+            self.w.dep_state(qs, now, reqs)
+            reqs = self.w._refresh_par_reqs(reqs, set(self.w.dead_deps))
+            prep_snap = self.w.snapshot({})
+            for r in reqs:
+                self.w.prep(r, now, {}, snap=prep_snap)
+        dt_failed = time.monotonic() - t0
+        self.assertEqual(len(reqs), 402)
+        self.assertEqual(sum(1 for r in reqs if r["dep"] and r["dep"][0] == "failed"), 400)
+        self.assertEqual([r["name"] for r in reqs if not r["dep"]], ["u0", "u1"])
+        self.assertLessEqual(calls[0], 1, f"par_window_blocks 不应重复调用: {calls[0]}")
+        self.assertLess(dt_failed, 1.0, f"400 行传递 failed 链 requests->prep 耗时过大: {dt_failed:.3f}s")
+
+        # 同样验证 400 行指向固有环 x <-> y 的传递 cycle 链：单轮构图与无环快速路径同样压在线性毫秒级
+        clines = [
+            "# labmon: par=2",
+            "cx|true   # gpus=0 est_min=5 after=cy",
+            "cy|true   # gpus=0 est_min=5 after=cx",
+            "c0|true   # gpus=0 est_min=5 after=cx",
+        ]
+        for i in range(1, 398):
+            clines.append(f"c{i}|true   # gpus=0 est_min=5 after=c{i - 1}")
+        for i in range(400):
+            clines.append(f"v{i}|true   # gpus=0 est_min=5")
+        qs_c = self.hosts.queues({"bigc": clines}, "pa")
+        self.w.queue_durs(qs_c)
+        calls[0] = 0
+        t1 = time.monotonic()
+        with mock.patch.object(p_mod, "par_window_blocks", counted_pwb):
+            _, reqs_c = self.w.requests(qs_c, True)
+            self.w.dep_state(qs_c, now, reqs_c)
+            reqs_c = self.w._refresh_par_reqs(reqs_c, set(self.w.dead_deps))
+            prep_snap_c = self.w.snapshot({})
+            for r in reqs_c:
+                self.w.prep(r, now, {}, snap=prep_snap_c)
+        dt_cyc = time.monotonic() - t1
+        self.assertEqual(len(reqs_c), 402)
+        self.assertEqual(sum(1 for r in reqs_c if r["dep"] and r["dep"][0] == "cycle"), 400)
+        self.assertEqual([r["name"] for r in reqs_c if not r["dep"]], ["v0", "v1"])
+        self.assertLessEqual(calls[0], 1, f"par_window_blocks 不应重复调用: {calls[0]}")
+        self.assertLess(dt_cyc, 1.0, f"400 行传递 cycle 链 requests->prep 耗时过大: {dt_cyc:.3f}s")
 
 
 if __name__ == "__main__":

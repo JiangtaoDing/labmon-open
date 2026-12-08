@@ -513,16 +513,19 @@ _DEAD_DEP_RANK = {d: i for i, d in enumerate(DEAD_DEPS)}
 
 
 def aggregate_lane_waiting(items, ovt=None, shared=False):
-    """把同一条车道的一组 waiting 条目规约为统一车道等待视图（probe.worker_view 与 collect._shared_view 唯一实现，#869）：
-    返回 {"wait", "held", "held_t", "dep", "head", "cpu", "bad", "cycles", "bad_deps"}。
-    - 不可自愈依赖（dep in DEAD_DEPS）全部记入 bad 且优先于普通等待（None / "wait"）成为主项，严重度 cycle > failed > missing；
+    """把同一条车道的一组 waiting 条目规约为统一车道等待视图（probe.worker_view 与 collect._shared_view 唯一实现，#869、#870）：
+    返回 {"wait", "held", "held_t", "dep", "head", "cpu", "bad", "cycles", "bad_deps", "win_deadlock", "active_wait"}。
+    - 不可自愈依赖（dep in DEAD_DEPS）全部记入 bad 且优先于普通等待（None / "wait"）成为主项，严重度 cycle > failed > missing，
+      其中 #334 窗口死锁（win_deadlock）优先于局部固有环；
     - cycles 独立保留排序后的真实 dep == "cycle" 任务名列表，供 waits._lane_cycle_alerts 与 overview._cycle_wakes 生成完全一致的 cycle_wake_key；
     - bad_deps 按内存态记录每个 bad 成员最严重的 dep 种类（{name: "cycle"|"failed"|"missing"}，不写入落盘快照 schema），供停摆恢复指引区分 failed 与 missing；
+    - active_wait 标记本车道是否仍有非死依赖活跃等待项（跳过死依赖滑入窗口等待资源或正常 after=，#870），供 par_dead_dep_stall 避免误判停摆；
     - cpu 取各条里最大的 cpu_wait；
     - shared=True（算力池共享车道）：① 若存在非 held 条目则仅聚合非 held 条目，避免单机 drain/pause/deadline/guest 污染全池，
       即使全员被 held 也不透传单机 held/held_t；② 按严重度与任务名确定性选取主项，保证多成员机上报顺序无关；
       无 bad 时优先保留正常排队等待项（dep is None）再回退 dep == "wait"。"""
-    out = {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None, "bad": {}, "cycles": [], "bad_deps": {}}
+    out = {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None,
+           "bad": {}, "cycles": [], "bad_deps": {}, "win_deadlock": False, "active_wait": False}
     if not items:
         return out
     ovt = ovt or {}
@@ -535,6 +538,7 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     bad = {}
     bad_rank = {}
     cycles = set()
+    win_dl = False
     best_bad = None
     best_bad_key = None
     best_norm = None
@@ -546,6 +550,13 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         dep = w.get("dep")
         name = w.get("name")
         why = w.get("why")
+        # 单文件探针不导入本包，保留与 worker.pure.PAR_WIN_DEADLOCK_MARK 同文案副本以兼容未写 waiting[].win_deadlock 的旧版 worker；
+        # 可删（#870 滚动升级兼容，各台 worker 升级并写过一轮状态即不再走文案回退，2026-12-22 后可删，见 docs/concepts.md「现有的兼容代码」）
+        is_win_dl = bool(w.get("win_deadlock")) or (
+            dep == "cycle" and "窗口内任务均在等窗口外靠后的任务" in str(why or "")
+        )
+        if is_win_dl:
+            win_dl = True
         if dep in _DEAD_DEP_RANK:
             rk = _DEAD_DEP_RANK[dep]
             if name is not None:
@@ -555,7 +566,8 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
                 if prev_rk is None or rk < prev_rk or (rk == prev_rk and str(why or "") < str(bad.get(name) or "")):
                     bad[name] = why
                     bad_rank[name] = rk
-            bkey = (rk, str(name or ""), str(why or "")) if shared else (rk, idx)
+            dl_rk = 0 if is_win_dl else 1
+            bkey = (rk, dl_rk, str(name or ""), str(why or "")) if shared else (rk, dl_rk, idx)
             if best_bad_key is None or bkey < best_bad_key:
                 best_bad = w
                 best_bad_key = bkey
@@ -581,13 +593,15 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
     out["bad"] = bad
     out["cycles"] = sorted(cycles)
     out["bad_deps"] = {k: DEAD_DEPS[rk] for k, rk in bad_rank.items()}
+    out["win_deadlock"] = win_dl
+    out["active_wait"] = best_norm is not None
     return out
 
 
 def par_dead_dep_stall(ln):
-    """并行车道窗口被不可自愈依赖（DEAD_DEPS）占满致 0/par 停摆的唯一判定（collect._lane、api._lane_state、waits 共用，#869）。
-    当 par > 1、dep in DEAD_DEPS、running_n == 0 且 len(bad) >= par 时命中，返回
-    {"dep", "par", "bad_n", "behind", "running_n"}（兼容旧快照缺 unfinished / running_n 简写）；否则返回 None。"""
+    """并行车道窗口被不可自愈依赖（DEAD_DEPS）占满致 0/par 停摆的唯一判定（collect._lane、api._lane_state、waits 共用，#869、#870）。
+    当 par > 1、dep in DEAD_DEPS、running_n == 0 且 len(bad) >= par 时命中（若已有健康任务跳过死依赖滑入活跃窗口等待且非 #334 窗口死锁则不判停摆），
+    返回 {"dep", "par", "bad_n", "behind", "running_n"}（兼容旧快照缺 unfinished / running_n 简写）；否则返回 None。"""
     if not isinstance(ln, dict):
         return None
     par = int(ln.get("par") or 1)
@@ -596,6 +610,8 @@ def par_dead_dep_stall(ln):
     bad_n = len(bad)
     running_n = int(ln.get("running_n") or 0)
     if par <= 1 or dep not in _DEAD_DEP_RANK or running_n != 0 or bad_n < par:
+        return None
+    if ln.get("active_wait") and not ln.get("win_deadlock"):
         return None
     raw_unfin = ln.get("unfinished")
     unfinished = int(raw_unfin) if raw_unfin is not None else bad_n
@@ -629,6 +645,7 @@ def worker_view(path, stale):
         return os.path.normcase(os.path.normpath(os.path.join(root or "", jobs or "")))
     out = {key(q.get("root"), q.get("jobs")): {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None,
                                                "dur": q.get("dur") or {}, "plan": {}, "stuck": None, "par": q.get("par") or 1,
+                                               "win_deadlock": False,
                                                "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since")}
            for q in st.get("queues", [])}
     ovt = {}                                    # 各种临时指令最晚下的时刻：告警 key 带它（drain:，#129），同种同目标再下一次就是新的
@@ -649,6 +666,7 @@ def worker_view(path, stale):
         bad = agg.pop("bad", None)
         cycles = agg.pop("cycles", None)
         bad_deps = agg.pop("bad_deps", None)
+        active_wait = agg.pop("active_wait", False)
         out[k].update(agg)
         if bad:                                 # 依赖等不来的行：并行清单窗口里别的行照跑，按行记（看板 wait --job 只把这一行判成不会再跑，#147）
             out[k]["bad"] = bad
@@ -656,6 +674,8 @@ def worker_view(path, stale):
             out[k]["cycles"] = cycles
         if bad_deps:
             out[k]["bad_deps"] = bad_deps
+        if active_wait:
+            out[k]["active_wait"] = True
     return out
 
 

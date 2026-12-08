@@ -2351,6 +2351,7 @@ class SchedMixin:
             self.peer_t, self.peer, self.peer_ends, self.peer_todo, self.peer_box, self.peer_st = now, [], {}, [], [], {}
             self.peer_by = {}
             self.peer_regs = {}
+            self.peer_caps = {}
             ret_cache = getattr(self, "peer_ret_cache", None)
             try:
                 rsig = _C.fsig(self.p.returned)
@@ -2394,6 +2395,7 @@ class SchedMixin:
                     stopped = os.path.exists(os.path.join(d, "stopped"))
                     if age <= _C.DEP_STALE_S and not stopped:
                         self.peer_todo += [(h, age, st["t"], ln) for ln in st.get("todo") or []]
+                        self.peer_caps[h] = set(st.get("caps") or ())
                     if age > _C.STATUS_STALE_S:
                         continue
                     if not stopped:

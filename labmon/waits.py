@@ -24,8 +24,8 @@ from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
 from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
-from .worker.common import DEP_STALE_S
-from .worker.pure import DEAD_DEPS, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -264,15 +264,22 @@ def _job_state_core(
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
             stall = par_dead_dep_stall(ln)
             if stall:
                 if stall["dep"] == "cycle":
-                    return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
-                behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
-                return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
+                    win_dl = ln.get("win_deadlock")
+                    if win_dl is None:
+                        # collect.parse_gpu_queue 仅在窗口死锁为真时写入 win_deadlock: True（非死锁车道省略该键）；
+                        # 缺键时回退核对 PAR_WIN_DEADLOCK_MARK 以兼容未带 win_deadlock 的旧快照/合成夹具（可删：#870 部署后活跃项目采过一轮新快照且夹具迁完，2026-12-22 后可删，见 docs/concepts.md「现有的兼容代码」）
+                        win_dl = PAR_WIN_DEADLOCK_MARK in str(ln.get("waiting") or "")
+                    if win_dl:
+                        return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
+                else:
+                    behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
+                    return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
         elif ln.get("dep") in DEAD_DEPS:
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}", False
         if ln.get("returned"):
@@ -495,16 +502,19 @@ def board_deps_snapshot(
         host_skew = skews.get(hid, 0.0)
         todo_list: list[dict] = []
         plan_ends: dict[tuple[str, str], float | None] = {}
+        host_caps: set[str] = set()
         if st is not None and st.get("t"):
             host_st_t = float(st["t"]) - host_skew
             host_age = max(0.0, t - host_st_t)
             todo_list = [ln for ln in (st.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+            host_caps = {str(x) for x in (st.get("caps") or []) if isinstance(x, str)}
         else:
             dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
             if dl and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
                 host_st_t = float(dl["st_t"])
                 host_age = max(0.0, t - host_st_t)
                 todo_list = [ln for ln in dl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                host_caps = {str(x) for x in (dl.get("caps") or []) if isinstance(x, str)}
             elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
                 pe = prev_hosts_map[hid]
                 pst = pe.get("status") if isinstance(pe.get("status"), dict) else None
@@ -520,10 +530,12 @@ def board_deps_snapshot(
                     host_st_t = t - host_age
                     st = pst
                     todo_list = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    host_caps = {str(x) for x in (pst.get("caps") or []) if isinstance(x, str)}
                 elif pdl and pdl.get("todo") and isinstance(pdl.get("st_t"), (int, float)):
                     host_st_t = float(pdl["st_t"])
                     host_age = max(0.0, t - host_st_t)
                     todo_list = [ln for ln in pdl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    host_caps = {str(x) for x in (pdl.get("caps") or []) if isinstance(x, str)}
         if host_age is None or host_age > DEP_STALE_S or (st is None and not todo_list):
             continue
         if st is not None and host_age <= STALE_S:
@@ -542,6 +554,7 @@ def board_deps_snapshot(
             "plan_ends": plan_ends,
             "todo": todo_list,
             "home": _home_of(hid),
+            "deps_typed": DEPS_ANY_CAP in host_caps,
         }
         if host_age <= STALE_S and host_st_t is not None:
             tkeys = {(str(ln["project"]), str(n)) for ln in todo_list for n in ln.get("jobs") or [] if n}
@@ -713,6 +726,8 @@ def board_deps_snapshot(
                 }
                 if clean_any:
                     lane_row["deps_any"] = clean_any
+                if lw.get("deps_typed") or ("deps_any" in ln):
+                    lane_row["deps_typed"] = True
                 lanes_out.append(lane_row)
             for nm in jnames:
                 k = (pid, nm)

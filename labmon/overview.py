@@ -907,6 +907,8 @@ def _deps_board_payload(
             row["deps"] = ln["deps"]
         if ln.get("deps_any"):
             row["deps_any"] = ln["deps_any"]
+        if ln.get("deps_typed"):
+            row["da"] = 1
         if (ln.get("par") or 1) > 1:
             row["par"] = int(ln["par"])
         if ln.get("held"):
@@ -1083,7 +1085,10 @@ def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
         st_t = float(pst["t"]) - float(pskew)
         todo = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
         if todo and t - st_t <= DEP_STALE_S:
-            e["dep_last"] = {"st_t": st_t, "todo": todo}
+            dl_entry: dict = {"st_t": st_t, "todo": todo}
+            if pst.get("caps"):
+                dl_entry["caps"] = list(pst["caps"])
+            e["dep_last"] = dl_entry
             return
     dl = prev.get("dep_last")
     if isinstance(dl, dict) and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):

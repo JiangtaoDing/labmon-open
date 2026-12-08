@@ -749,6 +749,9 @@ def job_hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
+PAR_WIN_DEADLOCK_MARK = "窗口内任务均在等窗口外靠后的任务"   # 并行窗口死锁（#334）的唯一文案标记（deps.dep_cycle 与 waits._job_state_core 共用）
+
+
 def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
     """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
 
@@ -982,6 +985,7 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
                 "deps": deps_out,
                 "par": par,
                 "held": held,
+                "deps_typed": bool(ln.get("da")) or ("deps_any" in ln),
             }
             if deps_any_out:
                 row_out["deps_any"] = deps_any_out
