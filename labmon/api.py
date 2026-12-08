@@ -26,6 +26,7 @@ from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
+from .probe import par_dead_dep_stall
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import DOMAIN, is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
 from .records import EVENT_KINDS, log_events, project_rows
@@ -961,7 +962,13 @@ def _lane_state(ln: dict) -> str:
     """车道此刻为什么不跑或怎样跑：已归还、暂停中、被临时指令挡、依赖、推演排不上、在等，都没有为空。"""
     if ln.get("returned"):
         return f"主机已归还（{fmt_time(ln['returned'])}）" + (f"，经 {ln['read_via']} 代读" if ln.get("read_via") else "")
-    dep = {"failed": "队首等的任务跑失败了", "missing": "队首等的任务找不到", "cycle": "队首的依赖成环"}.get(ln.get("dep") or "")
+    stall = par_dead_dep_stall(ln)
+    if stall:
+        kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
+        behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+        dep = f"并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 停摆{behind_s}；可重跑上游 labmon queue retry、移除阻塞行 labmon queue rm 或修改 after=）"
+    else:
+        dep = {"failed": "队首等的任务跑失败了", "missing": "队首等的任务找不到", "cycle": "队首的依赖成环"}.get(ln.get("dep") or "")
     parts = [f"暂停中：{ln['paused']}" if ln.get("paused") else "", f"被临时指令挡住（{ln['held']}）" if ln.get("held") and not ln.get("paused") else "",
              dep or "", f"推演排不上：{ln['stuck']}" if ln.get("stuck") else "",
              f"等待中：{ln['waiting']}" if ln.get("waiting") and not ln.get("paused") else "",

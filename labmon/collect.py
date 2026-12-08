@@ -41,6 +41,7 @@ from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
+from .probe import DEAD_DEPS, aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
 from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -1365,8 +1366,11 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     sv = _shared_view(q, work["wst"], t, regs=work.get("regs"), project=cfg["id"],
                       pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
+        paused = bool(lane.get("paused"))
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
-                    waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], consumers=sv["consumers"])
+                    waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
+                    head=None if paused else sv["head"], bad={} if paused else sv["bad"],
+                    cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
         if sv.get("consumer_spans"):
             lane["consumer_spans"] = sv["consumer_spans"]
         nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
@@ -1380,9 +1384,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还/外租截止挡住的另报 host_cut）
     if not lane.get("paused") and not returned:
         _par_hint(q, lane, cfg, work, alerts, where)
-    if lane.get("dep") not in (None, "wait"):    # 队首等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
-        # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
-        alerts.append(alert(f"dep:{q['id']}:{lane.get('head')}:{lane['dep']}", "agent", f"{where} 卡在依赖上：{lane['waiting']}"))
     if lane.get("cpu_wait"):                     # 队首一直因 CPU 被挡满 10 分钟（阈值在 worker）：只报给这条车道的项目
         alerts.append(alert(f"cpu:{q['id']}", "agent", f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}"))
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
@@ -1454,6 +1455,24 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
                 eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
     snap["lanes"].append(lane)
+    if lane.get("dep") in DEAD_DEPS:             # 队首/窗口等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
+        stall = par_dead_dep_stall(lane)
+        if stall:
+            q_host = lane.get("host") or q.get("host") or "<主机|pool>"
+            q_file = lane.get("queue") or q.get("jobs") or "<清单>"
+            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+            kind_s = "依赖死锁" if stall["dep"] == "cycle" else "不可自愈依赖"
+            fix = (f"请按需执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job <上游任务>、"
+                   f"labmon queue rm {q_host} {q_file} --project {cfg['id']} --job <阻塞任务> 或修改清单中的 after=")
+            # key 升级为 dep:<qid>:<head>:stall:<dep>：cycle 仍以 :cycle 结尾兼容 cycle_wake_key 去重，
+            # failed/missing 从局部阻塞恶化为 0/par 整车道停摆时形成新 key 再次唤醒 labmon wait（#869）
+            alerts.append(alert(
+                f"dep:{q['id']}:{lane.get('head')}:stall:{lane['dep']}", "agent",
+                f"{where} 并行窗口已被 {stall['bad_n']} 行{kind_s}占满（0/{stall['par']} 整条车道停摆{behind_s}）：{lane['waiting']}；{fix}",
+            ))
+        else:
+            # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
+            alerts.append(alert(f"dep:{q['id']}:{lane.get('head')}:{lane['dep']}", "agent", f"{where} 卡在依赖上：{lane['waiting']}"))
     if returned:
         if unfinished:
             left = f"{hcfg[q['host']]['label']} 已归还，{q['name']} 还有 {unfinished} 个任务没跑完"
@@ -1636,7 +1655,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                  pool_map: dict[str, dict] | None = None, all_hosts: list[dict] | None = None) -> dict:
     """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
-    waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）；
+    waiting / dep / head / bad / cpu_wait 统一经 probe.aggregate_lane_waiting(..., shared=True) 确定性规约（隔离单机 held，#869）、
+    stuck 推演里排不上的原因、par（shared_lists 的）；
     consumers / consumer_spans 经 pool.shared_consumer_view 复用 pool.claim_sources / worker.pure.consumes 算出的真实消费主机列表及 [since, returned] 参与窗口（含同池/同盘已归还主机，#875）；
     up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
     刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
@@ -1647,7 +1667,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     consumers, consumer_spans = PO.shared_consumer_view(
         pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
     )
-    out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False,
+    wait_items: list[dict] = []
+    out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
@@ -1668,9 +1689,11 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 o = plans.get(j["name"])
                 if o is None or (j.get("run") and not o.get("run")) or (not o.get("run") and not j.get("run") and j["t0"] < o["t0"]):
                     plans[j["name"]] = j
-        if out["waiting"] is None:
-            w = next((w for w in st.get("waiting") or [] if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs"))), None)
-            out["waiting"] = w and w.get("why")
+        for w in st.get("waiting") or []:
+            if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
+                wait_items.append(w)
+    agg = aggregate_lane_waiting(wait_items, shared=True)
+    out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cpu_wait=agg["cpu"])
     return out
 
 

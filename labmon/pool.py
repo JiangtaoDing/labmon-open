@@ -19,6 +19,7 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import users as U
+from .probe import DEAD_DEPS
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
@@ -762,7 +763,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             if cw.get("held") or cw.get("miss"):
                 return 3
             dep = cw.get("dep")
-            if dep in ("failed", "missing", "cycle"):
+            if dep in DEAD_DEPS:
                 return 3
             if dep == "wait":
                 return 2

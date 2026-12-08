@@ -21,6 +21,7 @@ from . import ephemeral as EP
 from . import projects as PJ
 from . import store as DB
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
+from .probe import DEAD_DEPS, par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEP_STALE_S
@@ -199,7 +200,12 @@ def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
         q_desc = ln.get("queue") or ln.get("label") or ln.get("id") or "队列"
         who = "、".join(names[:3]) + (f" 等 {len(names)} 个任务" if len(names) > 3 else "")
         why = ln.get("waiting") or (next(iter(bad.values())) if bad else "依赖成环")
-        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"：{why}"
+        stall = par_dead_dep_stall(ln)
+        stall_s = ""
+        if stall:
+            behind_s = f"，连带堵死后段 {stall['behind']} 行无法放行" if stall["behind"] else ""
+            stall_s = f"（0/{stall['par']} 停摆{behind_s}）"
+        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"{stall_s}：{why}"
     return out, lids
 
 
@@ -256,12 +262,16 @@ def _job_state_core(
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被 cycle 死锁占满（#334），窗口外行也不会再跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
-            if ln.get("dep") == "cycle" and len(ln.get("bad") or {}) >= (ln.get("par") or 1):
-                return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
-        elif ln.get("dep") in ("failed", "missing", "cycle"):
+            stall = par_dead_dep_stall(ln)
+            if stall:
+                if stall["dep"] == "cycle":
+                    return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
+                behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
+                return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
+        elif ln.get("dep") in DEAD_DEPS:
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}", False
         if ln.get("returned"):
             return f"不会再跑：{where(ln)} 所在主机已归还，清单没搬走（换到在用主机：labmon worker add）", True

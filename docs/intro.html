@@ -1002,7 +1002,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <path class="edge-d" d="M190,168 V190"/><path class="edge-d" d="M570,168 V190"/>
         </svg>
       </div>
-      <figcaption>被等的跑失败了、哪里都找不到（持续 2 分钟才算）、或依赖成环（清单顺序也算依赖：等排在自己后面的永远轮不到），队首标 <code>dep</code>、记事件、报告警，改好下一轮生效。</figcaption>
+      <figcaption>被等的跑失败了、哪里都找不到（持续 2 分钟才算）、或依赖成环（清单顺序也算依赖：等排在自己后面的永远轮不到），单机与算力池共享车道统一经 <code>dep</code> 透传并报告警（并行窗口被不可自愈依赖占满致 <code>0/par</code> 停摆时会升级停摆告警并写明连带堵死的后段行数与处置命令），改好下一轮生效。</figcaption>
     </figure>
     <details><summary>细节：被等的任务算什么状态、占位任务怎么用</summary><div class="in">
       <p>被等的状态（<code>dep_state</code>）按这个顺序认：</p>
